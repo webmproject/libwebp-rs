@@ -1,0 +1,1578 @@
+// Copyright 2026 Google LLC
+//
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
+// -----------------------------------------------------------------------------
+
+use crate::dsp::{
+    div_round, vp8l_prefix_encode_bits, vp8l_sub_sample_size, VP8LAddVector, VP8LAddVectorEq,
+    VP8LBitEntropy, VP8LBitsEntropyUnrefined, VP8LExtraCost, VP8LGetCombinedEntropyUnrefined,
+    VP8LGetEntropyUnrefined, VP8LStreaks, LOG_2_PRECISION_BITS,
+};
+use crate::enc::{
+    pix_or_copy_cache_idx, pix_or_copy_distance, pix_or_copy_is_cache_idx, pix_or_copy_is_literal,
+    pix_or_copy_length, pix_or_copy_literal, vp8l_histogram_num_codes, vp8l_refs_cursor_init,
+    vp8l_refs_cursor_next, vp8l_refs_cursor_ok, webp_encoding_set_error, webp_report_progress,
+    PixOrCopy, VP8LBackwardRefs, VP8LHistogram, VP8LHistogramSet, VP8LRefsCursor,
+    VP8L_NON_TRIVIAL_SYM,
+};
+use crate::utils::{webp_align, webp_safe_free, webp_safe_malloc, WEBP_ALIGN_CST};
+use crate::webp::encode::{WebPEncodingError, WebPPicture};
+use crate::webp::format_constants::{
+    CODE_LENGTH_CODES, NUM_DISTANCE_CODES, NUM_LENGTH_CODES, NUM_LITERAL_CODES,
+};
+use libc::{c_int, c_void, memcpy, memset, size_t};
+use std::mem;
+use std::mem::size_of;
+use std::ptr;
+
+/// Number of partitions for the three dominant (literal, red and blue) symbol
+/// costs.
+const NUM_PARTITIONS: usize = 4;
+/// The size of the bin-hash corresponding to the three dominant costs.
+const BIN_SIZE: usize = NUM_PARTITIONS * NUM_PARTITIONS * NUM_PARTITIONS;
+/// Maximum number of histograms allowed in greedy combining algorithm.
+const MAX_HISTO_GREEDY: i64 = 100;
+
+/// Enum to meaningfully access the elements of the Histogram arrays.
+#[repr(C)]
+#[derive(Copy, Clone)]
+enum HistogramIndex {
+    Literal = 0,
+    Red,
+    Blue,
+    Alpha,
+    Distance,
+}
+
+/// Return the size of the histogram for a given cache_bits.
+fn get_histogram_size(cache_bits: c_int) -> c_int {
+    let literal_size = vp8l_histogram_num_codes(cache_bits);
+    let total_size = size_of::<VP8LHistogram>() + size_of::<c_int>() * literal_size as usize;
+    debug_assert!(total_size <= 0x7fffffff);
+    total_size as c_int
+}
+
+fn histogram_stats_clear(h: &mut VP8LHistogram) {
+    for i in 0..5 {
+        h.trivial_symbol[i] = VP8L_NON_TRIVIAL_SYM;
+        // By default, the histogram is assumed to be used.
+        h.is_used[i] = 1;
+    }
+    h.bit_cost = 0;
+    h.costs.fill(0);
+}
+
+fn histogram_clear(h: &mut VP8LHistogram) {
+    let literal = h.literal;
+    let cache_bits = h.palette_code_bits;
+    let literal_size = vp8l_histogram_num_codes(cache_bits);
+    *h = VP8LHistogram { literal, palette_code_bits: cache_bits, ..Default::default() };
+    if !literal.is_null() && literal_size > 0 {
+        // SAFETY: `literal` is non-null and points to an allocation of at least
+        // `literal_size * size_of::<u32>()` bytes established when `h` was initialized.
+        // `write_bytes` operates on raw bytes and does not require `u32` slice alignment.
+        unsafe {
+            ptr::write_bytes(literal as *mut u8, 0, (literal_size as usize) * size_of::<u32>());
+        }
+    }
+    histogram_stats_clear(h);
+}
+
+/// Swap two histogram pointers.
+fn histogram_swap(h1: &mut *mut VP8LHistogram, h2: &mut *mut VP8LHistogram) {
+    mem::swap(h1, h2);
+}
+
+fn histogram_copy(src: &VP8LHistogram, dst: &mut VP8LHistogram) {
+    let dst_literal = dst.literal;
+    let dst_cache_bits = dst.palette_code_bits;
+    let literal_size = vp8l_histogram_num_codes(dst_cache_bits);
+    let histo_size = get_histogram_size(dst_cache_bits);
+    debug_assert!(src.palette_code_bits == dst_cache_bits);
+    unsafe {
+        memcpy(
+            dst as *mut VP8LHistogram as *mut c_void,
+            src as *const VP8LHistogram as *const c_void,
+            histo_size as usize,
+        );
+    }
+    dst.literal = dst_literal;
+    unsafe {
+        memcpy(
+            dst.literal as *mut VP8LHistogram as *mut c_void,
+            src.literal as *const VP8LHistogram as *const c_void,
+            (literal_size as usize) * size_of::<u32>(),
+        );
+    }
+}
+
+/// Free the memory allocated for the histogram.
+pub unsafe fn vp8l_free_histogram(h: *mut VP8LHistogram) {
+    webp_safe_free(h.cast());
+}
+
+/// Free the memory allocated for the histogram set.
+pub unsafe fn vp8l_free_histogram_set(histograms: *mut VP8LHistogramSet) {
+    webp_safe_free(histograms.cast());
+}
+
+/// Create the histogram.
+///
+/// The input data is the PixOrCopy data, which models the literals, stop
+/// codes and backward references (both distances and lengths).  Also: if
+/// palette_code_bits is >= 0, initialize the histogram with this value.
+pub unsafe fn vp8l_histogram_create(
+    h: *mut VP8LHistogram,
+    refs: *const VP8LBackwardRefs,
+    palette_code_bits: c_int,
+) {
+    if palette_code_bits >= 0 {
+        unsafe { (*h).palette_code_bits = palette_code_bits };
+    }
+    unsafe {
+        histogram_clear(&mut *h);
+        vp8l_histogram_store_refs(
+            refs, /* distance_modifier= */ None, /* distance_modifier_arg0= */ 0, h,
+        );
+    }
+}
+
+/// Set the palette_code_bits and reset the stats.
+/// If init_arrays is true, the arrays are also filled with 0's.
+pub unsafe fn vp8l_histogram_init(
+    h: *mut VP8LHistogram,
+    palette_code_bits: c_int,
+    init_arrays: c_int,
+) {
+    unsafe {
+        (*h).palette_code_bits = palette_code_bits;
+        if init_arrays != 0 {
+            histogram_clear(&mut *h);
+        } else {
+            histogram_stats_clear(&mut *h);
+        }
+    }
+}
+
+/// Allocate and initialize histogram object with specified 'cache_bits'.
+/// Returns NULL in case of memory error.
+/// Special case of vp8l_allocate_histogram_set, with size equals 1.
+pub unsafe fn vp8l_allocate_histogram(cache_bits: c_int) -> *mut VP8LHistogram {
+    let mut histo: *mut VP8LHistogram = ptr::null_mut();
+    let total_size = get_histogram_size(cache_bits);
+    let memory = webp_safe_malloc(total_size as u64, size_of::<u8>()) as *mut u8;
+    if memory.is_null() {
+        return ptr::null_mut();
+    }
+    histo = memory as *mut VP8LHistogram;
+    unsafe {
+        // 'literal' won't necessary be aligned.
+        (*histo).literal = (memory.add(size_of::<VP8LHistogram>())) as *mut u32;
+        vp8l_histogram_init(histo, cache_bits, /* init_arrays= */ 0);
+    }
+    histo
+}
+
+/// Resets the pointers of the histograms to point to the bit buffer in the set.
+fn histogram_set_reset_pointers(set: &mut VP8LHistogramSet, cache_bits: c_int) {
+    let histo_size = get_histogram_size(cache_bits);
+    let mut memory = set.histograms as *mut u8;
+    memory = unsafe { memory.add(set.max_size as usize * size_of_val(&set.histograms)) };
+    for i in 0..set.max_size {
+        memory = webp_align(memory) as *mut u8;
+        unsafe {
+            *set.histograms.add(i as usize) = memory as *mut VP8LHistogram;
+            // 'literal' won't necessary be aligned.
+            (*(*set.histograms.add(i as usize))).literal =
+                (memory.add(size_of::<VP8LHistogram>())) as *mut u32;
+            memory = memory.add(histo_size as usize);
+        }
+    }
+}
+
+/// Returns the total size of the VP8LHistogramSet.
+fn histogram_set_total_size(size: c_int, cache_bits: c_int) -> size_t {
+    let histo_size = get_histogram_size(cache_bits);
+    size_of::<VP8LHistogramSet>()
+        + size as usize * (size_of::<*mut VP8LHistogram>() + histo_size as usize + WEBP_ALIGN_CST)
+}
+
+/// Allocate an array of pointer to histograms, allocated and initialized
+/// using 'cache_bits'. Return NULL in case of memory error.
+pub unsafe fn vp8l_allocate_histogram_set(size: c_int, cache_bits: c_int) -> *mut VP8LHistogramSet {
+    let total_size = histogram_set_total_size(size, cache_bits);
+    let mut memory = webp_safe_malloc(total_size as u64, size_of::<u8>()) as *mut u8;
+    if memory.is_null() {
+        return ptr::null_mut();
+    }
+
+    let set = memory as *mut VP8LHistogramSet;
+    unsafe {
+        memory = memory.add(size_of::<VP8LHistogramSet>());
+        (*set).histograms = memory as *mut *mut VP8LHistogram;
+        (*set).max_size = size;
+        (*set).size = size;
+        histogram_set_reset_pointers(&mut *set, cache_bits);
+        for i in 0..size {
+            vp8l_histogram_init(
+                *(*set).histograms.add(i as usize),
+                cache_bits,
+                /* init_arrays= */ 0,
+            );
+        }
+    }
+    set
+}
+
+/// Set the histograms in set to 0.
+pub unsafe fn vp8l_histogram_set_clear(set: *mut VP8LHistogramSet) {
+    let cache_bits = unsafe { (*(*(*set).histograms)).palette_code_bits };
+    let size = unsafe { (*set).max_size };
+    let total_size = histogram_set_total_size(size, cache_bits);
+    let mut memory = set as *mut u8;
+
+    unsafe {
+        memset(memory.cast(), 0, total_size);
+        memory = memory.add(size_of::<VP8LHistogramSet>());
+        (*set).histograms = memory as *mut *mut VP8LHistogram;
+        (*set).max_size = size;
+        (*set).size = size;
+        histogram_set_reset_pointers(&mut *set, cache_bits);
+        for i in 0..size {
+            (*(*(*set).histograms.add(i as usize))).palette_code_bits = cache_bits;
+        }
+    }
+}
+
+/// Removes the histogram 'i' from 'set'.
+fn histogram_set_remove_histogram(set: &mut VP8LHistogramSet, i: c_int) {
+    unsafe {
+        let last_histo = *set.histograms.add((set.size - 1) as usize);
+        *set.histograms.add(i as usize) = last_histo;
+    }
+    set.size -= 1;
+    debug_assert!(set.size > 0);
+}
+
+// -----------------------------------------------------------------------------
+
+fn histogram_add_single_pix_or_copy(
+    histo: *mut VP8LHistogram,
+    v: *const PixOrCopy,
+    distance_modifier: Option<unsafe fn(c_int, c_int) -> c_int>,
+    distance_modifier_arg0: c_int,
+) {
+    if pix_or_copy_is_literal(v) {
+        unsafe {
+            (*histo).alpha[pix_or_copy_literal(v, 3) as usize] += 1;
+            (*histo).red[pix_or_copy_literal(v, 2) as usize] += 1;
+            *(*histo).literal.offset(pix_or_copy_literal(v, 1) as isize) += 1;
+            (*histo).blue[pix_or_copy_literal(v, 0) as usize] += 1;
+        }
+    } else if pix_or_copy_is_cache_idx(v) != 0 {
+        let literal_ix = (NUM_LITERAL_CODES as i32)
+            + (NUM_LENGTH_CODES as i32)
+            + (pix_or_copy_cache_idx(v) as i32);
+        unsafe {
+            debug_assert!((*histo).palette_code_bits != 0);
+            *(*histo).literal.offset(literal_ix as isize) += 1;
+        }
+    } else {
+        let mut code: c_int = 0;
+        let mut extra_bits: c_int = 0;
+        vp8l_prefix_encode_bits(pix_or_copy_length(v) as c_int, &mut code, &mut extra_bits);
+        unsafe {
+            *(*histo).literal.offset((NUM_LITERAL_CODES as c_int + code) as isize) += 1;
+            match distance_modifier {
+                None => vp8l_prefix_encode_bits(
+                    pix_or_copy_distance(v) as c_int,
+                    &mut code,
+                    &mut extra_bits,
+                ),
+                Some(distance_modifier) => vp8l_prefix_encode_bits(
+                    distance_modifier(distance_modifier_arg0, pix_or_copy_distance(v) as c_int),
+                    &mut code,
+                    &mut extra_bits,
+                ),
+            }
+            (*histo).distance[code as usize] += 1;
+        }
+    }
+}
+
+/// Collect all the references into a histogram (without reset)
+/// The distance modifier function is applied to the distance before
+/// the histogram is updated. It can be NULL.
+pub unsafe fn vp8l_histogram_store_refs(
+    refs: *const VP8LBackwardRefs,
+    distance_modifier: Option<unsafe fn(c_int, c_int) -> c_int>,
+    distance_modifier_arg0: c_int,
+    histo: *mut VP8LHistogram,
+) {
+    let mut c = unsafe { vp8l_refs_cursor_init(refs) };
+    while vp8l_refs_cursor_ok(&c) {
+        histogram_add_single_pix_or_copy(
+            histo,
+            c.cur_pos,
+            distance_modifier,
+            distance_modifier_arg0,
+        );
+        vp8l_refs_cursor_next(&mut c);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Entropy-related functions.
+
+#[inline(always)]
+fn bits_entropy_refine(entropy: &VP8LBitEntropy) -> u64 {
+    if entropy.nonzeros <= 1 {
+        return 0;
+    }
+    // Two symbols, they will be 0 and 1 in a Huffman code.
+    // Let's mix in a bit of entropy to favor good clustering when
+    // distributions of these are combined.
+    if entropy.nonzeros == 2 {
+        return div_round(
+            (99u64 * ((entropy.sum as u64) << LOG_2_PRECISION_BITS)).wrapping_add(entropy.entropy)
+                as i64,
+            100,
+        ) as u64;
+    }
+    // No matter what the entropy says, we cannot be better than min_limit
+    // with Huffman coding. I am mixing a bit of entropy into the
+    // min_limit since it produces much better (~0.5 %) compression results
+    // perhaps because of better entropy clustering.
+    let mix: u64 = if entropy.nonzeros < 5 {
+        if entropy.nonzeros == 3 {
+            950
+        } else {
+            700 // nonzeros == 4.
+        }
+    } else {
+        627
+    };
+
+    {
+        let mut min_limit =
+            (2 * entropy.sum as u64 - entropy.max_val as u64) << LOG_2_PRECISION_BITS;
+        min_limit =
+            div_round((mix * min_limit + (1000 - mix) * entropy.entropy) as i64, 1000) as u64;
+        if entropy.entropy < min_limit {
+            min_limit
+        } else {
+            entropy.entropy
+        }
+    }
+}
+
+/// Returns the entropy for the symbols in the input array.
+pub unsafe fn vp8l_bits_entropy(array: *const u32, n: c_int) -> u64 {
+    let mut entropy: VP8LBitEntropy = unsafe { mem::zeroed() };
+    VP8LBitsEntropyUnrefined(array, n, &mut entropy);
+    bits_entropy_refine(&entropy)
+}
+
+fn initial_huffman_cost() -> u64 {
+    // Small bias because Huffman code length is typically not stored in
+    // full length.
+    let huffman_code_of_huffman_code_size = CODE_LENGTH_CODES as u64 * 3;
+    // Subtract a bias of 9.1.
+    (huffman_code_of_huffman_code_size << LOG_2_PRECISION_BITS)
+        - div_round((91) << LOG_2_PRECISION_BITS, 10) as u64
+}
+
+/// Finalize the Huffman cost based on streak numbers and length type (<3 or >=3)
+fn final_huffman_cost(stats: &VP8LStreaks) -> u64 {
+    // The constants in this function are empirical and got rounded from
+    // their original values in 1/8 when switched to 1/1024.
+    let retval = initial_huffman_cost();
+    // Second coefficient: Many zeros in the histogram are covered efficiently
+    // by a run-length encode. Originally 2/8.
+    let mut retval_extra: u32 = stats.counts[0] as u32 * 1600 + 240 * stats.streaks[0][1] as u32;
+    // Second coefficient: Constant values are encoded less efficiently, but still
+    // RLE'ed. Originally 6/8.
+    retval_extra += stats.counts[1] as u32 * 2640 + 720 * stats.streaks[1][1] as u32;
+    // 0s are usually encoded more efficiently than non-0s.
+    // Originally 15/8.
+    retval_extra += 1840 * stats.streaks[0][0] as u32;
+    // Originally 26/8.
+    retval_extra += 3360 * stats.streaks[1][0] as u32;
+    retval + ((retval_extra as u64) << (LOG_2_PRECISION_BITS - 10))
+}
+
+/// Get the symbol entropy for the distribution 'population'.
+/// Set 'trivial_sym', if there's only one symbol present in the distribution.
+fn population_cost(
+    population: *const u32,
+    length: c_int,
+    trivial_sym: *mut u16,
+    is_used: *mut u8,
+) -> u64 {
+    let mut bit_entropy: VP8LBitEntropy = unsafe { mem::zeroed() };
+    let mut stats: VP8LStreaks = unsafe { mem::zeroed() };
+    unsafe {
+        VP8LGetEntropyUnrefined.expect("VP8LGetEntropyUnrefined must be set")(
+            population,
+            length,
+            &mut bit_entropy,
+            &mut stats,
+        );
+    }
+    if !trivial_sym.is_null() {
+        unsafe {
+            *trivial_sym = if bit_entropy.nonzeros == 1 {
+                bit_entropy.nonzero_code as u16
+            } else {
+                VP8L_NON_TRIVIAL_SYM
+            };
+        }
+    }
+    if !is_used.is_null() {
+        // The histogram is used if there is at least one non-zero streak.
+        unsafe {
+            *is_used = (stats.streaks[1][0] != 0 || stats.streaks[1][1] != 0) as u8;
+        }
+    }
+
+    bits_entropy_refine(&bit_entropy) + final_huffman_cost(&stats)
+}
+
+#[inline(always)]
+fn get_population_info(
+    histo: &VP8LHistogram,
+    index: HistogramIndex,
+    population: &mut *const u32,
+    length: &mut c_int,
+) {
+    match index {
+        HistogramIndex::Literal => {
+            *population = (*histo).literal;
+            *length = vp8l_histogram_num_codes((*histo).palette_code_bits);
+        }
+        HistogramIndex::Red => {
+            *population = (*histo).red.as_ptr();
+            *length = NUM_LITERAL_CODES as c_int;
+        }
+        HistogramIndex::Blue => {
+            *population = (*histo).blue.as_ptr();
+            *length = NUM_LITERAL_CODES as c_int;
+        }
+        HistogramIndex::Alpha => {
+            *population = (*histo).alpha.as_ptr();
+            *length = NUM_LITERAL_CODES as c_int;
+        }
+        HistogramIndex::Distance => {
+            *population = (*histo).distance.as_ptr();
+            *length = NUM_DISTANCE_CODES as c_int;
+        }
+    }
+}
+
+/// trivial_at_end is 1 if the two histograms only have one element that is
+/// non-zero: both the zero-th one, or both the last one.
+/// 'index' is the index of the symbol in the histogram (literal, red, blue,
+/// alpha, distance).
+#[inline(always)]
+fn get_combined_entropy(h1: &VP8LHistogram, h2: &VP8LHistogram, index: HistogramIndex) -> u64 {
+    let mut x: *const u32 = ptr::null();
+    let mut y: *const u32 = ptr::null();
+    let mut length: c_int = 0;
+    let mut stats: VP8LStreaks = unsafe { mem::zeroed() };
+    let mut bit_entropy: VP8LBitEntropy = unsafe { mem::zeroed() };
+    let is_h1_used = h1.is_used[index as usize];
+    let is_h2_used = h2.is_used[index as usize];
+    let is_trivial = h1.trivial_symbol[index as usize] != VP8L_NON_TRIVIAL_SYM
+        && h1.trivial_symbol[index as usize] == h2.trivial_symbol[index as usize];
+
+    if is_trivial || is_h1_used == 0 || is_h2_used == 0 {
+        if is_h1_used != 0 {
+            return h1.costs[index as usize];
+        }
+        return h2.costs[index as usize];
+    }
+    debug_assert!(is_h1_used != 0 && is_h2_used != 0);
+
+    get_population_info(h1, index, &mut x, &mut length);
+    get_population_info(h2, index, &mut y, &mut length);
+    unsafe {
+        VP8LGetCombinedEntropyUnrefined.expect("VP8LGetCombinedEntropyUnrefined must be set")(
+            x,
+            y,
+            length,
+            &mut bit_entropy,
+            &mut stats,
+        );
+    }
+    bits_entropy_refine(&bit_entropy) + final_huffman_cost(&stats)
+}
+
+/// Estimates the Entropy + Huffman + other block overhead size cost.
+///
+/// Estimate how many bits the combined entropy of literals and distance
+/// approximately maps to.
+pub unsafe fn vp8l_histogram_estimate_bits(h: *const VP8LHistogram) -> u64 {
+    let mut cost: u64 = 0;
+    for i in 0..5 {
+        let mut length: c_int = 0;
+        let mut population: *const u32 = ptr::null();
+        unsafe {
+            get_population_info(&*h, mem::transmute(i as c_int), &mut population, &mut length);
+        }
+        cost += population_cost(
+            population,
+            length,
+            /* trivial_sym= */ ptr::null_mut(),
+            /* is_used= */ ptr::null_mut(),
+        );
+    }
+    cost += unsafe {
+        (VP8LExtraCost.expect("VP8LExtraCost must be set")(
+            (*h).literal.offset(NUM_LITERAL_CODES as isize),
+            NUM_LENGTH_CODES as c_int,
+        ) as u64
+            + VP8LExtraCost.expect("VP8LExtraCost must be set")(
+                (*h).distance.as_ptr(),
+                NUM_DISTANCE_CODES as c_int,
+            ) as u64)
+            << LOG_2_PRECISION_BITS
+    };
+    cost
+}
+
+// -----------------------------------------------------------------------------
+// Various histogram combine/cost-eval functions
+
+/// Set a + b in b, saturating at i64::MAX.
+#[inline(always)]
+fn saturate_add(a: u64, b: &mut i64) {
+    if *b < 0 || a as i64 <= i64::MAX - *b {
+        *b += a as i64;
+    } else {
+        *b = i64::MAX;
+    }
+}
+
+/// Returns true if the cost of the combined histogram is less than the threshold.
+/// Otherwise returns false and the cost is invalid due to early bail-out.
+#[must_use]
+fn get_combined_histogram_entropy(
+    a: &VP8LHistogram,
+    b: &VP8LHistogram,
+    cost_threshold_in: i64,
+    cost: &mut u64,
+    costs: &mut [u64; 5],
+) -> bool {
+    let cost_threshold = cost_threshold_in as u64;
+    debug_assert!(a.palette_code_bits == b.palette_code_bits);
+    if cost_threshold_in <= 0 {
+        return false;
+    }
+    *cost = 0;
+
+    // No need to add the extra cost for length and distance as it is a constant
+    // that does not influence the histograms.
+    for i in 0..5 {
+        costs[i] = unsafe { get_combined_entropy(a, b, mem::transmute(i as c_int)) };
+        *cost += costs[i];
+        if *cost >= cost_threshold {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[inline(always)]
+fn histogram_add(h1: &VP8LHistogram, h2: &VP8LHistogram, hout: &mut VP8LHistogram) {
+    debug_assert!(h1.palette_code_bits == h2.palette_code_bits);
+
+    for i in 0..5 {
+        let mut length: c_int = 0;
+        let mut p1: *const u32 = ptr::null();
+        let mut p2: *const u32 = ptr::null();
+        let mut pout_const: *const u32 = ptr::null();
+        let mut pout: *mut u32 = ptr::null_mut();
+        let histogram_index = unsafe { mem::transmute(i as c_int) };
+        get_population_info(h1, histogram_index, &mut p1, &mut length);
+        get_population_info(h2, histogram_index, &mut p2, &mut length);
+        get_population_info(hout, histogram_index, &mut pout_const, &mut length);
+        // TODO: b/425837989 - Refactor get_population_info to avoid the cast.
+        pout = pout_const as *mut u32;
+        if ptr::from_ref(h2) == ptr::from_mut(hout) {
+            if h1.is_used[i] != 0 {
+                if hout.is_used[i] != 0 {
+                    unsafe {
+                        VP8LAddVectorEq.expect("VP8LAddVectorEq must be set")(p1, pout, length);
+                    }
+                } else {
+                    unsafe {
+                        memcpy(
+                            pout as *mut c_void,
+                            p1 as *const c_void,
+                            length as usize * size_of::<u32>(),
+                        );
+                    }
+                }
+            }
+        } else {
+            if h1.is_used[i] != 0 {
+                if h2.is_used[i] != 0 {
+                    unsafe {
+                        VP8LAddVector.expect("VP8LAddVector must be set")(p1, p2, pout, length);
+                    }
+                } else {
+                    unsafe {
+                        memcpy(
+                            pout as *mut c_void,
+                            p1 as *const c_void,
+                            length as usize * size_of::<u32>(),
+                        );
+                    }
+                }
+            } else if h2.is_used[i] != 0 {
+                unsafe {
+                    memcpy(
+                        pout as *mut c_void,
+                        p2 as *const c_void,
+                        length as usize * size_of::<u32>(),
+                    );
+                }
+            } else {
+                unsafe {
+                    memset(pout as *mut c_void, 0, length as usize * size_of::<u32>());
+                }
+            }
+        }
+    }
+
+    for i in 0..5 {
+        hout.trivial_symbol[i] = if h1.trivial_symbol[i] == h2.trivial_symbol[i] {
+            h1.trivial_symbol[i]
+        } else {
+            VP8L_NON_TRIVIAL_SYM
+        };
+        hout.is_used[i] = (h1.is_used[i] != 0 || h2.is_used[i] != 0) as u8;
+    }
+}
+
+fn update_histogram_cost(bit_cost: u64, costs: &[u64; 5], h: &mut VP8LHistogram) {
+    h.bit_cost = bit_cost;
+    for i in 0..5 {
+        h.costs[i] = costs[i];
+    }
+}
+
+/// Performs out = a + b, computing the cost C(a+b) - C(a) - C(b) while comparing
+/// to the threshold value 'cost_threshold'. The score returned is
+///  Score = C(a+b) - C(a) - C(b), where C(a) + C(b) is known and fixed.
+/// Since the previous score passed is 'cost_threshold', we only need to compare
+/// the partial cost against 'cost_threshold + C(a) + C(b)' to possibly bail-out
+/// early.
+/// Returns true if the cost is less than the threshold.
+/// Otherwise returns false and the cost is invalid due to early bail-out.
+#[must_use]
+fn histogram_add_eval(
+    a: &VP8LHistogram,
+    b: &VP8LHistogram,
+    out: &mut VP8LHistogram,
+    mut cost_threshold: i64,
+) -> bool {
+    let sum_cost = a.bit_cost + b.bit_cost;
+    let mut bit_cost: u64 = 0;
+    let mut costs: [u64; 5] = [0; 5];
+    saturate_add(sum_cost, &mut cost_threshold);
+    if !get_combined_histogram_entropy(a, b, cost_threshold, &mut bit_cost, &mut costs) {
+        return false;
+    }
+
+    histogram_add(a, b, out);
+    update_histogram_cost(bit_cost, &costs, out);
+    true
+}
+
+/// Same as histogram_add_eval(), except that the resulting histogram
+/// is not stored. Only the cost C(a+b) - C(a) is evaluated. We omit
+/// the term C(b) which is constant over all the evaluations.
+/// Returns true if the cost is less than the threshold.
+/// Otherwise returns false and the cost is invalid due to early bail-out.
+#[must_use]
+fn histogram_add_thresh(
+    a: &VP8LHistogram,
+    b: &VP8LHistogram,
+    mut cost_threshold: i64,
+    cost_out: &mut i64,
+) -> bool {
+    let mut cost: u64 = 0;
+    let mut costs: [u64; 5] = [0; 5];
+    saturate_add((*a).bit_cost, &mut cost_threshold);
+    if !get_combined_histogram_entropy(a, b, cost_threshold, &mut cost, &mut costs) {
+        return false;
+    }
+
+    *cost_out = (cost as i64) - (a.bit_cost as i64);
+    true
+}
+
+// -----------------------------------------------------------------------------
+
+/// The structure to keep track of cost range for the three dominant entropy
+/// symbols.
+struct DominantCostRange {
+    literal_max: u64,
+    literal_min: u64,
+    red_max: u64,
+    red_min: u64,
+    blue_max: u64,
+    blue_min: u64,
+}
+
+fn dominant_cost_range_init(c: &mut DominantCostRange) {
+    c.literal_max = 0;
+    c.literal_min = u64::MAX;
+    c.red_max = 0;
+    c.red_min = u64::MAX;
+    c.blue_max = 0;
+    c.blue_min = u64::MAX;
+}
+
+fn update_dominant_cost_range(h: &VP8LHistogram, c: &mut DominantCostRange) {
+    if c.literal_max < h.costs[HistogramIndex::Literal as usize] {
+        c.literal_max = h.costs[HistogramIndex::Literal as usize];
+    }
+    if c.literal_min > h.costs[HistogramIndex::Literal as usize] {
+        c.literal_min = h.costs[HistogramIndex::Literal as usize];
+    }
+    if c.red_max < h.costs[HistogramIndex::Red as usize] {
+        c.red_max = h.costs[HistogramIndex::Red as usize];
+    }
+    if c.red_min > h.costs[HistogramIndex::Red as usize] {
+        c.red_min = h.costs[HistogramIndex::Red as usize];
+    }
+    if c.blue_max < h.costs[HistogramIndex::Blue as usize] {
+        c.blue_max = h.costs[HistogramIndex::Blue as usize];
+    }
+    if c.blue_min > h.costs[HistogramIndex::Blue as usize] {
+        c.blue_min = h.costs[HistogramIndex::Blue as usize];
+    }
+}
+
+fn compute_histogram_cost(h: &mut VP8LHistogram) {
+    // No need to add the extra cost for length and distance as it is a constant
+    // that does not influence the histograms.
+    for i in 0..5 {
+        let mut population: *const u32 = ptr::null();
+        let mut length: c_int = 0;
+        get_population_info(h, unsafe { mem::transmute(i as c_int) }, &mut population, &mut length);
+        h.costs[i] =
+            population_cost(population, length, &mut h.trivial_symbol[i], &mut h.is_used[i]);
+    }
+    h.bit_cost = h.costs[HistogramIndex::Literal as usize]
+        + h.costs[HistogramIndex::Red as usize]
+        + h.costs[HistogramIndex::Blue as usize]
+        + h.costs[HistogramIndex::Alpha as usize]
+        + h.costs[HistogramIndex::Distance as usize];
+}
+
+fn get_bin_id_for_entropy(min: u64, max: u64, val: u64) -> c_int {
+    let range = max - min;
+    if range > 0 {
+        let delta = val - min;
+        ((NUM_PARTITIONS as f64 - 1e-6) * delta as f64 / range as f64) as c_int
+    } else {
+        0
+    }
+}
+
+fn get_histo_bin_index(h: &VP8LHistogram, c: &DominantCostRange, low_effort: c_int) -> c_int {
+    let mut bin_id = get_bin_id_for_entropy(
+        c.literal_min,
+        c.literal_max,
+        h.costs[HistogramIndex::Literal as usize],
+    );
+    debug_assert!(bin_id < NUM_PARTITIONS as c_int);
+    if low_effort == 0 {
+        bin_id = bin_id * NUM_PARTITIONS as c_int
+            + get_bin_id_for_entropy(c.red_min, c.red_max, h.costs[HistogramIndex::Red as usize]);
+        bin_id = bin_id * NUM_PARTITIONS as c_int
+            + get_bin_id_for_entropy(
+                c.blue_min,
+                c.blue_max,
+                h.costs[HistogramIndex::Blue as usize],
+            );
+        debug_assert!(bin_id < BIN_SIZE as c_int);
+    }
+    bin_id
+}
+
+/// Construct the histograms from backward references.
+fn histogram_build(
+    xsize: c_int,
+    histo_bits: c_int,
+    backward_refs: *const VP8LBackwardRefs,
+    image_histo: &mut VP8LHistogramSet,
+) {
+    let mut x: c_int = 0;
+    let mut y: c_int = 0;
+    let histo_xsize = vp8l_sub_sample_size(xsize as u32, histo_bits as u32) as c_int;
+    let histograms = image_histo.histograms;
+    let mut c = unsafe { vp8l_refs_cursor_init(backward_refs) };
+    debug_assert!(histo_bits > 0);
+    unsafe { vp8l_histogram_set_clear(image_histo) };
+    while vp8l_refs_cursor_ok(&c) {
+        let v = c.cur_pos;
+        let ix = (y >> histo_bits) * histo_xsize + (x >> histo_bits);
+        histogram_add_single_pix_or_copy(unsafe { *histograms.offset(ix as isize) }, v, None, 0);
+        x += pix_or_copy_length(v) as c_int;
+        while x >= xsize {
+            x -= xsize;
+            y += 1;
+        }
+        vp8l_refs_cursor_next(&mut c);
+    }
+}
+
+/// Copies the histograms and computes its bit_cost.
+fn histogram_copy_and_analyze(
+    orig_histo: &mut VP8LHistogramSet,
+    image_histo: &mut VP8LHistogramSet,
+) {
+    let orig_histograms = orig_histo.histograms;
+    let histograms = image_histo.histograms;
+    debug_assert!(image_histo.max_size == orig_histo.max_size);
+    image_histo.size = 0;
+    for i in 0..orig_histo.max_size {
+        let histo = unsafe { &mut **orig_histograms.offset(i as isize) };
+        compute_histogram_cost(histo);
+
+        // Skip the histogram if it is completely empty, which can happen for tiles
+        // with no information (when they are skipped because of LZ77).
+        if histo.is_used[HistogramIndex::Literal as usize] == 0
+            && histo.is_used[HistogramIndex::Red as usize] == 0
+            && histo.is_used[HistogramIndex::Blue as usize] == 0
+            && histo.is_used[HistogramIndex::Alpha as usize] == 0
+            && histo.is_used[HistogramIndex::Distance as usize] == 0
+        {
+            // The first histogram is always used.
+            debug_assert!(i > 0);
+            unsafe {
+                *orig_histograms.offset(i as isize) = ptr::null_mut();
+            }
+        } else {
+            // Copy histograms from orig_histo[] to image_histo[].
+            unsafe {
+                histogram_copy(histo, &mut **histograms.offset(image_histo.size as isize));
+            }
+            image_histo.size += 1;
+        }
+    }
+}
+
+/// Partition histograms to different entropy bins for three dominant (literal,
+/// red and blue) symbol costs and compute the histogram aggregate bit_cost.
+fn histogram_analyze_entropy_bin(image_histo: &mut VP8LHistogramSet, low_effort: c_int) {
+    let histograms = image_histo.histograms;
+    let histo_size = image_histo.size;
+    let mut cost_range = unsafe { mem::zeroed() };
+    dominant_cost_range_init(&mut cost_range);
+
+    // Analyze the dominant (literal, red and blue) entropy costs.
+    for i in 0..histo_size {
+        unsafe {
+            update_dominant_cost_range(&**histograms.offset(i as isize), &mut cost_range);
+        }
+    }
+
+    // bin-hash histograms on three of the dominant (literal, red and blue)
+    // symbol costs and store the resulting bin_id for each histogram.
+    for i in 0..histo_size {
+        unsafe {
+            (*(*histograms.offset(i as isize))).bin_id =
+                get_histo_bin_index(&**histograms.offset(i as isize), &cost_range, low_effort)
+                    as u16;
+        }
+    }
+}
+
+/// Merges some histograms with same bin_id together if it's advantageous.
+/// Sets the remaining histograms to NULL.
+/// 'combine_cost_factor' has to be divided by 100.
+fn histogram_combine_entropy_bin(
+    image_histo: &mut VP8LHistogramSet,
+    mut cur_combo: *mut VP8LHistogram,
+    num_bins: c_int,
+    combine_cost_factor: i32,
+    low_effort: c_int,
+) {
+    let histograms = image_histo.histograms;
+    struct BinInfo {
+        /// position of the histogram that accumulates all
+        /// histograms with the same bin_id`
+        first: i16,
+        /// number of combine failures per bin_id
+        num_combine_failures: u16,
+    }
+    let mut bin_info: [BinInfo; BIN_SIZE] = std::array::from_fn(|idx| {
+        if (idx as c_int) < num_bins {
+            BinInfo { first: -1, num_combine_failures: 0 }
+        } else {
+            BinInfo { first: 0, num_combine_failures: 0 }
+        }
+    });
+
+    debug_assert!(num_bins <= BIN_SIZE as c_int);
+
+    let mut idx = 0;
+    while idx < (*image_histo).size {
+        let bin_id = unsafe { (*(*histograms.offset(idx as isize))).bin_id as usize };
+        let first = bin_info[bin_id].first as c_int;
+        if first == -1 {
+            bin_info[bin_id].first = idx as i16;
+            idx += 1;
+        } else if low_effort != 0 {
+            unsafe {
+                histogram_add(
+                    &**histograms.offset(idx as isize),
+                    &**histograms.offset(first as isize),
+                    &mut **histograms.offset(first as isize),
+                );
+            }
+            histogram_set_remove_histogram(image_histo, idx);
+        } else {
+            // try to merge #idx into #first (both share the same bin_id)
+            let bit_cost = unsafe { (*(*histograms.offset(idx as isize))).bit_cost };
+            let bit_cost_thresh = -div_round((bit_cost as i64) * (combine_cost_factor as i64), 100);
+            if unsafe {
+                histogram_add_eval(
+                    &**histograms.offset(first as isize),
+                    &**histograms.offset(idx as isize),
+                    &mut *cur_combo,
+                    bit_cost_thresh,
+                )
+            } {
+                let max_combine_failures = 32;
+                // Try to merge two histograms only if the combo is a trivial one or
+                // the two candidate histograms are already non-trivial.
+                // For some images, 'try_combine' turns out to be false for a lot of
+                // histogram pairs. In that case, we fallback to combining
+                // histograms as usual to avoid increasing the header size.
+                let mut try_combine = unsafe {
+                    (*cur_combo).trivial_symbol[HistogramIndex::Red as usize]
+                        != VP8L_NON_TRIVIAL_SYM
+                        && (*cur_combo).trivial_symbol[HistogramIndex::Blue as usize]
+                            != VP8L_NON_TRIVIAL_SYM
+                        && (*cur_combo).trivial_symbol[HistogramIndex::Alpha as usize]
+                            != VP8L_NON_TRIVIAL_SYM
+                };
+                if !try_combine {
+                    try_combine = unsafe {
+                        (*(*histograms.offset(idx as isize))).trivial_symbol
+                            [HistogramIndex::Red as usize]
+                            == VP8L_NON_TRIVIAL_SYM
+                            || (*(*histograms.offset(idx as isize))).trivial_symbol
+                                [HistogramIndex::Blue as usize]
+                                == VP8L_NON_TRIVIAL_SYM
+                            || (*(*histograms.offset(idx as isize))).trivial_symbol
+                                [HistogramIndex::Alpha as usize]
+                                == VP8L_NON_TRIVIAL_SYM
+                    };
+                    try_combine &= unsafe {
+                        (*(*histograms.offset(first as isize))).trivial_symbol
+                            [HistogramIndex::Red as usize]
+                            == VP8L_NON_TRIVIAL_SYM
+                            || (*(*histograms.offset(first as isize))).trivial_symbol
+                                [HistogramIndex::Blue as usize]
+                                == VP8L_NON_TRIVIAL_SYM
+                            || (*(*histograms.offset(first as isize))).trivial_symbol
+                                [HistogramIndex::Alpha as usize]
+                                == VP8L_NON_TRIVIAL_SYM
+                    };
+                }
+                if try_combine || bin_info[bin_id].num_combine_failures >= max_combine_failures {
+                    // move the (better) merged histogram to its final slot
+                    unsafe {
+                        histogram_swap(&mut cur_combo, &mut *histograms.offset(first as isize));
+                    }
+                    histogram_set_remove_histogram(image_histo, idx);
+                } else {
+                    bin_info[bin_id].num_combine_failures += 1;
+                    idx += 1;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    if low_effort != 0 {
+        // for low_effort case, update the final cost when everything is merged
+        for idx in 0..(*image_histo).size {
+            unsafe {
+                compute_histogram_cost(&mut **histograms.offset(idx as isize));
+            }
+        }
+    }
+}
+
+/// Implement a Lehmer random number generator with a multiplicative constant of
+/// 48271 and a modulo constant of 2^31 - 1.
+fn my_rand(seed: &mut u32) -> u32 {
+    *seed = (((*seed as u64) * 48271) % 2147483647) as u32;
+    debug_assert!(*seed > 0);
+    *seed
+}
+
+// -----------------------------------------------------------------------------
+// Histogram pairs priority queue
+
+/// Pair of histograms. Negative idx1 value means that pair is out-of-date.
+#[derive(Clone)]
+struct HistogramPair {
+    idx1: c_int,
+    idx2: c_int,
+    cost_diff: i64,
+    cost_combo: u64,
+    costs: [u64; 5],
+}
+
+struct HistoQueue {
+    queue: *mut HistogramPair,
+    size: c_int,
+    max_size: c_int,
+}
+
+fn histo_queue_init(histo_queue: &mut HistoQueue, max_size: c_int) -> bool {
+    histo_queue.size = 0;
+    histo_queue.max_size = max_size;
+    // We allocate max_size + 1 because the last element at index "size" is
+    // used as temporary data (and it could be up to max_size).
+    histo_queue.queue =
+        webp_safe_malloc((max_size + 1) as u64, size_of::<HistogramPair>()) as *mut HistogramPair;
+    !histo_queue.queue.is_null()
+}
+
+fn histo_queue_clear(histo_queue: &mut HistoQueue) {
+    webp_safe_free(histo_queue.queue.cast());
+    histo_queue.size = 0;
+    histo_queue.max_size = 0;
+}
+
+/// Pop a specific pair in the queue by replacing it with the last one
+/// and shrinking the queue.
+fn histo_queue_pop_pair(histo_queue: &mut HistoQueue, pair: &mut HistogramPair) {
+    debug_assert!(
+        ptr::from_mut(pair) >= histo_queue.queue
+            && ptr::from_mut(pair) < unsafe { histo_queue.queue.offset(histo_queue.size as isize) }
+    );
+    debug_assert!(histo_queue.size > 0);
+    *pair = unsafe { (*histo_queue.queue.offset(((*histo_queue).size - 1) as isize)).clone() };
+    histo_queue.size -= 1;
+}
+
+/// Check whether a pair in the queue should be updated as head or not.
+fn histo_queue_update_head(histo_queue: &mut HistoQueue, pair: &mut HistogramPair) {
+    debug_assert!(pair.cost_diff < 0);
+    debug_assert!(
+        ptr::from_mut(pair) >= histo_queue.queue
+            && ptr::from_mut(pair) < unsafe { histo_queue.queue.offset(histo_queue.size as isize) }
+    );
+    debug_assert!(histo_queue.size > 0);
+    if (*pair).cost_diff < unsafe { (*histo_queue.queue.offset(0)).cost_diff } {
+        // Replace the best pair.
+        mem::swap(pair, unsafe { &mut *histo_queue.queue.offset(0) });
+    }
+}
+
+/// Replaces the bad_id with good_id in the pair.
+fn histo_queue_fix_pair(bad_id: c_int, good_id: c_int, pair: &mut HistogramPair) {
+    if pair.idx1 == bad_id {
+        pair.idx1 = good_id;
+    }
+    if pair.idx2 == bad_id {
+        pair.idx2 = good_id;
+    }
+    if pair.idx1 > pair.idx2 {
+        let tmp = pair.idx1;
+        pair.idx1 = pair.idx2;
+        pair.idx2 = tmp;
+    }
+}
+
+/// Update the cost diff and combo of a pair of histograms. This needs to be
+/// called when the histograms have been merged with a third one.
+/// Returns true if the cost diff is less than the threshold.
+/// Otherwise returns false and the cost is invalid due to early bail-out.
+#[must_use]
+fn histo_queue_update_pair(
+    h1: &VP8LHistogram,
+    h2: &VP8LHistogram,
+    mut cost_threshold: i64,
+    pair: &mut HistogramPair,
+) -> bool {
+    let sum_cost = h1.bit_cost + h2.bit_cost;
+    saturate_add(sum_cost, &mut cost_threshold);
+    if !get_combined_histogram_entropy(
+        h1,
+        h2,
+        cost_threshold,
+        &mut pair.cost_combo,
+        &mut pair.costs,
+    ) {
+        return false;
+    }
+    pair.cost_diff = (pair.cost_combo as i64) - (sum_cost as i64);
+    true
+}
+
+/// Create a pair from indices "idx1" and "idx2" provided its cost
+/// is inferior to "threshold", a negative entropy.
+/// It returns the cost of the pair, or 0 if it superior to threshold.
+fn histo_queue_push(
+    histo_queue: &mut HistoQueue,
+    histograms: *mut *mut VP8LHistogram,
+    mut idx1: c_int,
+    mut idx2: c_int,
+    threshold: i64,
+) -> i64 {
+    // Stop here if the queue is full.
+    if histo_queue.size == histo_queue.max_size {
+        return 0;
+    }
+    debug_assert!(threshold <= 0);
+    if idx1 > idx2 {
+        let tmp = idx2;
+        idx2 = idx1;
+        idx1 = tmp;
+    }
+    let mut pair = HistogramPair { idx1, idx2, cost_diff: 0, cost_combo: 0, costs: [0; 5] };
+    let h1 = unsafe { *histograms.offset(idx1 as isize) };
+    let h2 = unsafe { *histograms.offset(idx2 as isize) };
+
+    // Do not even consider the pair if it does not improve the entropy.
+    if unsafe { !histo_queue_update_pair(&*h1, &*h2, threshold, &mut pair) } {
+        return 0;
+    }
+
+    unsafe {
+        *histo_queue.queue.offset(histo_queue.size as isize) = pair.clone();
+    }
+    histo_queue.size += 1;
+    histo_queue_update_head(histo_queue, unsafe {
+        &mut *(*histo_queue).queue.offset((histo_queue.size - 1) as isize)
+    });
+
+    pair.cost_diff
+}
+
+// -----------------------------------------------------------------------------
+
+/// Combines histograms by continuously choosing the one with the highest cost
+/// reduction.
+fn histogram_combine_greedy(image_histo: &mut VP8LHistogramSet) -> c_int {
+    let mut ok: c_int = 0;
+    let image_histo_size = image_histo.size;
+    let histograms = image_histo.histograms;
+    // Priority queue of histogram pairs.
+    let mut histo_queue = unsafe { mem::zeroed() };
+
+    // image_histo_size^2 for the queue size is safe. If you look at
+    // histogram_combine_greedy, and imagine that UpdateQueueFront always pushes
+    // data to the queue, you insert at most:
+    // - image_histo_size*(image_histo_size-1)/2 (the first two for loops)
+    // - image_histo_size - 1 in the last for loop at the first iteration of the while loop,
+    //   image_histo_size - 2 at the second iteration ... therefore
+    //   image_histo_size*(image_histo_size-1)/2 overall too
+    if !histo_queue_init(&mut histo_queue, image_histo_size * image_histo_size) {
+        return goto_end(histo_queue, ok);
+    }
+
+    // Initialize the queue.
+    for i in 0..image_histo_size {
+        for j in (i + 1)..image_histo_size {
+            histo_queue_push(&mut histo_queue, histograms, i, j, 0);
+        }
+    }
+
+    while histo_queue.size > 0 {
+        let idx1 = unsafe { (*histo_queue.queue).idx1 };
+        let idx2 = unsafe { (*histo_queue.queue).idx2 };
+        unsafe {
+            histogram_add(
+                &**histograms.offset(idx2 as isize),
+                &**histograms.offset(idx1 as isize),
+                &mut **histograms.offset(idx1 as isize),
+            );
+            update_histogram_cost(
+                (*histo_queue.queue).cost_combo,
+                &(*histo_queue.queue).costs,
+                &mut **histograms.offset(idx1 as isize),
+            );
+        }
+
+        // Remove merged histogram.
+        histogram_set_remove_histogram(image_histo, idx2);
+
+        // Remove pairs intersecting the just combined best pair.
+        let mut i = 0;
+        while i < histo_queue.size {
+            let p = unsafe { &mut *histo_queue.queue.offset(i as isize) };
+            if p.idx1 == idx1 || p.idx2 == idx1 || p.idx1 == idx2 || p.idx2 == idx2 {
+                histo_queue_pop_pair(&mut histo_queue, p);
+            } else {
+                histo_queue_fix_pair(image_histo.size, idx2, p);
+                histo_queue_update_head(&mut histo_queue, p);
+                i += 1;
+            }
+        }
+
+        // Push new pairs formed with combined histogram to the queue.
+        for i in 0..(*image_histo).size {
+            if i == idx1 {
+                continue;
+            }
+            histo_queue_push(&mut histo_queue, image_histo.histograms, idx1, i, 0);
+        }
+    }
+
+    ok = 1;
+
+    fn goto_end(mut histo_queue: HistoQueue, ok: c_int) -> c_int {
+        histo_queue_clear(&mut histo_queue);
+        ok
+    }
+    goto_end(histo_queue, ok)
+}
+
+/// Perform histogram aggregation using a stochastic approach.
+/// 'do_greedy' is set to 1 if a greedy approach needs to be performed
+/// afterwards, 0 otherwise.
+fn histogram_combine_stochastic(
+    image_histo: &mut VP8LHistogramSet,
+    min_cluster_size: c_int,
+    do_greedy: &mut bool,
+) -> bool {
+    let mut seed: u32 = 1;
+    let mut tries_with_no_success: c_int = 0;
+    let outer_iters = image_histo.size;
+    let num_tries_no_success = outer_iters / 2;
+    let histograms = image_histo.histograms;
+    // Priority queue of histogram pairs. Its size of 'histo_queue_size'
+    // impacts the quality of the compression and the speed: the smaller the
+    // faster but the worse for the compression.
+    let mut histo_queue = unsafe { mem::zeroed() };
+    let histo_queue_size: c_int = 9;
+    let mut ok = false;
+
+    if image_histo.size < min_cluster_size {
+        *do_greedy = true;
+        return true;
+    }
+
+    if !histo_queue_init(&mut histo_queue, histo_queue_size) {
+        return goto_end(histo_queue, ok);
+    }
+
+    // Collapse similar histograms in 'image_histo'.
+    let mut iter = 0;
+    while iter < outer_iters && image_histo.size >= min_cluster_size && {
+        tries_with_no_success += 1;
+        tries_with_no_success < num_tries_no_success
+    } {
+        let mut best_cost =
+            if histo_queue.size == 0 { 0 } else { unsafe { (*histo_queue.queue).cost_diff } };
+        let mut best_idx1 = -1;
+        let mut best_idx2 = 1;
+        let rand_range = (image_histo.size - 1) as u32 * (image_histo.size as u32);
+        // (image_histo->size) / 2 was chosen empirically. Less means faster but
+        // worse compression.
+        let num_tries = (image_histo.size) / 2;
+
+        // Pick random samples.
+        for j in 0..num_tries {
+            if !(image_histo.size >= 2) {
+                break;
+            }
+            // Choose two different histograms at random and try to combine them.
+            let tmp = my_rand(&mut seed) % rand_range;
+            let mut idx1 = (tmp / (image_histo.size as u32 - 1)) as c_int;
+            let mut idx2 = (tmp % (image_histo.size as u32 - 1)) as c_int;
+            if idx2 >= idx1 {
+                idx2 += 1;
+            }
+
+            // Calculate cost reduction on combination.
+            let curr_cost = histo_queue_push(&mut histo_queue, histograms, idx1, idx2, best_cost);
+            if curr_cost < 0 {
+                // found a better pair?
+                best_cost = curr_cost;
+                // Empty the queue if we reached full capacity.
+                if histo_queue.size == histo_queue.max_size {
+                    break;
+                }
+            }
+        }
+        if histo_queue.size == 0 {
+            iter += 1;
+            continue;
+        }
+
+        // Get the best histograms.
+        best_idx1 = unsafe { (*histo_queue.queue).idx1 };
+        best_idx2 = unsafe { (*histo_queue.queue).idx2 };
+        debug_assert!(best_idx1 < best_idx2);
+        // Merge the histograms and remove best_idx2 from the queue.
+        unsafe {
+            histogram_add(
+                &**histograms.offset(best_idx2 as isize),
+                &**histograms.offset(best_idx1 as isize),
+                &mut **histograms.offset(best_idx1 as isize),
+            );
+            update_histogram_cost(
+                (*histo_queue.queue).cost_combo,
+                &(*histo_queue.queue).costs,
+                &mut **histograms.offset(best_idx1 as isize),
+            );
+        }
+        histogram_set_remove_histogram(&mut *image_histo, best_idx2);
+        // Parse the queue and update each pair that deals with best_idx1,
+        // best_idx2 or image_histo_size.
+        let mut j = 0;
+        while j < histo_queue.size {
+            let p = unsafe { &mut *histo_queue.queue.offset(j as isize) };
+            let is_idx1_best = p.idx1 == best_idx1 || p.idx1 == best_idx2;
+            let is_idx2_best = p.idx2 == best_idx1 || p.idx2 == best_idx2;
+            // The front pair could have been duplicated by a random pick so
+            // check for it all the time nevertheless.
+            if is_idx1_best && is_idx2_best {
+                histo_queue_pop_pair(&mut histo_queue, p);
+                continue;
+            }
+            // Any pair containing one of the two best indices should only refer to
+            // best_idx1. Its cost should also be updated.
+            if is_idx1_best || is_idx2_best {
+                histo_queue_fix_pair(best_idx2, best_idx1, p);
+                // Re-evaluate the cost of an updated pair.
+                if unsafe {
+                    !histo_queue_update_pair(
+                        &**histograms.offset((*p).idx1 as isize),
+                        &**histograms.offset((*p).idx2 as isize),
+                        0,
+                        p,
+                    )
+                } {
+                    histo_queue_pop_pair(&mut histo_queue, p);
+                    continue;
+                }
+            }
+            histo_queue_fix_pair(image_histo.size, best_idx2, p);
+            histo_queue_update_head(&mut histo_queue, p);
+            j += 1;
+        }
+        tries_with_no_success = 0;
+        iter += 1;
+    }
+    *do_greedy = image_histo.size <= min_cluster_size;
+    ok = true;
+
+    fn goto_end(mut histo_queue: HistoQueue, ok: bool) -> bool {
+        histo_queue_clear(&mut histo_queue);
+        ok
+    }
+    goto_end(histo_queue, ok)
+}
+
+// -----------------------------------------------------------------------------
+// Histogram refinement
+
+/// Find the best 'out' histogram for each of the 'in' histograms.
+/// At call-time, 'out' contains the histograms of the clusters.
+/// Note: we assume that out[]->bit_cost is already up-to-date.
+fn histogram_remap(in_: &VP8LHistogramSet, out: &mut VP8LHistogramSet, symbols: *mut u32) {
+    let in_histo = in_.histograms;
+    let out_histo = out.histograms;
+    let in_size = out.max_size;
+    let out_size = out.size;
+    if out_size > 1 {
+        for i in 0..in_size {
+            let mut best_out = 0;
+            let mut best_bits = i64::MAX;
+            unsafe {
+                if (*in_histo.offset(i as isize)).is_null() {
+                    // Arbitrarily set to the previous value if unused to help future LZ77.
+                    *symbols.offset(i as isize) = *symbols.offset((i - 1) as isize);
+                    continue;
+                }
+            }
+            for k in 0..out_size {
+                let mut cur_bits: i64 = 0;
+                if unsafe {
+                    histogram_add_thresh(
+                        &**out_histo.offset(k as isize),
+                        &**in_histo.offset(i as isize),
+                        best_bits,
+                        &mut cur_bits,
+                    )
+                } {
+                    best_bits = cur_bits;
+                    best_out = k;
+                }
+            }
+            unsafe {
+                *symbols.offset(i as isize) = best_out as u32;
+            }
+        }
+    } else {
+        debug_assert!(out_size == 1);
+        for i in 0..in_size {
+            unsafe {
+                *symbols.offset(i as isize) = 0;
+            }
+        }
+    }
+
+    // Recompute each out based on raw and symbols.
+    unsafe { vp8l_histogram_set_clear(out) };
+    out.size = out_size;
+
+    for i in 0..in_size {
+        unsafe {
+            if (*in_histo.offset(i as isize)).is_null() {
+                continue;
+            }
+            let idx = *symbols.offset(i as isize) as isize;
+            histogram_add(
+                &**in_histo.offset(i as isize),
+                &**out_histo.offset(idx),
+                &mut **out_histo.offset(idx),
+            );
+        }
+    }
+}
+
+fn get_combine_cost_factor(histo_size: c_int, quality: c_int) -> i32 {
+    let mut combine_cost_factor = 16;
+    if quality < 90 {
+        if histo_size > 256 {
+            combine_cost_factor /= 2;
+        }
+        if histo_size > 512 {
+            combine_cost_factor /= 2;
+        }
+        if histo_size > 1024 {
+            combine_cost_factor /= 2;
+        }
+        if quality <= 50 {
+            combine_cost_factor /= 2;
+        }
+    }
+    combine_cost_factor
+}
+
+/// Builds the histogram image. pic and percent are for progress.
+/// Returns false in case of error (stored in pic->error_code).
+pub unsafe fn vp8l_get_histo_image_symbols(
+    xsize: c_int,
+    ysize: c_int,
+    refs: *const VP8LBackwardRefs,
+    quality: c_int,
+    low_effort: c_int,
+    histogram_bits: c_int,
+    cache_bits: c_int,
+    image_histo: *mut VP8LHistogramSet,
+    tmp_histo: *mut VP8LHistogram,
+    histogram_symbols: *mut u32,
+    pic: *const WebPPicture,
+    percent_range: c_int,
+    percent: *mut c_int,
+) -> c_int {
+    let histo_xsize = if histogram_bits != 0 {
+        vp8l_sub_sample_size(xsize as u32, histogram_bits as u32) as c_int
+    } else {
+        1
+    };
+    let histo_ysize = if histogram_bits != 0 {
+        vp8l_sub_sample_size(ysize as u32, histogram_bits as u32) as c_int
+    } else {
+        1
+    };
+    let image_histo_raw_size = histo_xsize * histo_ysize;
+    let orig_histo = unsafe { vp8l_allocate_histogram_set(image_histo_raw_size, cache_bits) };
+    // Don't attempt linear bin-partition heuristic for
+    // histograms of small sizes (as bin_map will be very sparse) and
+    // maximum quality q==100 (to preserve the compression gains at that level).
+    let entropy_combine_num_bins =
+        if low_effort != 0 { NUM_PARTITIONS as c_int } else { BIN_SIZE as c_int };
+
+    if orig_histo.is_null() {
+        unsafe {
+            webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
+        }
+        return goto_error(orig_histo, pic);
+    }
+    let orig_histo = unsafe { &mut *orig_histo };
+    let image_histo = unsafe { &mut *image_histo };
+
+    // Construct the histograms from backward references.
+    histogram_build(xsize, histogram_bits, refs, orig_histo);
+    histogram_copy_and_analyze(orig_histo, image_histo);
+    let entropy_combine =
+        ((image_histo.size > entropy_combine_num_bins * 2) && (quality < 100)) as c_int;
+
+    if entropy_combine != 0 {
+        let combine_cost_factor = get_combine_cost_factor(image_histo_raw_size, quality);
+
+        histogram_analyze_entropy_bin(&mut *image_histo, low_effort);
+        // Collapse histograms with similar entropy.
+        histogram_combine_entropy_bin(
+            image_histo,
+            tmp_histo,
+            entropy_combine_num_bins,
+            combine_cost_factor,
+            low_effort,
+        );
+    }
+
+    // Don't combine the histograms using stochastic and greedy heuristics for
+    // low-effort compression mode.
+    if low_effort == 0 || entropy_combine == 0 {
+        // cubic ramp between 1 and MAX_HISTO_GREEDY:
+        let threshold_size = (1 + div_round(
+            (quality as i64)
+                * (quality as i64)
+                * (quality as i64)
+                * ((MAX_HISTO_GREEDY - 1) as i64),
+            100 * 100 * 100,
+        )) as c_int;
+        let mut do_greedy = false;
+        if !histogram_combine_stochastic(&mut *image_histo, threshold_size, &mut do_greedy) {
+            unsafe {
+                webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
+            }
+            return goto_error(orig_histo, pic);
+        }
+        if do_greedy {
+            if histogram_combine_greedy(&mut *image_histo) == 0 {
+                unsafe {
+                    webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
+                }
+                return goto_error(orig_histo, pic);
+            }
+        }
+    }
+
+    // Find the optimal map from original histograms to the final ones.
+    histogram_remap(orig_histo, &mut *image_histo, histogram_symbols);
+
+    if unsafe { webp_report_progress(pic, *percent + percent_range, percent) } == 0 {
+        return goto_error(orig_histo, pic);
+    }
+
+    fn goto_error(orig_histo: *mut VP8LHistogramSet, pic: *const WebPPicture) -> c_int {
+        unsafe {
+            vp8l_free_histogram_set(orig_histo);
+            ((*pic).error_code == WebPEncodingError::Vp8EncOk) as c_int
+        }
+    }
+    goto_error(orig_histo, pic)
+}

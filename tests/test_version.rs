@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://developers.google.com/open-source/licenses/bsd
 
-use libwebp_rs::webp::decode::WEBP_DECODER_ABI_VERSION;
-use libwebp_rs::webp::encode::WEBP_ENCODER_ABI_VERSION;
+use webp_rs::webp::decode::WEBP_DECODER_ABI_VERSION;
+use webp_rs::webp::encode::WEBP_ENCODER_ABI_VERSION;
 
 // Basic test to check that the ABI version is set.
 #[test]

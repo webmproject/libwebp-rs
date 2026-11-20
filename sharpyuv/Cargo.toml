@@ -1,0 +1,31 @@
+# Copyright 2026 Google LLC
+#
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file or at
+# https://developers.google.com/open-source/licenses/bsd
+
+[package]
+name = "libsharpyuv-rs"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "sharpyuv_rs"
+path = "lib.rs"
+crate-type = ["staticlib", "rlib"]
+doctest = false
+
+[dependencies]
+libc = "0.2"
+
+[features]
+default = ["capi_prefix", "webp_use_thread"]
+capi_prefix = []
+webp_use_thread = []
+fast_unsafe = []
+webp_swap_16bit_csp = []
+webp_have_neon_rtcd = []
+webp_msan = []
+
+[dev-dependencies]
+googletest = "0.14"

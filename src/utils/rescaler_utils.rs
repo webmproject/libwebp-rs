@@ -1,0 +1,645 @@
+// Copyright 2026 Google LLC
+//
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
+// -----------------------------------------------------------------------------
+//
+//! Rescaling functions
+
+use crate::utils::check_size_overflow;
+use libc::c_int;
+
+use crate::dsp::{WebPRescalerDspInit, WebPRescalerExportRow, WebPRescalerImportRow};
+
+/// fixed-point precision for multiplies
+pub const WEBP_RESCALER_RFIX: u32 = 32;
+pub const WEBP_RESCALER_ONE: u64 = 1u64 << WEBP_RESCALER_RFIX;
+
+#[inline(always)]
+pub fn webp_rescaler_frac(x: u32, y: u32) -> u32 {
+    (((x as u64) << WEBP_RESCALER_RFIX) / (y as u64)) as u32
+}
+
+/// Structure used for on-the-fly rescaling
+/// type for side-buffer
+pub type RescalerT = u32;
+
+#[repr(C)]
+pub struct WebPRescaler {
+    /// true if we're expanding in the x direction
+    pub x_expand: c_int,
+    /// true if we're expanding in the y direction
+    pub y_expand: c_int,
+    /// bytes to jump between pixels
+    pub num_channels: c_int,
+    /// fixed-point scaling factors
+    pub fx_scale: u32,
+    pub fy_scale: u32,
+    pub fxy_scale: u32,
+    /// vertical accumulator
+    pub y_accum: c_int,
+    /// vertical increments
+    pub y_add: c_int,
+    pub y_sub: c_int,
+    /// horizontal increments
+    pub x_add: c_int,
+    pub x_sub: c_int,
+    /// source dimensions
+    pub src_width: c_int,
+    pub src_height: c_int,
+    /// destination dimensions
+    pub dst_width: c_int,
+    pub dst_height: c_int,
+    /// row counters for input and output
+    pub src_y: c_int,
+    pub dst_y: c_int,
+    pub dst: *mut u8,
+    pub dst_stride: c_int,
+    /// work buffer
+    pub irow: *mut RescalerT,
+    pub frow: *mut RescalerT,
+}
+
+use std::ptr;
+
+/// Initialize a rescaler given scratch area 'work' and dimensions of src & dst.
+/// Returns false in case of error.
+pub unsafe fn webp_rescaler_init(
+    rescaler: *mut WebPRescaler,
+    src_width: c_int,
+    src_height: c_int,
+    dst: *mut u8,
+    dst_width: c_int,
+    dst_height: c_int,
+    dst_stride: c_int,
+    num_channels: c_int,
+    work: *mut RescalerT,
+) -> c_int {
+    let total_size =
+        2 * (dst_width as u64) * (num_channels as u64) * (std::mem::size_of::<RescalerT>() as u64);
+
+    if !check_size_overflow(total_size) {
+        return 0;
+    }
+
+    // SAFETY: `rescaler` is a valid, aligned, non-null pointer to a `WebPRescaler` that is not
+    // aliased and does not overlap `work`.
+    let rescaler = unsafe { &mut *rescaler };
+    rescaler.x_expand = (src_width < dst_width) as c_int;
+    rescaler.y_expand = (src_height < dst_height) as c_int;
+    rescaler.src_width = src_width;
+    rescaler.src_height = src_height;
+    rescaler.dst_width = dst_width;
+    rescaler.dst_height = dst_height;
+    rescaler.src_y = 0;
+    rescaler.dst_y = 0;
+    rescaler.dst = dst;
+    rescaler.dst_stride = dst_stride;
+    rescaler.num_channels = num_channels;
+    rescaler.irow = work;
+    unsafe {
+        rescaler.frow = work.add((num_channels * dst_width) as usize);
+        ptr::write_bytes(work as *mut u8, 0, total_size as usize);
+    }
+
+    // for 'x_expand', we use bilinear interpolation
+    rescaler.x_add = if rescaler.x_expand != 0 { dst_width - 1 } else { src_width };
+    rescaler.x_sub = if rescaler.x_expand != 0 { src_width - 1 } else { dst_width };
+    if rescaler.x_expand == 0 {
+        // fx_scale is not used otherwise
+        rescaler.fx_scale = webp_rescaler_frac(1, rescaler.x_sub as u32);
+    }
+    // vertical scaling parameters
+    rescaler.y_add = if rescaler.y_expand != 0 { src_height - 1 } else { src_height };
+    rescaler.y_sub = if rescaler.y_expand != 0 { dst_height - 1 } else { dst_height };
+    rescaler.y_accum = if rescaler.y_expand != 0 { rescaler.y_sub } else { rescaler.y_add };
+
+    if rescaler.y_expand == 0 {
+        // This is WEBP_RESCALER_FRAC(dst_height, x_add * y_add) without the cast.
+        // Its value is <= WEBP_RESCALER_ONE, because dst_height <= rescaler->y_add
+        // and rescaler->x_add >= 1;
+        let num = (dst_height as u64) * WEBP_RESCALER_ONE;
+        let den = (rescaler.x_add as u64) * (rescaler.y_add as u64);
+        let ratio = num / den;
+        if ratio != (ratio as u32) as u64 {
+            // When ratio == WEBP_RESCALER_ONE, we can't represent the ratio with the
+            // current fixed-point precision. This happens when src_height ==
+            // rescaler->y_add (which == src_height), and rescaler->x_add == 1.
+            // => We special-case fxy_scale = 0, in WebPRescalerExportRow().
+            rescaler.fxy_scale = 0;
+        } else {
+            rescaler.fxy_scale = ratio as u32;
+        }
+        rescaler.fy_scale = webp_rescaler_frac(1, rescaler.y_sub as u32);
+    } else {
+        rescaler.fy_scale = webp_rescaler_frac(1, rescaler.x_add as u32);
+        // rescaler->fxy_scale is unused here.
+    }
+
+    unsafe { WebPRescalerDspInit() };
+    1
+}
+
+/// If either 'scaled_width' or 'scaled_height' (but not both) is 0 the value
+/// will be calculated preserving the aspect ratio, otherwise the values are
+/// left unmodified. Returns true on success, false if either value is 0 after
+/// performing the scaling calculation.
+#[unsafe(export_name = prefix!(WebPRescalerGetScaledDimensions))]
+pub unsafe extern "C" fn WebPRescalerGetScaledDimensions(
+    src_width: c_int,
+    src_height: c_int,
+    scaled_width: *mut c_int,
+    scaled_height: *mut c_int,
+) -> c_int {
+    debug_assert!(!scaled_width.is_null());
+    debug_assert!(!scaled_height.is_null());
+
+    unsafe {
+        if src_width < 0 || src_height < 0 || *scaled_width < 0 || *scaled_height < 0 {
+            return 0;
+        }
+
+        let mut width = *scaled_width;
+        let mut height = *scaled_height;
+        let max_size = c_int::MAX / 2;
+
+        // if width is unspecified, scale original proportionally to height ratio.
+        if width == 0 && src_height > 0 {
+            width = ((((src_width as u64).wrapping_mul(height as u64))
+                .wrapping_add(src_height as u64 - 1))
+                / (src_height as u64)) as c_int;
+        }
+        // if height is unspecified, scale original proportionally to width ratio.
+        if height == 0 && src_width > 0 {
+            height = ((((src_height as u64).wrapping_mul(width as u64))
+                .wrapping_add(src_width as u64 - 1))
+                / (src_width as u64)) as c_int;
+        }
+        // Check if the overall dimensions still make sense.
+        if width <= 0 || height <= 0 || width > max_size || height > max_size {
+            return 0;
+        }
+
+        *scaled_width = width;
+        *scaled_height = height;
+    }
+    1
+}
+
+//------------------------------------------------------------------------------
+// all-in-one calls
+
+/// Returns the number of input lines needed next to produce one output line,
+/// considering that the maximum available input lines are 'max_num_lines'.
+pub unsafe fn webp_rescale_needed_lines(
+    rescaler: *const WebPRescaler,
+    max_num_lines: c_int,
+) -> c_int {
+    unsafe {
+        let num_lines = ((*rescaler).y_accum + (*rescaler).y_sub - 1) / (*rescaler).y_sub;
+        if num_lines > max_num_lines {
+            max_num_lines
+        } else {
+            num_lines
+        }
+    }
+}
+
+/// Import multiple rows over all channels, until at least one row is ready to
+/// be exported. Returns the actual number of lines that were imported.
+pub unsafe fn WebPRescalerImport(
+    rescaler: *mut WebPRescaler,
+    num_lines: c_int,
+    mut src: *const u8,
+    src_stride: c_int,
+) -> c_int {
+    let mut total_imported = 0;
+    unsafe {
+        while total_imported < num_lines && !webp_rescaler_has_pending_output(rescaler) {
+            if (*rescaler).y_expand != 0 {
+                let tmp = (*rescaler).irow;
+                (*rescaler).irow = (*rescaler).frow;
+                (*rescaler).frow = tmp;
+            }
+            WebPRescalerImportRow(rescaler, src);
+            if (*rescaler).y_expand == 0 {
+                // Accumulate the contribution of the new row.
+                for x in 0..((*rescaler).num_channels * (*rescaler).dst_width) {
+                    *(*rescaler).irow.add(x as usize) = (*(*rescaler).irow.add(x as usize))
+                        .wrapping_add(*(*rescaler).frow.add(x as usize));
+                }
+            }
+            (*rescaler).src_y += 1;
+            src = src.add(src_stride as usize);
+            total_imported += 1;
+            (*rescaler).y_accum -= (*rescaler).y_sub;
+        }
+    }
+    total_imported
+}
+
+/// Export as many rows as possible. Return the numbers of rows written.
+pub unsafe fn webp_rescaler_export(rescaler: *mut WebPRescaler) -> c_int {
+    let mut total_exported = 0;
+    unsafe {
+        while webp_rescaler_has_pending_output(rescaler) {
+            WebPRescalerExportRow(rescaler);
+            total_exported += 1;
+        }
+    }
+    total_exported
+}
+
+/// Return true if input is finished
+#[inline(always)]
+pub fn webp_rescaler_input_done(rescaler: *const WebPRescaler) -> bool {
+    unsafe { (*rescaler).src_y >= (*rescaler).src_height }
+}
+
+/// Return true if output is finished
+#[inline(always)]
+pub fn webp_rescaler_output_done(rescaler: *const WebPRescaler) -> bool {
+    unsafe { (*rescaler).dst_y >= (*rescaler).dst_height }
+}
+
+/// Return true if there are pending output rows ready.
+#[inline(always)]
+pub fn webp_rescaler_has_pending_output(rescaler: *const WebPRescaler) -> bool {
+    unsafe { !webp_rescaler_output_done(rescaler) && ((*rescaler).y_accum <= 0) }
+}
+
+//------------------------------------------------------------------------------
+
+// This test module is added as a part of the Rust port.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use std::mem::MaybeUninit;
+
+    struct TestRescaler {
+        rescaler: WebPRescaler,
+        dst: Vec<u8>,
+        work: Vec<u32>,
+    }
+
+    fn setup_rescaler(
+        src_width: c_int,
+        src_height: c_int,
+        dst_width: c_int,
+        dst_height: c_int,
+        num_channels: c_int,
+    ) -> TestRescaler {
+        let dst_stride = dst_width * num_channels;
+        let mut dst: Vec<u8> = vec![0; (dst_height * dst_stride) as usize];
+        let mut work: Vec<u32> = vec![0; (2 * dst_width * num_channels) as usize];
+        let mut rescaler_uninit = MaybeUninit::<WebPRescaler>::zeroed();
+
+        let result = unsafe {
+            webp_rescaler_init(
+                rescaler_uninit.as_mut_ptr(),
+                src_width,
+                src_height,
+                dst.as_mut_ptr(),
+                dst_width,
+                dst_height,
+                dst_stride,
+                num_channels,
+                work.as_mut_ptr(),
+            )
+        };
+        assert_eq!(result, 1);
+        let rescaler = unsafe { rescaler_uninit.assume_init() };
+        TestRescaler { rescaler, dst, work }
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_init_downscale() -> Result<()> {
+        let src_width = 100;
+        let src_height = 80;
+        let dst_width = 50;
+        let dst_height = 40;
+        let num_channels = 4;
+
+        let test_rescaler =
+            setup_rescaler(src_width, src_height, dst_width, dst_height, num_channels);
+        let rescaler = &test_rescaler.rescaler;
+
+        verify_that!(rescaler.src_width, eq(src_width))?;
+        verify_that!(rescaler.src_height, eq(src_height))?;
+        verify_that!(rescaler.dst_width, eq(dst_width))?;
+        verify_that!(rescaler.dst_height, eq(dst_height))?;
+        verify_that!(rescaler.num_channels, eq(num_channels))?;
+        verify_that!(rescaler.dst_stride, eq(dst_width * num_channels))?;
+        verify_that!(rescaler.dst, eq(test_rescaler.dst.as_ptr() as *mut u8))?;
+
+        verify_that!(rescaler.x_expand, eq(0))?;
+        verify_that!(rescaler.y_expand, eq(0))?;
+
+        verify_that!(rescaler.x_add, eq(src_width))?;
+        verify_that!(rescaler.x_sub, eq(dst_width))?;
+        verify_that!(rescaler.y_add, eq(src_height))?;
+        verify_that!(rescaler.y_sub, eq(dst_height))?;
+
+        verify_that!(rescaler.fx_scale, eq(webp_rescaler_frac(1, rescaler.x_sub as u32)))?;
+
+        let num = (dst_height as u64) * WEBP_RESCALER_ONE;
+        let den = (rescaler.x_add as u64) * (rescaler.y_add as u64);
+        let ratio = num / den;
+        let expected_fxy_scale = if ratio != (ratio as u32) as u64 { 0 } else { ratio as u32 };
+        verify_that!(rescaler.fxy_scale, eq(expected_fxy_scale))?;
+
+        verify_that!(rescaler.fy_scale, eq(webp_rescaler_frac(1, rescaler.y_sub as u32)))?;
+
+        verify_that!(rescaler.y_accum, eq(rescaler.y_add))?;
+
+        verify_that!(rescaler.src_y, eq(0))?;
+        verify_that!(rescaler.dst_y, eq(0))?;
+
+        verify_that!(rescaler.irow, eq(test_rescaler.work.as_ptr() as *mut u32))?;
+        verify_that!(
+            rescaler.frow,
+            eq(unsafe {
+                (test_rescaler.work.as_ptr() as *mut u32).add((num_channels * dst_width) as usize)
+            })
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_init_upscale() -> Result<()> {
+        let src_width = 50;
+        let src_height = 40;
+        let dst_width = 100;
+        let dst_height = 80;
+        let num_channels = 4;
+
+        let test_rescaler =
+            setup_rescaler(src_width, src_height, dst_width, dst_height, num_channels);
+        let rescaler = &test_rescaler.rescaler;
+
+        verify_that!(rescaler.src_width, eq(src_width))?;
+        verify_that!(rescaler.src_height, eq(src_height))?;
+        verify_that!(rescaler.dst_width, eq(dst_width))?;
+        verify_that!(rescaler.dst_height, eq(dst_height))?;
+        verify_that!(rescaler.num_channels, eq(num_channels))?;
+        verify_that!(rescaler.dst_stride, eq(dst_width * num_channels))?;
+        verify_that!(rescaler.dst, eq(test_rescaler.dst.as_ptr() as *mut u8))?;
+
+        verify_that!(rescaler.x_expand, eq(1))?;
+        verify_that!(rescaler.y_expand, eq(1))?;
+
+        verify_that!(rescaler.x_add, eq(dst_width - 1))?;
+        verify_that!(rescaler.x_sub, eq(src_width - 1))?;
+        verify_that!(rescaler.y_add, eq(src_height - 1))?;
+        verify_that!(rescaler.y_sub, eq(dst_height - 1))?;
+
+        verify_that!(rescaler.fy_scale, eq(webp_rescaler_frac(1, rescaler.x_add as u32)))?;
+        verify_that!(rescaler.y_accum, eq(rescaler.y_sub))?;
+        verify_that!(rescaler.src_y, eq(0))?;
+        verify_that!(rescaler.dst_y, eq(0))?;
+
+        verify_that!(rescaler.irow, eq(test_rescaler.work.as_ptr() as *mut u32))?;
+        verify_that!(
+            rescaler.frow,
+            eq(unsafe {
+                (test_rescaler.work.as_ptr() as *mut u32).add((num_channels * dst_width) as usize)
+            })
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_init_fxy_scale_overflow() -> Result<()> {
+        let src_width = 1;
+        let src_height = 10;
+        let dst_width = 1;
+        let dst_height = 10;
+        let num_channels = 4;
+
+        let test_rescaler =
+            setup_rescaler(src_width, src_height, dst_width, dst_height, num_channels);
+        let rescaler = &test_rescaler.rescaler;
+
+        verify_that!(rescaler.x_expand, eq(0))?;
+        verify_that!(rescaler.y_expand, eq(0))?;
+        verify_that!(rescaler.x_add, eq(src_width))?;
+        verify_that!(rescaler.y_add, eq(src_height))?;
+        verify_that!(rescaler.fxy_scale, eq(0))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_get_scaled_dimensions_no_scaling() -> Result<()> {
+        let mut scaled_width = 100;
+        let mut scaled_height = 100;
+        let result = unsafe {
+            WebPRescalerGetScaledDimensions(100, 100, &mut scaled_width, &mut scaled_height)
+        };
+        verify_that!(result, eq(1))?;
+        verify_that!(scaled_width, eq(100))?;
+        verify_that!(scaled_height, eq(100))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_get_scaled_dimensions_scale_width() -> Result<()> {
+        let mut scaled_width = 0;
+        let mut scaled_height = 50;
+        let result = unsafe {
+            WebPRescalerGetScaledDimensions(200, 100, &mut scaled_width, &mut scaled_height)
+        };
+        verify_that!(result, eq(1))?;
+        verify_that!(scaled_width, eq(100))?;
+        verify_that!(scaled_height, eq(50))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_get_scaled_dimensions_scale_height() -> Result<()> {
+        let mut scaled_width = 50;
+        let mut scaled_height = 0;
+        let result = unsafe {
+            WebPRescalerGetScaledDimensions(100, 200, &mut scaled_width, &mut scaled_height)
+        };
+        verify_that!(result, eq(1))?;
+        verify_that!(scaled_width, eq(50))?;
+        verify_that!(scaled_height, eq(100))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_get_scaled_dimensions_zero_dims() -> Result<()> {
+        let mut scaled_width = 0;
+        let mut scaled_height = 0;
+        let result = unsafe {
+            WebPRescalerGetScaledDimensions(100, 100, &mut scaled_width, &mut scaled_height)
+        };
+        verify_that!(result, eq(0))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_get_scaled_dimensions_negative_dim() -> Result<()> {
+        let mut scaled_width = -10;
+        let mut scaled_height = 100;
+        let result = unsafe {
+            WebPRescalerGetScaledDimensions(100, 100, &mut scaled_width, &mut scaled_height)
+        };
+        verify_that!(result, eq(0))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_get_scaled_dimensions_too_large() -> Result<()> {
+        let mut scaled_width = i32::MAX;
+        let mut scaled_height = 100;
+        let result = unsafe {
+            WebPRescalerGetScaledDimensions(100, 100, &mut scaled_width, &mut scaled_height)
+        };
+        verify_that!(result, eq(0))?;
+
+        let mut scaled_width = 100;
+        let mut scaled_height = i32::MAX;
+        let result = unsafe {
+            WebPRescalerGetScaledDimensions(100, 100, &mut scaled_width, &mut scaled_height)
+        };
+        verify_that!(result, eq(0))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_get_scaled_dimensions_zero_src_dim() -> Result<()> {
+        let mut scaled_width = 0;
+        let mut scaled_height = 100;
+        let result = unsafe {
+            WebPRescalerGetScaledDimensions(100, 0, &mut scaled_width, &mut scaled_height)
+        };
+        verify_that!(result, eq(0))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescale_needed_lines_downscale() -> Result<()> {
+        let test_rescaler = setup_rescaler(100, 80, 50, 40, 4);
+        let needed = unsafe { webp_rescale_needed_lines(&test_rescaler.rescaler, 100) };
+        verify_that!(needed, eq(2))?;
+        let needed_capped = unsafe { webp_rescale_needed_lines(&test_rescaler.rescaler, 1) };
+        verify_that!(needed_capped, eq(1))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescale_needed_lines_upscale() -> Result<()> {
+        let test_rescaler = setup_rescaler(50, 40, 100, 80, 4);
+        let needed = unsafe { webp_rescale_needed_lines(&test_rescaler.rescaler, 100) };
+        verify_that!(needed, eq(1))?;
+        let needed_capped = unsafe { webp_rescale_needed_lines(&test_rescaler.rescaler, 0) };
+        verify_that!(needed_capped, eq(0))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_import_downscale() -> Result<()> {
+        let src_width = 10;
+        let src_height = 8;
+        let num_channels = 1;
+        let mut test_rescaler = setup_rescaler(src_width, src_height, 5, 4, num_channels);
+        let rescaler = &mut test_rescaler.rescaler;
+
+        let src_stride = src_width * num_channels;
+        let src: Vec<u8> = vec![0; (src_height * src_stride) as usize];
+        let num_lines_to_import = 10;
+        let imported =
+            unsafe { WebPRescalerImport(rescaler, num_lines_to_import, src.as_ptr(), src_stride) };
+
+        verify_that!(imported, eq(2))?;
+        verify_that!(rescaler.src_y, eq(2))?;
+        verify_that!(rescaler.y_accum, eq(0))?;
+
+        let imported2 =
+            unsafe { WebPRescalerImport(rescaler, num_lines_to_import, src.as_ptr(), src_stride) };
+        verify_that!(imported2, eq(0))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_import_upscale() -> Result<()> {
+        let src_width = 5;
+        let src_height = 4;
+        let num_channels = 1;
+        let mut test_rescaler = setup_rescaler(src_width, src_height, 10, 8, num_channels);
+        let rescaler = &mut test_rescaler.rescaler;
+
+        let src_stride = src_width * num_channels;
+        let src: Vec<u8> = vec![0; (src_height * src_stride) as usize];
+        let num_lines_to_import = 10;
+        let imported =
+            unsafe { WebPRescalerImport(rescaler, num_lines_to_import, src.as_ptr(), src_stride) };
+
+        verify_that!(imported, eq(1))?;
+        verify_that!(rescaler.src_y, eq(1))?;
+        verify_that!(rescaler.y_accum, eq(0))?;
+
+        let imported2 =
+            unsafe { WebPRescalerImport(rescaler, num_lines_to_import, src.as_ptr(), src_stride) };
+        verify_that!(imported2, eq(0))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_export_downscale() -> Result<()> {
+        let src_width = 10;
+        let src_height = 8;
+        let num_channels = 1;
+        let mut test_rescaler = setup_rescaler(src_width, src_height, 5, 4, num_channels);
+        let rescaler = &mut test_rescaler.rescaler;
+
+        let src_stride = src_width * num_channels;
+        let src: Vec<u8> = vec![0; (src_height * src_stride) as usize];
+
+        let imported = unsafe { WebPRescalerImport(rescaler, 2, src.as_ptr(), src_stride) };
+        verify_that!(imported, eq(2))?;
+        verify_that!(webp_rescaler_has_pending_output(rescaler), eq(true))?;
+
+        let exported = unsafe { webp_rescaler_export(rescaler) };
+        verify_that!(exported, eq(1))?;
+        verify_that!(rescaler.dst_y, eq(1))?;
+        verify_that!(webp_rescaler_has_pending_output(rescaler), eq(false))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_export_upscale() -> Result<()> {
+        let src_width = 5;
+        let src_height = 4;
+        let num_channels = 1;
+        let mut test_rescaler = setup_rescaler(src_width, src_height, 10, 8, num_channels);
+        let rescaler = &mut test_rescaler.rescaler;
+
+        let src_stride = src_width * num_channels;
+        let src: Vec<u8> = vec![0; (src_height * src_stride) as usize];
+
+        let imported1 = unsafe { WebPRescalerImport(rescaler, 1, src.as_ptr(), src_stride) };
+        verify_that!(imported1, eq(1))?;
+        verify_that!(webp_rescaler_has_pending_output(rescaler), eq(true))?;
+
+        let exported1 = unsafe { webp_rescaler_export(rescaler) };
+        verify_that!(exported1, eq(1))?;
+        verify_that!(rescaler.dst_y, eq(1))?;
+        verify_that!(webp_rescaler_has_pending_output(rescaler), eq(false))?;
+
+        let imported2 = unsafe {
+            WebPRescalerImport(rescaler, 1, src.as_ptr().add(src_stride as usize), src_stride)
+        };
+        verify_that!(imported2, eq(1))?;
+        verify_that!(webp_rescaler_has_pending_output(rescaler), eq(true))?;
+
+        let exported2 = unsafe { webp_rescaler_export(rescaler) };
+        verify_that!(exported2, eq(2))?;
+        verify_that!(rescaler.dst_y, eq(3))?;
+        verify_that!(webp_rescaler_has_pending_output(rescaler), eq(false))?;
+        Ok(())
+    }
+}

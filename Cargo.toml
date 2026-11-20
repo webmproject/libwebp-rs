@@ -1,7 +1,64 @@
+# Copyright 2026 Google LLC
+#
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file or at
+# https://developers.google.com/open-source/licenses/bsd
+
+[workspace]
+members = [".", "sharpyuv"]
+
 [package]
 name = "libwebp-rs"
-version = "0.2.17"
-edition = "2021"  # Rust version
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "webp_rs"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+doctest = false
 
 [dependencies]
-libc = { version = "0.2.152" }
+libc = "0.2"
+libsharpyuv-rs = { path = "sharpyuv", default-features = false }
+
+[features]
+default = ["capi_prefix", "fancy_upsampling", "webp_use_thread", "webp_near_lossless", "use_static_tables", "use_gamma_compression", "use_inverse_alpha_table", "have_png", "have_jpeg", "have_tiff", "webp_have_gif"]
+capi_prefix = ["libsharpyuv-rs/capi_prefix"]
+fancy_upsampling = []
+webp_use_thread = ["libsharpyuv-rs/webp_use_thread"]
+webp_near_lossless = []
+use_static_tables = []
+use_gamma_compression = []
+use_inverse_alpha_table = []
+bittrace = []
+bittrace_bytes = []
+print_mem_info = []
+malloc_fail_at = []
+malloc_limit = []
+webp_need_log_table_8bit = []
+print_mem_traffic = []
+dithering = []
+webp_reduce_size = []
+webp_reduce_csp = []
+webp_disable_stats = []
+words_bigendian = []
+webp_swap_16bit_csp = ["libsharpyuv-rs/webp_swap_16bit_csp"]
+use_tables_for_alpha_mult = []
+webp_disable_token_buffer = []
+webp_have_slow_clz_ctz = []
+webp_have_neon_rtcd = ["libsharpyuv-rs/webp_have_neon_rtcd"]
+webp_max_allocable_memory_53m = []
+chrome = []
+fast_unsafe = ["libsharpyuv-rs/fast_unsafe"]
+webp_msan = ["libsharpyuv-rs/webp_msan"]
+have_png = []
+have_jpeg = []
+have_tiff = []
+webp_have_gif = []
+have_wincodec = []
+webp_max_image_size = []
+test_with_libwebp = []
+
+[dev-dependencies]
+googletest = "0.14"
