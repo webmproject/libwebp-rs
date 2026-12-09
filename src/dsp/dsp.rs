@@ -12,7 +12,7 @@ use crate::dec::{NUM_BMODES, NUM_B_DC_MODES};
 use crate::enc::{VP8Matrix, VP8Residual};
 use crate::utils::WebPRescaler;
 use crate::webp::decode::WebpCspMode;
-use libc::{c_double, c_int};
+use libc::{c_double, c_int, ptrdiff_t};
 
 pub const BPS: u32 = 32; // this is the common stride for enc/dec
 
@@ -85,7 +85,7 @@ pub type VP8CHisto = Option<
         pred: *const u8,
         start_block: c_int,
         end_block: c_int,
-        histo: *mut VP8Histogram,
+        histo: &mut VP8Histogram,
     ),
 >;
 
@@ -120,9 +120,9 @@ pub const VP8_SSIM_KERNEL: c_int = 3; // total size of the kernel: 2 * VP8_SSIM_
 pub type VP8SSIMGetClippedFunc = Option<
     unsafe fn(
         src1: *const u8,
-        stride1: c_int,
+        stride1: ptrdiff_t,
         src2: *const u8,
-        stride2: c_int,
+        stride2: ptrdiff_t,
         // xo, yo: center position
         xo: c_int,
         yo: c_int,
@@ -135,8 +135,9 @@ pub type VP8SSIMGetClippedFunc = Option<
 /// This version is called with the guarantee that you can load 8 bytes and
 /// 8 rows at offset src1 and src2.
 #[cfg(not(feature = "webp_reduce_size"))]
-pub type VP8SSIMGetFunc =
-    Option<unsafe fn(src1: *const u8, stride1: c_int, src2: *const u8, stride2: c_int) -> c_double>;
+pub type VP8SSIMGetFunc = Option<
+    unsafe fn(src1: *const u8, stride1: ptrdiff_t, src2: *const u8, stride2: ptrdiff_t) -> c_double,
+>;
 
 #[cfg(not(feature = "webp_disable_stats"))]
 pub type VP8AccumulateSSEFunc =
@@ -197,7 +198,7 @@ pub const VP8_DITHER_AMP_CENTER: c_int = 1 << VP8_DITHER_AMP_BITS;
 /// cur_u, const uint8_t* WEBP_RESTRICT cur_v, uint8_t* WEBP_RESTRICT top_dst, uint8_t*
 /// WEBP_RESTRICT bottom_dst, int len)
 pub type WebPUpsampleLinePairFunc = Option<
-    unsafe extern "C" fn(
+    unsafe fn(
         top_y: *const u8,
         bottom_y: *const u8,
         top_u: *const u8,
@@ -214,14 +215,14 @@ pub type WebPUpsampleLinePairFunc = Option<
 /// C declaration: (const uint8_t* WEBP_RESTRICT y, const uint8_t* WEBP_RESTRICT u, const uint8_t*
 /// WEBP_RESTRICT v, uint8_t* WEBP_RESTRICT dst, int len)
 pub type WebPSamplerRowFunc = Option<
-    unsafe extern "C" fn(y: *const u8, u: *const u8, v: *const u8, dst: *mut u8, len: c_int),
+    unsafe fn(y: *const u8, u: *const u8, v: *const u8, dst: *mut u8, len: c_int),
 >;
 
 /// YUV444->RGB converters.
 /// C declaration: (const uint8_t* WEBP_RESTRICT y, const uint8_t* WEBP_RESTRICT u, const uint8_t*
 /// WEBP_RESTRICT v, uint8_t* WEBP_RESTRICT dst, int len)
 pub type WebPYUV444Converter = Option<
-    unsafe extern "C" fn(y: *const u8, u: *const u8, v: *const u8, dst: *mut u8, len: c_int),
+    unsafe fn(y: *const u8, u: *const u8, v: *const u8, dst: *mut u8, len: c_int),
 >;
 
 //------------------------------------------------------------------------------

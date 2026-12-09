@@ -9,7 +9,7 @@
 
 use crate::dec::vp8l_check_signature;
 use crate::mux::{
-    chunk_assign_data, chunk_delete, chunk_get_id_from_tag, chunk_get_index_from_tag,
+    chunk_append, chunk_assign_data, chunk_delete, chunk_get_id_from_tag, chunk_get_index_from_tag,
     chunk_get_tag_from_fourcc, chunk_init, chunk_list_delete, chunk_list_disk_size,
     chunk_list_emit, chunk_release, chunk_set_head, is_wpi, kChunks, mux_emit_riff_header,
     mux_get_chunk_list_from_id, mux_has_alpha, mux_image_count, mux_image_delete,
@@ -33,11 +33,8 @@ use std::{mem, ptr};
 //------------------------------------------------------------------------------
 // Life of a mux object.
 
-unsafe fn mux_init(mux: *mut WebPMux) {
-    unsafe {
-        debug_assert!(!mux.is_null());
-        ptr::write(mux, WebPMux::default());
-    }
+fn mux_init(mux: &mut mem::MaybeUninit<WebPMux>) {
+    mux.write(WebPMux::default());
 }
 
 /// Internal, version-checked, entry point
@@ -49,9 +46,12 @@ pub extern "C" fn WebPNewInternal(version: c_int) -> *mut WebPMux {
     } else {
         let mux = webp_safe_malloc(1, size_of::<WebPMux>()) as *mut WebPMux;
         if !mux.is_null() {
-            // SAFETY: `mux` is non-null and points to a fresh, unaliased allocation of
-            // size_of::<WebPMux>() bytes with max_align_t alignment.
-            unsafe { mux_init(mux) };
+            // SAFETY: `mux` is non-null (checked above), `ALLOC_ALIGN`-aligned
+            // (`align_of::<MaxAlign>() >= align_of::<WebPMux>()`), and points to a single live,
+            // unaliased allocation of `size_of::<WebPMux>()` bytes valid for reads and writes;
+            // `MaybeUninit<WebPMux>` has the same layout and requires no prior initialization.
+            let mux_uninit = unsafe { &mut *mux.cast::<mem::MaybeUninit<WebPMux>>() };
+            mux_init(mux_uninit);
         }
         mux
     }
@@ -95,6 +95,34 @@ pub unsafe extern "C" fn WebPMuxDelete(mux: *mut WebPMux) {
 //------------------------------------------------------------------------------
 // Helper method(s).
 
+unsafe fn delete_chunks(mut chunk_list: *mut *mut WebPChunk, tag: u32) -> WebPMuxError {
+    unsafe {
+        let mut err = WebpMuxNotFound;
+        debug_assert!(!chunk_list.is_null());
+        while !(*chunk_list).is_null() {
+            let chunk: *mut WebPChunk = *chunk_list;
+            if (*chunk).tag == tag {
+                *chunk_list = chunk_delete(chunk);
+                err = WebpMuxOk;
+            } else {
+                chunk_list = &mut (*chunk).next;
+            }
+        }
+        err
+    }
+}
+
+unsafe fn mux_delete_all_named_data(mux: *mut WebPMux, tag: u32) -> WebPMuxError {
+    unsafe {
+        let id: WebPChunkId = chunk_get_id_from_tag(tag);
+        debug_assert!(!mux.is_null());
+        if is_wpi(id) {
+            return WebpMuxInvalidArgument;
+        }
+        delete_chunks(mux_get_chunk_list_from_id(mux, id), tag)
+    }
+}
+
 unsafe fn mux_set(
     mux: *mut WebPMux,
     tag: u32,
@@ -117,7 +145,9 @@ unsafe fn mux_set(
                 if idx == index {
                     let mut err = chunk_assign_data(&mut chunk, data, copy_data, tag);
                     if err == WebpMuxOk {
-                        err = chunk_set_head(&mut chunk, list);
+                        let mut plist = list;
+                        let _ = delete_chunks(plist, tag);
+                        err = chunk_append(&mut chunk, &mut plist);
                         if err != WebpMuxOk {
                             chunk_release(&mut chunk);
                         }
@@ -150,42 +180,45 @@ unsafe fn mux_set(
 }
 
 /// Create data for frame given image data, offsets and duration.
-unsafe fn create_frame_data(
+fn create_frame_data(
     width: c_int,
     height: c_int,
-    info: *const WebPMuxFrameInfo,
-    frame: *mut WebPData,
+    info: &WebPMuxFrameInfo,
+    frame: &mut WebPData,
 ) -> WebPMuxError {
+    let frame_size: size_t = kChunks[IdxAnmf as usize].size as size_t;
+
+    debug_assert!(width > 0 && height > 0 && info.duration >= 0);
+    debug_assert!(info.dispose_method as c_int == (info.dispose_method as c_int & 1));
+    // Note: assertion on upper bounds is done in put_le24().
+
+    let frame_bytes = webp_safe_malloc(1, frame_size) as *mut u8;
+    if frame_bytes.is_null() {
+        return WebpMuxMemoryError;
+    }
+
+    // SAFETY: `frame_bytes` is a freshly allocated, non-null, exclusively writable buffer of
+    // `frame_size` (`ANMF_CHUNK_SIZE == 16`) bytes, so offsets `0..16` (five 3-byte `put_le24`
+    // writes at offsets 0, 3, 6, 9, 12 and one byte write at offset 15) are all in bounds.
     unsafe {
-        let frame_size: size_t = kChunks[IdxAnmf as usize].size as size_t;
-
-        debug_assert!(width > 0 && height > 0 && (*info).duration >= 0);
-        debug_assert!((*info).dispose_method as c_int == ((*info).dispose_method as c_int & 1));
-        // Note: assertion on upper bounds is done in put_le24().
-
-        let frame_bytes = webp_safe_malloc(1, frame_size) as *mut u8;
-        if frame_bytes.is_null() {
-            return WebpMuxMemoryError;
-        }
-
-        put_le24(frame_bytes.add(0), (*info).x_offset / 2);
-        put_le24(frame_bytes.add(3), (*info).y_offset / 2);
+        put_le24(frame_bytes.add(0), info.x_offset / 2);
+        put_le24(frame_bytes.add(3), info.y_offset / 2);
 
         put_le24(frame_bytes.add(6), width - 1);
         put_le24(frame_bytes.add(9), height - 1);
-        put_le24(frame_bytes.add(12), (*info).duration);
+        put_le24(frame_bytes.add(12), info.duration);
         *frame_bytes.add(15) =
-            (if (*info).blend_method == WebPMuxAnimBlend::WebpMuxNoBlend { 2 } else { 0 }
-                | if (*info).dispose_method == WebPMuxAnimDispose::WebpMuxDisposeBackground {
+            (if info.blend_method == WebPMuxAnimBlend::WebpMuxNoBlend { 2 } else { 0 }
+                | if info.dispose_method == WebPMuxAnimDispose::WebpMuxDisposeBackground {
                     1
                 } else {
                     0
                 }) as u8;
-
-        (*frame).bytes = frame_bytes;
-        (*frame).size = frame_size;
-        WebpMuxOk
     }
+
+    frame.bytes = frame_bytes;
+    frame.size = frame_size;
+    WebpMuxOk
 }
 
 /// Outputs image data given a bitstream. The bitstream can either be a
@@ -227,34 +260,6 @@ unsafe fn get_image_data(
     }
 }
 
-unsafe fn delete_chunks(mut chunk_list: *mut *mut WebPChunk, tag: u32) -> WebPMuxError {
-    unsafe {
-        let mut err = WebpMuxNotFound;
-        debug_assert!(!chunk_list.is_null());
-        while !(*chunk_list).is_null() {
-            let chunk: *mut WebPChunk = *chunk_list;
-            if (*chunk).tag == tag {
-                *chunk_list = chunk_delete(chunk);
-                err = WebpMuxOk;
-            } else {
-                chunk_list = &mut (*chunk).next;
-            }
-        }
-        err
-    }
-}
-
-unsafe fn mux_delete_all_named_data(mux: *mut WebPMux, tag: u32) -> WebPMuxError {
-    unsafe {
-        let id: WebPChunkId = chunk_get_id_from_tag(tag);
-        debug_assert!(!mux.is_null());
-        if is_wpi(id) {
-            return WebpMuxInvalidArgument;
-        }
-        delete_chunks(mux_get_chunk_list_from_id(mux, id), tag)
-    }
-}
-
 //------------------------------------------------------------------------------
 // Set API(s).
 
@@ -293,13 +298,7 @@ pub unsafe extern "C" fn WebPMuxSetChunk(
         }
         let tag = chunk_get_tag_from_fourcc(fourcc as *const u8);
 
-        // Delete existing chunk(s) with the same 'fourcc'.
-        let err = mux_delete_all_named_data(mux, tag);
-        if err != WebpMuxOk && err != WebpMuxNotFound {
-            return err;
-        }
-
-        // Add the given chunk.
+        // Add the given chunk (replacing any existing chunk(s) with the same fourcc).
         mux_set(mux, tag, chunk_data, copy_data)
     }
 }
@@ -406,11 +405,6 @@ pub unsafe extern "C" fn WebPMuxSetImage(
             return WebpMuxInvalidArgument;
         }
 
-        if !(*mux).images.is_null() {
-            // Only one 'simple image' can be added in mux. So, remove present images.
-            delete_all_images(&mut (*mux).images);
-        }
-
         let mut wpi = mem::MaybeUninit::<WebPMuxImage>::uninit();
         mux_image_init(wpi.as_mut_ptr());
         let mut wpi = wpi.assume_init();
@@ -423,6 +417,11 @@ pub unsafe extern "C" fn WebPMuxSetImage(
         let mut err = set_alpha_and_image_chunks(bitstream, copy_data, &mut wpi);
         if err != WebpMuxOk {
             return goto_err(&mut wpi, err);
+        }
+
+        if !(*mux).images.is_null() {
+            // Only one 'simple image' can be added in mux. So, remove present images.
+            delete_all_images(&mut (*mux).images);
         }
 
         // Add this WebPMuxImage to mux.
@@ -504,7 +503,7 @@ pub unsafe extern "C" fn WebPMuxPushFrame(
         debug_assert!(!wpi.img.is_null()); // As set_alpha_and_image_chunks() was successful.
 
         {
-            let mut frame = mem::MaybeUninit::<WebPData>::uninit();
+            let mut frame = WebPData::default();
             let tag: u32 = kChunks[IdxAnmf as usize].tag;
             let mut tmp: WebPMuxFrameInfo = ptr::read(info);
             tmp.x_offset &= !1; // Snap offsets to even.
@@ -519,11 +518,10 @@ pub unsafe extern "C" fn WebPMuxPushFrame(
             {
                 return goto_err(&mut wpi, WebpMuxInvalidArgument);
             }
-            err = create_frame_data(wpi.width, wpi.height, &tmp, frame.as_mut_ptr());
+            err = create_frame_data(wpi.width, wpi.height, &tmp, &mut frame);
             if err != WebpMuxOk {
                 return goto_err(&mut wpi, err);
             }
-            let mut frame = frame.assume_init();
             // Add frame chunk (with copy_data = 1).
             err = add_data_to_chunk_list(&frame, 1, tag, &mut wpi.header);
             mux_types::webp_data_clear(&mut frame); // frame owned by wpi.header now.
@@ -566,12 +564,6 @@ pub unsafe extern "C" fn WebPMuxSetAnimationParams(
             || ((*params).loop_count as size_t) >= format_constants::MAX_LOOP_COUNT
         {
             return WebpMuxInvalidArgument;
-        }
-
-        // Delete any existing ANIM chunk(s).
-        let err = mux_delete_all_named_data(mux, kChunks[IdxAnim as usize].tag);
-        if err != WebpMuxOk && err != WebpMuxNotFound {
-            return err;
         }
 
         let mut data: [u8; format_constants::ANIM_CHUNK_SIZE] =
@@ -623,7 +615,7 @@ pub unsafe extern "C" fn WebPMuxSetCanvasSize(
         if (width as u64) * (height as u64) >= format_constants::MAX_IMAGE_AREA {
             return WebpMuxInvalidArgument;
         }
-        if (width * height) == 0 && (width | height) != 0 {
+        if ((width as u64) * (height as u64)) == 0 && (width | height) != 0 {
             // one of width / height is zero, but not both -> invalid!
             return WebpMuxInvalidArgument;
         }
@@ -690,12 +682,28 @@ pub unsafe extern "C" fn WebPMuxDeleteFrame(mux: *mut WebPMux, nth: u32) -> WebP
 //------------------------------------------------------------------------------
 // Assembly of the WebP RIFF file.
 
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `frame_chunk` is non-null, properly aligned for `WebPChunk`, valid for reads of an
+///   initialized `WebPChunk` within a single live allocation, and not mutably aliased or
+///   concurrently mutated.
+/// - When `(*frame_chunk).data.size == ANMF_CHUNK_SIZE`, `(*frame_chunk).data.bytes` is non-null,
+///   valid for reads of `ANMF_CHUNK_SIZE` (16) initialized bytes within a single live allocation,
+///   and not concurrently mutated.
 unsafe fn get_frame_info(
     frame_chunk: *const WebPChunk,
-    x_offset: *mut c_int,
-    y_offset: *mut c_int,
-    duration: *mut c_int,
+    x_offset: &mut c_int,
+    y_offset: &mut c_int,
+    duration: &mut c_int,
 ) -> WebPMuxError {
+    // SAFETY:
+    // - Dereferencing `frame_chunk`, creating `&(*frame_chunk).data`, and reading `(*data).size`
+    //   and `(*data).bytes` are valid per `# Safety` (`frame_chunk` is non-null, aligned,
+    //   initialized, live, and not mutably aliased or concurrently mutated).
+    // - After checking `(*data).size == ANMF_CHUNK_SIZE` (16), `(*data).bytes` is valid for reads
+    //   of 16 initialized bytes in a single live allocation per `# Safety`, so `.add(0)`, `.add(3)`,
+    //   and `.add(12)` and each 3-byte `get_le24` read stay within `[0..16]` (`<= isize::MAX`).
     unsafe {
         debug_assert!(!frame_chunk.is_null());
         let data: *const WebPData = &(*frame_chunk).data;
@@ -712,14 +720,26 @@ unsafe fn get_frame_info(
     }
 }
 
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call, `wpi` is non-null, properly aligned
+/// for `WebPMuxImage`, valid for reads of an initialized `WebPMuxImage` within a single live
+/// allocation, and not concurrently mutated, and that `(*wpi).header` satisfies
+/// `get_frame_info`'s `# Safety` contract.
 unsafe fn get_image_info(
     wpi: *const WebPMuxImage,
-    x_offset: *mut c_int,
-    y_offset: *mut c_int,
-    duration: *mut c_int,
-    width: *mut c_int,
-    height: *mut c_int,
+    x_offset: &mut c_int,
+    y_offset: &mut c_int,
+    duration: &mut c_int,
+    width: &mut c_int,
+    height: &mut c_int,
 ) -> WebPMuxError {
+    // SAFETY:
+    // - Reading `(*wpi).header`, `(*wpi).width`, and `(*wpi).height` is valid per `# Safety`;
+    //   `get_frame_info` neither mutates nor frees `wpi`, so `wpi` remains readable afterward.
+    // - Calling `get_frame_info` is valid because `(*wpi).header` satisfies `get_frame_info`'s
+    //   `# Safety` contract per `# Safety`, and `x_offset`, `y_offset`, `duration` are disjoint
+    //   `&mut c_int` references.
     unsafe {
         debug_assert!(!wpi.is_null());
         let frame_chunk: *const WebPChunk = (*wpi).header;
@@ -732,12 +752,8 @@ unsafe fn get_image_info(
         }
 
         // Get width and height from VP8/VP8L chunk.
-        if !width.is_null() {
-            *width = (*wpi).width;
-        }
-        if !height.is_null() {
-            *height = (*wpi).height;
-        }
+        *width = (*wpi).width;
+        *height = (*wpi).height;
         WebpMuxOk
     }
 }
@@ -756,11 +772,9 @@ unsafe fn get_adjusted_canvas_size(
         debug_assert!(!wpi.is_null());
         debug_assert!(!(*wpi).img.is_null());
 
-        if !(*wpi).next.is_null() {
+        if !(*wpi).header.is_null() {
             let mut max_x = 0;
             let mut max_y = 0;
-            // if we have a chain of wpi's, header is necessarily set
-            debug_assert!(!(*wpi).header.is_null());
             // Aggregate the bounding box for animation frames.
             while !wpi.is_null() {
                 let (mut x_offset, mut y_offset, mut duration, mut w, mut h) = (0, 0, 0, 0, 0);
@@ -855,6 +869,7 @@ unsafe fn create_vp8x_chunk(mux: *mut WebPMux) -> WebPMuxError {
         }
         if (width as size_t) > format_constants::MAX_CANVAS_SIZE
             || (height as size_t) > format_constants::MAX_CANVAS_SIZE
+            || (width as u64) * (height as u64) >= format_constants::MAX_IMAGE_AREA
         {
             return WebpMuxInvalidArgument;
         }

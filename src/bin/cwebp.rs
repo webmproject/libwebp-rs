@@ -15,15 +15,15 @@
 mod r#impl;
 pub(crate) use r#impl::*;
 
-use crate::example_format_decode::image_dec::{WebPGetEnabledInputFileFormats, WebPGuessImageReader};
+use crate::example_format_decode::image_dec::{enabled_input_file_formats, guess_image_reader};
 use crate::example_format_decode::imageio_util::{
     ImgIoUtilCopyPlane, ImgIoUtilReadFile, ImgIoUtilSetBinaryMode,
 };
-use crate::example_format_decode::metadata::{Metadata, MetadataFree, MetadataInit, MetadataPayload};
+use crate::example_format_decode::metadata::{Metadata, MetadataPayload};
 use crate::example_format_decode::webpdec::ReadWebP;
 #[cfg(feature = "have_wincodec")]
 use crate::example_format_decode::wicdec::ReadPictureWithWIC;
-use crate::example_utils_rs::stopwatch::{Stopwatch, StopwatchReadAndReset, StopwatchReset};
+use crate::example_utils_rs::stopwatch::Stopwatch;
 use crate::example_utils_rs::{ExUtilGetFloat, ExUtilGetInt};
 use libc::{
     c_char, c_int, c_void, fclose, fputc, fwrite, size_t, EXIT_FAILURE, EXIT_SUCCESS, FILE,
@@ -106,7 +106,8 @@ unsafe fn read_yuv(data: &[u8], pic: &mut WebPPicture) -> c_int {
         );
     }
     if use_argb != 0 {
-        WebPPictureYUVAToARGB(pic)
+        // SAFETY: `pic` is an exclusively borrowed, initialized `WebPPicture` with valid YUV planes.
+        unsafe { WebPPictureYUVAToARGB(pic) }
     } else {
         1
     }
@@ -117,7 +118,7 @@ unsafe fn read_yuv(data: &[u8], pic: &mut WebPPicture) -> c_int {
 /// # Safety
 ///
 /// - `pic` must be an initialized `WebPPicture` (via `webp_picture_init`).
-/// - If `metadata` is `Some`, it must have been initialized via `MetadataInit`.
+/// - If `metadata` is `Some`, it must be initialized (e.g., via `Metadata::default`).
 #[cfg(feature = "have_wincodec")]
 unsafe fn read_picture(
     filename: &CStr,
@@ -166,7 +167,7 @@ unsafe fn read_picture(
 /// # Safety
 ///
 /// - `pic` must be an initialized `WebPPicture` (via `webp_picture_init`).
-/// - If `metadata` is `Some`, it must have been initialized via `MetadataInit`.
+/// - If `metadata` is `Some`, it must be initialized (e.g., via `Metadata::default`).
 #[cfg(not(feature = "have_wincodec"))]
 unsafe fn read_picture(
     filename: &CStr,
@@ -180,8 +181,14 @@ unsafe fn read_picture(
 
     let mut ok = img_io_read_file(filename, &mut data, &mut data_size);
     if ok != 0 {
+        let data_slice = if data.is_null() {
+            &[]
+        } else {
+            // SAFETY: `img_io_read_file` succeeded, so `data` points to `data_size` bytes.
+            unsafe { slice::from_raw_parts(data, data_size) }
+        };
         if pic.width == 0 || pic.height == 0 {
-            let reader = WebPGuessImageReader(data, data_size);
+            let reader = guess_image_reader(data_slice);
             // SAFETY: `data` points to `data_size` initialized bytes, `pic` is initialized, and
             // `metadata_ptr` is either null or points to an initialized `Metadata`.
             ok = if let Some(reader_fn) = reader {
@@ -191,12 +198,6 @@ unsafe fn read_picture(
             };
         } else {
             // If image size is specified, infer it as YUV format.
-            let data_slice = if data.is_null() {
-                &[]
-            } else {
-                // SAFETY: `img_io_read_file` succeeded, so `data` points to `data_size` bytes.
-                unsafe { slice::from_raw_parts(data, data_size) }
-            };
             // SAFETY: `pic` is an initialized `WebPPicture` with positive `width` and `height`.
             ok = unsafe { read_yuv(data_slice, pic) };
         }
@@ -987,7 +988,10 @@ fn help_long() {
          \x20                          green=0xe0 and blue=0xd0\n"
     ));
     write_stdout(format_args!("  -noalpha ............... discard any transparency information\n"));
-    write_stdout(format_args!("  -lossless .............. encode image losslessly, default=off\n"));
+    write_stdout(format_args!(
+        "  -lossless .............. encode image losslessly, default=off\n\
+         \x20                          (see -exact for transparent pixels)\n"
+    ));
     write_stdout(format_args!(
         "  -near_lossless <int> ... use near-lossless image preprocessing\n\
          \x20                          (0..100=off), default=100\n"
@@ -1017,8 +1021,7 @@ fn help_long() {
     write_stdout(format_args!("  -af .................... auto-adjust filter strength\n"));
     write_stdout(format_args!("  -pre <int> ............. pre-processing filter\n"));
     write_stdout(format_args!("\n"));
-    // SAFETY: `WebPGetEnabledInputFileFormats` returns a static NUL-terminated string literal.
-    let formats = unsafe { CStr::from_ptr(WebPGetEnabledInputFileFormats()) }.to_string_lossy();
+    let formats = enabled_input_file_formats();
     write_stdout(format_args!("Supported input formats:\n  {formats}\n"));
 }
 
@@ -1057,11 +1060,7 @@ const ERROR_MESSAGES: [&str; 11] = [
 /// - If `-noasm` is present in `argv`, this function mutates the global `VP8GetCPUInfo` function
 ///   pointer and must not be called concurrently with other `libwebp` encoding or decoding threads.
 pub unsafe fn cwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
-    let mut metadata: Metadata = Metadata {
-        exif: MetadataPayload { bytes: ptr::null_mut(), size: 0 },
-        iccp: MetadataPayload { bytes: ptr::null_mut(), size: 0 },
-        xmp: MetadataPayload { bytes: ptr::null_mut(), size: 0 },
-    };
+    let mut metadata = Metadata::default();
     let mut memory_writer =
         WebPMemoryWriter { mem: ptr::null_mut(), size: 0, max_size: 0, pad: [0] };
     // SAFETY: `WebPPicture` is a `#[repr(C)]` struct of primitive integers, pointers, `#[repr(C)]`
@@ -1071,9 +1070,8 @@ pub unsafe fn cwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     let mut original_picture: WebPPicture = unsafe { MaybeUninit::zeroed().assume_init() }; // when PSNR or SSIM is requested
     let mut config = WebPConfig::default();
 
-    // SAFETY: `metadata` and `memory_writer` are valid mutable local structs.
+    // SAFETY: `memory_writer` is a valid mutable local struct.
     unsafe {
-        MetadataInit(&raw mut metadata);
         WebPMemoryWriterInit(&raw mut memory_writer);
     }
     if webp_picture_init(&raw mut picture) == 0
@@ -1113,7 +1111,7 @@ pub unsafe fn cwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     unsafe {
         WebPMemoryWriterClear(&raw mut memory_writer);
         WebPFree(extra_info_alloc.cast::<c_void>());
-        MetadataFree(&raw mut metadata);
+        metadata.free();
         WebPPictureFree(&raw mut picture);
         WebPPictureFree(&raw mut original_picture);
         if !out.is_null() && out != get_stdout() {
@@ -1493,8 +1491,8 @@ unsafe fn cwebp_main_inner(
                 write_stdout(format_args!(
                     "libsharpyuv: {}.{}.{}\n",
                     (sharpyuv_version >> 24) & 0xff,
-                    (sharpyuv_version >> 16) & 0xffff,
-                    sharpyuv_version & 0xff
+                    (sharpyuv_version >> 16) & 0xff,
+                    sharpyuv_version & 0xffff
                 ));
                 return EXIT_SUCCESS;
             }
@@ -1640,7 +1638,7 @@ unsafe fn cwebp_main_inner(
         || crop != 0
         || (resize_w | resize_h) > 0) as c_int;
     if verbose != 0 {
-        StopwatchReset(&mut stop_watch);
+        stop_watch.reset();
     }
     // SAFETY: `in_file` was checked non-null above and points to a valid C string from `argv`.
     let in_file_cstr = unsafe { CStr::from_ptr(in_file) };
@@ -1666,7 +1664,7 @@ unsafe fn cwebp_main_inner(
     }
 
     if verbose != 0 {
-        let read_time = StopwatchReadAndReset(&mut stop_watch);
+        let read_time = stop_watch.read_and_reset();
         let _ = writeln!(io::stderr(), "Time to read input: {read_time:.3}s");
     }
     // The bitstream should be kept in memory when metadata must be appended
@@ -1722,7 +1720,7 @@ unsafe fn cwebp_main_inner(
 
     // Crop & resize.
     if verbose != 0 {
-        StopwatchReset(&mut stop_watch);
+        stop_watch.reset();
     }
     if crop != 0 {
         // We use self-cropping using a view.
@@ -1811,7 +1809,7 @@ unsafe fn cwebp_main_inner(
         }
     }
     if verbose != 0 && (crop != 0 || (resize_w | resize_h) > 0) {
-        let preproc_time = StopwatchReadAndReset(&mut stop_watch);
+        let preproc_time = stop_watch.read_and_reset();
         let _ = writeln!(io::stderr(), "Time to crop/resize picture: {preproc_time:.3}s");
     }
 
@@ -1831,7 +1829,7 @@ unsafe fn cwebp_main_inner(
 
     // Compress.
     if verbose != 0 {
-        StopwatchReset(&mut stop_watch);
+        stop_watch.reset();
     }
     // SAFETY: `config` is validated and `picture` holds valid input planes, writer, and stats.
     if unsafe { WebPEncode(config, picture) } == 0 {
@@ -1842,7 +1840,7 @@ unsafe fn cwebp_main_inner(
         return EXIT_FAILURE;
     }
     if verbose != 0 {
-        let encode_time = StopwatchReadAndReset(&mut stop_watch);
+        let encode_time = stop_watch.read_and_reset();
         let _ = writeln!(io::stderr(), "Time to encode picture: {encode_time:.3}s");
     }
 
@@ -2177,6 +2175,7 @@ mod tests {
     use googletest::prelude::*;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use webp_rs::webp::decode::WebPGetInfo;
 
     #[gtest]
@@ -2218,8 +2217,8 @@ mod tests {
             (v >> 8) & 0xff,
             v & 0xff,
             (sv >> 24) & 0xff,
-            (sv >> 16) & 0xffff,
-            sv & 0xff,
+            (sv >> 16) & 0xff,
+            sv & 0xffff,
         );
         expect_eq!(version_out, expected_version);
     }
@@ -2606,8 +2605,6 @@ mod tests {
         let out_path = tmp_dir.join("unit_test_noasm.webp");
         fs::write(&yuv_path, &[128u8; 24])?;
 
-        // SAFETY: Single-threaded test; save and restore `VP8GetCPUInfo` around `-noasm`.
-        let saved_cpu_info = unsafe { VP8GetCPUInfo };
         let code = run_cwebp(&[
             "cwebp",
             "-quiet",
@@ -2619,10 +2616,6 @@ mod tests {
             "-o",
             out_path.to_str().unwrap(),
         ]);
-        // SAFETY: Restore global `VP8GetCPUInfo` after `-noasm` test.
-        unsafe {
-            VP8GetCPUInfo = saved_cpu_info;
-        }
         expect_eq!(code, EXIT_SUCCESS);
         let webp_bytes = fs::read(&out_path)?;
         expect_eq!(webp_dimensions(&webp_bytes), (4, 4));
@@ -2656,10 +2649,23 @@ mod tests {
     // Test Utilities
 
     fn run_cwebp(args: &[&str]) -> c_int {
+        // `-noasm` makes `cwebp_main` overwrite the global `VP8GetCPUInfo`, which the DSP init of
+        // every other call reads. Tests run in parallel, so the calls are serialized and the
+        // global is restored before the lock is released.
+        // A panic in `cwebp_main` poisons the lock, so that later tests fail instead of running
+        // with the global left cleared.
+        static CWEBP_MAIN_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = CWEBP_MAIN_LOCK.lock().expect("CWEBP_MAIN_LOCK poisoned");
         let cstrings: Vec<CString> = args.iter().map(|s| CString::new(*s).unwrap()).collect();
         let mut argv: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
-        // SAFETY: `cstrings` owns all NUL-terminated strings referenced by `argv`.
-        unsafe { cwebp_main(argv.len() as c_int, argv.as_mut_ptr()) }
+        // SAFETY: `cstrings` owns all NUL-terminated strings referenced by `argv`, and
+        // `CWEBP_MAIN_LOCK` serializes every access to `VP8GetCPUInfo` made by these tests.
+        unsafe {
+            let saved_cpu_info = VP8GetCPUInfo;
+            let code = cwebp_main(argv.len() as c_int, argv.as_mut_ptr());
+            VP8GetCPUInfo = saved_cpu_info;
+            code
+        }
     }
 
     fn run_cwebp_stdout_bytes(args: &[&str]) -> (c_int, Vec<u8>) {

@@ -6,9 +6,10 @@
 
 mod anim_encode;
 pub use anim_encode::{
-    WebPAnimEncoder, WebPAnimEncoderAdd, WebPAnimEncoderAssemble, WebPAnimEncoderDelete,
-    WebPAnimEncoderDeleteChunk, WebPAnimEncoderGetChunk, WebPAnimEncoderGetError,
-    WebPAnimEncoderNewInternal, WebPAnimEncoderOptionsInitInternal, WebPAnimEncoderSetChunk,
+    webp_anim_encoder_refine_rect, WebPAnimEncoder, WebPAnimEncoderAdd, WebPAnimEncoderAssemble,
+    WebPAnimEncoderDelete, WebPAnimEncoderDeleteChunk, WebPAnimEncoderGetChunk,
+    WebPAnimEncoderGetError, WebPAnimEncoderNewInternal, WebPAnimEncoderOptionsInitInternal,
+    WebPAnimEncoderSetChunk,
 };
 
 mod muxedit;

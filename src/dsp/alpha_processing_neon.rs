@@ -93,23 +93,20 @@ unsafe fn apply_alpha_multiply_neon(
         let k_one = vdupq_n_u16(1);
         while h > 0 {
             h -= 1;
-            let mut rgbx = rgba as *mut u32;
             let mut i = 0;
             if alpha_first != 0 {
                 while i + 8 <= w {
                     // load aaaa...|rrrr...|gggg...|bbbb...
-                    let mut rgbx_vec = vld4_u8(rgbx as *const u8);
+                    let mut rgbx_vec = vld4_u8(rgba.add(4 * i as usize));
                     multiply_by_alpha(&mut rgbx_vec, 0, 3, k_one);
-                    vst4_u8(rgbx as *mut u8, rgbx_vec);
-                    rgbx = rgbx.add(8);
+                    vst4_u8(rgba.add(4 * i as usize), rgbx_vec);
                     i += 8;
                 }
             } else {
                 while i + 8 <= w {
-                    let mut rgbx_vec = vld4_u8(rgbx as *const u8);
+                    let mut rgbx_vec = vld4_u8(rgba.add(4 * i as usize));
                     multiply_by_alpha(&mut rgbx_vec, 3, 0, k_one);
-                    vst4_u8(rgbx as *mut u8, rgbx_vec);
-                    rgbx = rgbx.add(8);
+                    vst4_u8(rgba.add(4 * i as usize), rgbx_vec);
                     i += 8;
                 }
             }

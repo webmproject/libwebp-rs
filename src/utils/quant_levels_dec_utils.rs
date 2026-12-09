@@ -10,7 +10,7 @@
 //! than the minimum distance between two quantized level).
 //! We use sliding window for computing the 2d moving average.
 
-use crate::utils::{WebPSafeFree, WebPSafeMalloc};
+use crate::utils::{webp_is_aligned, WebPSafeFree, WebPSafeMalloc};
 use libc::{c_int, c_void};
 
 /// Fix-point precision for averaging.
@@ -168,7 +168,9 @@ fn apply_filter(p: &mut SmoothParams) {
             }
         }
     }
-    p.dst = unsafe { p.dst.add(p.stride as usize) }; // advance output pointer
+    if p.row < p.height - 1 {
+        p.dst = unsafe { p.dst.add(p.stride as usize) }; // advance output pointer
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -209,7 +211,7 @@ fn count_levels(p: &mut SmoothParams) {
     let mut data = p.src;
     p.min = 255;
     p.max = 0;
-    for _j in 0..p.height {
+    for j in 0..p.height {
         for i in 0..p.width {
             let v = unsafe { *data.add(i as usize) as i32 };
             if v < p.min {
@@ -220,7 +222,9 @@ fn count_levels(p: &mut SmoothParams) {
             }
             used_levels[v as usize] = 1;
         }
-        data = unsafe { data.add(p.stride as usize) };
+        if j < p.height - 1 {
+            data = unsafe { data.add(p.stride as usize) };
+        }
     }
     // Compute the minimum distance between two non-zero levels.
     p.min_level_dist = p.max - p.min;
@@ -240,6 +244,7 @@ fn count_levels(p: &mut SmoothParams) {
 }
 
 // Initialize all params.
+#[must_use]
 fn init_params(
     data: *mut u8,
     width: i32,
@@ -250,28 +255,10 @@ fn init_params(
 ) -> i32 {
     let r = 2 * radius + 1; // total size of the kernel
 
-    let size_scratch_m = (r + 1) * width * std::mem::size_of::<u16>() as i32;
-    let size_m = width * std::mem::size_of::<u16>() as i32;
-    let size_lut = (1 + 2 * LUT_SIZE) * std::mem::size_of::<i16>() as i32;
+    let size_scratch_m = (r + 1) as usize * width as usize * std::mem::size_of::<u16>();
+    let size_m = width as usize * std::mem::size_of::<u16>();
+    let size_lut = (1 + 2 * LUT_SIZE) as usize * std::mem::size_of::<i16>();
     let total_size = size_scratch_m + size_m + size_lut;
-    let mut mem = WebPSafeMalloc(1, total_size as usize) as *mut u8;
-
-    if mem.is_null() {
-        return 0;
-    }
-    p.mem = mem as *mut ::core::ffi::c_void;
-
-    p.start = mem as *mut u16;
-    p.cur = p.start;
-    p.end = unsafe { p.start.add((r * width) as usize) };
-    p.top = unsafe { p.end.sub(width as usize) };
-    unsafe {
-        std::ptr::write_bytes(p.top, 0, width as usize);
-    }
-    mem = unsafe { mem.add(size_scratch_m as usize) };
-
-    p.average = mem as *mut u16;
-    mem = unsafe { mem.add(size_m as usize) };
 
     p.width = width;
     p.height = height;
@@ -284,8 +271,32 @@ fn init_params(
 
     // analyze the input distribution so we can best-fit the threshold
     count_levels(p);
+    if p.num_levels <= 2 {
+        return 1;
+    }
+
+    let mut mem = WebPSafeMalloc(1, total_size) as *mut u8;
+    if mem.is_null() {
+        return 0;
+    }
+    p.mem = mem as *mut ::core::ffi::c_void;
+
+    debug_assert!(webp_is_aligned::<u16>(mem));
+    p.start = mem as *mut u16;
+    p.cur = p.start;
+    p.end = unsafe { p.start.add((r * width) as usize) };
+    p.top = unsafe { p.end.sub(width as usize) };
+    unsafe {
+        std::ptr::write_bytes(p.top, 0, width as usize);
+    }
+    mem = unsafe { mem.add(size_scratch_m) };
+
+    debug_assert!(webp_is_aligned::<u16>(mem));
+    p.average = mem as *mut u16;
+    mem = unsafe { mem.add(size_m) };
 
     // correction table
+    debug_assert!(webp_is_aligned::<i16>(mem));
     p.correction = unsafe { (mem as *mut i16).add(LUT_SIZE as usize) };
     init_correction_lut(p.correction, p.min_level_dist);
 
@@ -296,6 +307,7 @@ fn cleanup_params(p: &mut SmoothParams) {
     WebPSafeFree(p.mem);
 }
 
+#[must_use]
 pub fn webp_dequantize_levels(
     data: *mut u8,
     width: c_int,
@@ -307,7 +319,7 @@ pub fn webp_dequantize_levels(
     if strength < 0 || strength > 100 {
         return 0;
     }
-    if data.is_null() || width <= 0 || height <= 0 {
+    if data.is_null() || width <= 0 || height <= 0 || stride < width {
         return 0; // bad params
     }
 

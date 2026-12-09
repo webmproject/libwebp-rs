@@ -8,9 +8,9 @@
 //! YUV->RGB conversion functions
 
 use crate::dsp::{
-    vp8_rgb_to_u, vp8_rgb_to_v, vp8_rgb_to_y, vp8_yuv_to_argb, vp8_yuv_to_bgr, vp8_yuv_to_bgra,
-    vp8_yuv_to_rgb, vp8_yuv_to_rgb565, vp8_yuv_to_rgba, vp8_yuv_to_rgba4444, CPUFeature,
-    VP8GetCPUInfo, WebPExtractAlpha, WebPInitConvertARGBToYUVNEON, WebPInitConvertARGBToYUVSSE2,
+    get_vp8_cpu_info, vp8_rgb_to_u, vp8_rgb_to_v, vp8_rgb_to_y, vp8_yuv_to_argb, vp8_yuv_to_bgr,
+    vp8_yuv_to_bgra, vp8_yuv_to_rgb, vp8_yuv_to_rgb565, vp8_yuv_to_rgba, vp8_yuv_to_rgba4444,
+    CPUFeature, WebPExtractAlpha, WebPInitConvertARGBToYUVNEON, WebPInitConvertARGBToYUVSSE2,
     WebPInitConvertARGBToYUVSSE41, WebPInitSamplersSSE2, WebPInitSamplersSSE41, WebPSamplerRowFunc,
     WEBP_MSAN, WEBP_NEON_OMIT_C_CODE, WEBP_USE_NEON, WEBP_USE_SSE2, WEBP_USE_SSE41, YUV_HALF,
 };
@@ -23,7 +23,7 @@ use libc::c_int;
 
 macro_rules! row_func {
     ($func_name:ident, $func:ident, $xstep:literal, $func_type:ty) => {
-        unsafe extern "C" fn $func_name(
+        unsafe fn $func_name(
             y: *const u8, /* WEBP_RESTRICT */
             u: *const u8, /* WEBP_RESTRICT */
             v: *const u8, /* WEBP_RESTRICT */
@@ -103,7 +103,6 @@ pub unsafe fn WebPSamplerProcessPlane(
 // Main call
 
 /// Sampling functions to convert rows of YUV to RGB(A)
-#[unsafe(export_name = prefix!(WebPSamplers))]
 pub static mut WebPSamplers: [WebPSamplerRowFunc; WebpCspMode::MODE_LAST as usize] =
     [None; WebpCspMode::MODE_LAST as usize];
 
@@ -128,7 +127,7 @@ webp_dsp_init_func!(webp_init_samplers, {
     webp_samplers[WebpCspMode::MODE_rgbA_4444 as usize] = Some(yuv_to_rgba4444_row);
 
     // If defined, use CPUInfo() to overwrite some pointers with faster versions.
-    if let Some(get_cpu_info) = unsafe { (&raw const VP8GetCPUInfo).read() } {
+    if let Some(get_cpu_info) = get_vp8_cpu_info() {
         if WEBP_USE_SSE2 {
             if get_cpu_info(CPUFeature::Sse2) != 0 {
                 unsafe {
@@ -149,7 +148,7 @@ webp_dsp_init_func!(webp_init_samplers, {
 //-----------------------------------------------------------------------------
 // ARGB -> YUV converters
 
-pub(crate) unsafe extern "C" fn convert_argb_to_y_rust(
+pub(crate) unsafe fn convert_argb_to_y_rust(
     argb: *const u32, /* WEBP_RESTRICT */
     y: *mut u8,       /* WEBP_RESTRICT */
     width: c_int,
@@ -167,10 +166,8 @@ pub(crate) unsafe extern "C" fn convert_argb_to_y_rust(
     }
 }
 
-// TODO: b/425837989 - This function can be referenced by yuv_*.rs variants directly without extern
-// "C".
 /// Used for plain-C fallback.
-pub unsafe extern "C" fn WebPConvertARGBToUV_C(
+pub unsafe fn WebPConvertARGBToUV_C(
     argb: *const u32, /* WEBP_RESTRICT */
     u: *mut u8,       /* WEBP_RESTRICT */
     v: *mut u8,       /* WEBP_RESTRICT */
@@ -224,7 +221,7 @@ pub unsafe extern "C" fn WebPConvertARGBToUV_C(
 
 //-----------------------------------------------------------------------------
 
-pub(crate) unsafe extern "C" fn convert_rgb_to_y_rust(
+pub(crate) unsafe fn convert_rgb_to_y_rust(
     mut rgb: *const u8, /* WEBP_RESTRICT */
     y: *mut u8,         /* WEBP_RESTRICT */
     width: c_int,
@@ -243,7 +240,7 @@ pub(crate) unsafe extern "C" fn convert_rgb_to_y_rust(
     }
 }
 
-pub(crate) unsafe extern "C" fn convert_bgr_to_y_rust(
+pub(crate) unsafe fn convert_bgr_to_y_rust(
     mut bgr: *const u8, /* WEBP_RESTRICT */
     y: *mut u8,         /* WEBP_RESTRICT */
     width: c_int,
@@ -262,9 +259,7 @@ pub(crate) unsafe extern "C" fn convert_bgr_to_y_rust(
     }
 }
 
-// TODO: b/425837989 - This function can be referenced by yuv_*.rs variants directly without extern
-// "C".
-pub unsafe extern "C" fn WebPConvertRGBA32ToUV_C(
+pub unsafe fn WebPConvertRGBA32ToUV_C(
     mut rgb: *const u16, /* WEBP_RESTRICT */
     mut u: *mut u8,      /* WEBP_RESTRICT */
     mut v: *mut u8,      /* WEBP_RESTRICT */
@@ -287,9 +282,8 @@ pub unsafe extern "C" fn WebPConvertRGBA32ToUV_C(
 //-----------------------------------------------------------------------------
 
 /// Convert RGB or BGR to Y. Step is 3 or 4. If step is 4, data is RGBA or BGRA.
-#[unsafe(export_name = prefix!(WebPConvertRGBToY))]
 pub static mut WebPConvertRGBToY: Option<
-    unsafe extern "C" fn(
+    unsafe fn(
         rgb: *const u8, /* WEBP_RESTRICT */
         y: *mut u8,     /* WEBP_RESTRICT */
         width: c_int,
@@ -298,9 +292,8 @@ pub static mut WebPConvertRGBToY: Option<
 > = None;
 
 /// Convert BGR to Y. Step is 3 or 4. If step is 4, data is RGBA or BGRA.
-#[unsafe(export_name = prefix!(WebPConvertBGRToY))]
 pub static mut WebPConvertBGRToY: Option<
-    unsafe extern "C" fn(
+    unsafe fn(
         bgr: *const u8, /* WEBP_RESTRICT */
         y: *mut u8,     /* WEBP_RESTRICT */
         width: c_int,
@@ -309,9 +302,8 @@ pub static mut WebPConvertBGRToY: Option<
 > = None;
 
 /// Convert a row of accumulated (four-values) of rgba32 toward U/V
-#[unsafe(export_name = prefix!(WebPConvertRGBA32ToUV))]
 pub static mut WebPConvertRGBA32ToUV: Option<
-    unsafe extern "C" fn(
+    unsafe fn(
         rgb: *const u16, /* WEBP_RESTRICT */
         u: *mut u8,      /* WEBP_RESTRICT */
         v: *mut u8,      /* WEBP_RESTRICT */
@@ -320,7 +312,7 @@ pub static mut WebPConvertRGBA32ToUV: Option<
 > = None;
 
 pub static mut WebPImportYUVAFromRGBA: Option<
-    unsafe extern "C" fn(
+    unsafe fn(
         r_ptr: *const u8,
         g_ptr: *const u8,
         b_ptr: *const u8,
@@ -332,7 +324,8 @@ pub static mut WebPImportYUVAFromRGBA: Option<
         height: c_int,
         tmp_rgb: *mut u16,
         y_stride: c_int,
-        uv_stride: c_int,
+        u_stride: c_int,
+        v_stride: c_int,
         a_stride: c_int,
         dst_y: *mut u8,
         dst_u: *mut u8,
@@ -341,7 +334,7 @@ pub static mut WebPImportYUVAFromRGBA: Option<
     ),
 > = None;
 pub static mut WebPImportYUVAFromRGBALastLine: Option<
-    unsafe extern "C" fn(
+    unsafe fn(
         r_ptr: *const u8,
         g_ptr: *const u8,
         b_ptr: *const u8,
@@ -358,9 +351,8 @@ pub static mut WebPImportYUVAFromRGBALastLine: Option<
 > = None;
 
 /// Convert ARGB samples to luma Y.
-#[unsafe(export_name = prefix!(WebPConvertARGBToY))]
 pub static mut WebPConvertARGBToY: Option<
-    unsafe extern "C" fn(
+    unsafe fn(
         argb: *const u32, /* WEBP_RESTRICT */
         y: *mut u8,       /* WEBP_RESTRICT */
         width: c_int,
@@ -370,9 +362,8 @@ pub static mut WebPConvertARGBToY: Option<
 /// Convert ARGB samples to U/V with downsampling. do_store should be '1' for
 /// even lines and '0' for odd ones. 'src_width' is the original width, not
 /// the U/V one.
-#[unsafe(export_name = prefix!(WebPConvertARGBToUV))]
 pub static mut WebPConvertARGBToUV: Option<
-    unsafe extern "C" fn(
+    unsafe fn(
         argb: *const u32, /* WEBP_RESTRICT */
         u: *mut u8,       /* WEBP_RESTRICT */
         v: *mut u8,       /* WEBP_RESTRICT */
@@ -783,7 +774,7 @@ pub unsafe fn WebPAccumulateRGB(
     }
 }
 
-unsafe extern "C" fn ImportYUVAFromRGBA_C(
+unsafe fn ImportYUVAFromRGBA_C(
     mut r_ptr: *const u8,
     mut g_ptr: *const u8,
     mut b_ptr: *const u8,
@@ -795,7 +786,8 @@ unsafe extern "C" fn ImportYUVAFromRGBA_C(
     height: c_int,
     tmp_rgb: *mut u16,
     y_stride: c_int,
-    uv_stride: c_int,
+    u_stride: c_int,
+    v_stride: c_int,
     a_stride: c_int,
     mut dst_y: *mut u8,
     mut dst_u: *mut u8,
@@ -839,14 +831,14 @@ unsafe extern "C" fn ImportYUVAFromRGBA_C(
                 );
             }
         }
-        dst_y = unsafe { dst_y.offset((2 * y_stride) as isize) };
+        dst_y = unsafe { dst_y.offset(2 * y_stride as isize) };
         if has_alpha != 0 {
             rows_have_alpha &= (unsafe {
                 WebPExtractAlpha.expect("WebPExtractAlpha is set")(
                     a_ptr, rgb_stride, width, 2, dst_a, a_stride,
                 )
             } == 0) as c_int;
-            dst_a = unsafe { dst_a.offset((2 * a_stride) as isize) };
+            dst_a = unsafe { dst_a.offset(2 * a_stride as isize) };
         } else if !dst_a.is_null() {
             unsafe {
                 for _i in 0..2 {
@@ -867,18 +859,18 @@ unsafe extern "C" fn ImportYUVAFromRGBA_C(
                 tmp_rgb, dst_u, dst_v, uv_width,
             );
         }
-        dst_u = unsafe { dst_u.offset(uv_stride as isize) };
-        dst_v = unsafe { dst_v.offset(uv_stride as isize) };
-        r_ptr = unsafe { r_ptr.offset((2 * rgb_stride) as isize) };
-        b_ptr = unsafe { b_ptr.offset((2 * rgb_stride) as isize) };
-        g_ptr = unsafe { g_ptr.offset((2 * rgb_stride) as isize) };
+        dst_u = unsafe { dst_u.offset(u_stride as isize) };
+        dst_v = unsafe { dst_v.offset(v_stride as isize) };
+        r_ptr = r_ptr.wrapping_offset(2 * rgb_stride as isize);
+        b_ptr = b_ptr.wrapping_offset(2 * rgb_stride as isize);
+        g_ptr = g_ptr.wrapping_offset(2 * rgb_stride as isize);
         if has_alpha != 0 {
-            a_ptr = unsafe { a_ptr.offset((2 * rgb_stride) as isize) };
+            a_ptr = a_ptr.wrapping_offset(2 * rgb_stride as isize);
         }
     }
 }
 
-unsafe extern "C" fn ImportYUVAFromRGBALastLine_C(
+unsafe fn ImportYUVAFromRGBALastLine_C(
     r_ptr: *const u8,
     g_ptr: *const u8,
     b_ptr: *const u8,
@@ -959,7 +951,8 @@ webp_dsp_init_func!(webp_init_convert_argb_to_yuv, {
             Some(ImportYUVAFromRGBALastLine_C),
         );
 
-        if let Some(get_cpu_info) = (&raw const VP8GetCPUInfo).read() {
+        let vp8_cpu_info = get_vp8_cpu_info();
+        if let Some(get_cpu_info) = vp8_cpu_info {
             if WEBP_USE_SSE2 {
                 if get_cpu_info(CPUFeature::Sse2) != 0 {
                     WebPInitConvertARGBToYUVSSE2();
@@ -974,9 +967,7 @@ webp_dsp_init_func!(webp_init_convert_argb_to_yuv, {
 
         if WEBP_USE_NEON {
             if WEBP_NEON_OMIT_C_CODE
-                || (&raw const VP8GetCPUInfo)
-                    .read()
-                    .map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0)
+                || vp8_cpu_info.map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0)
             {
                 WebPInitConvertARGBToYUVNEON();
             }

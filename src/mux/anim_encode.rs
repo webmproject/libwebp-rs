@@ -169,101 +169,108 @@ const DELTA_INFINITY: i64 = 1i64 << 32;
 const KEYFRAME_NONE: c_int = -1;
 
 /// Reset the counters in the WebPAnimEncoder.
-unsafe fn reset_counters(enc: *mut WebPAnimEncoder) {
-    unsafe {
-        (*enc).start = 0;
-        (*enc).count = 0;
-        (*enc).flush_count = 0;
-        (*enc).best_delta = DELTA_INFINITY;
-        (*enc).keyframe = KEYFRAME_NONE;
-    }
+fn reset_counters(enc: &mut WebPAnimEncoder) {
+    enc.start = 0;
+    enc.count = 0;
+    enc.flush_count = 0;
+    enc.best_delta = DELTA_INFINITY;
+    enc.keyframe = KEYFRAME_NONE;
 }
 
-unsafe fn disable_keyframes(enc_options: *mut WebPAnimEncoderOptions) {
-    unsafe {
-        (*enc_options).kmax = c_int::MAX;
-        (*enc_options).kmin = (*enc_options).kmax - 1;
-    }
+fn disable_keyframes(enc_options: &mut WebPAnimEncoderOptions) {
+    enc_options.kmax = c_int::MAX;
+    enc_options.kmin = enc_options.kmax - 1;
 }
 
 const MAX_CACHED_FRAMES: c_int = 30;
 
-unsafe fn sanitize_encoder_options(enc_options: *mut WebPAnimEncoderOptions) {
-    unsafe {
-        let mut print_warning = (*enc_options).verbose;
+fn sanitize_encoder_options(enc_options: &mut WebPAnimEncoderOptions) {
+    let mut print_warning = enc_options.verbose;
 
-        if (*enc_options).minimize_size != 0 {
-            disable_keyframes(enc_options);
-        }
+    if enc_options.minimize_size != 0 {
+        disable_keyframes(enc_options);
+    }
 
-        if (*enc_options).kmax == 1 {
-            // All frames will be keyframes.
-            (*enc_options).kmin = 0;
-            (*enc_options).kmax = 0;
-            return;
-        } else if (*enc_options).kmax <= 0 {
-            disable_keyframes(enc_options);
-            print_warning = 0;
-        }
+    if enc_options.kmax == 1 {
+        // All frames will be keyframes.
+        enc_options.kmin = 0;
+        enc_options.kmax = 0;
+        return;
+    } else if enc_options.kmax <= 0 {
+        disable_keyframes(enc_options);
+        print_warning = 0;
+    }
 
-        if (*enc_options).kmin >= (*enc_options).kmax {
-            (*enc_options).kmin = (*enc_options).kmax - 1;
-            if print_warning != 0 {
-                eprintln!("WARNING: Setting kmin = {}, so that kmin < kmax.", (*enc_options).kmin);
-            }
-        } else {
-            let kmin_limit = (*enc_options).kmax / 2 + 1;
-            if (*enc_options).kmin < kmin_limit && kmin_limit < (*enc_options).kmax {
-                // This ensures that enc.keyframe + kmin >= kmax is always true. So, we
-                // can flush all the frames in the 'count_since_key_frame == kmax' case.
-                (*enc_options).kmin = kmin_limit;
-                if print_warning != 0 {
-                    eprintln!(
-                        "WARNING: Setting kmin = {}, so that kmin >= kmax / 2 + 1.",
-                        (*enc_options).kmin
-                    );
-                }
-            }
+    if enc_options.kmin >= enc_options.kmax {
+        enc_options.kmin = enc_options.kmax - 1;
+        if print_warning != 0 {
+            eprintln!("WARNING: Setting kmin = {}, so that kmin < kmax.", enc_options.kmin);
         }
-        // Limit the max number of frames that are allocated.
-        if (*enc_options).kmax - (*enc_options).kmin > MAX_CACHED_FRAMES {
-            (*enc_options).kmin = (*enc_options).kmax - MAX_CACHED_FRAMES;
+    } else {
+        let kmin_limit = enc_options.kmax / 2 + 1;
+        if enc_options.kmin < kmin_limit && kmin_limit < enc_options.kmax {
+            // This ensures that enc.keyframe + kmin >= kmax is always true. So, we
+            // can flush all the frames in the 'count_since_key_frame == kmax' case.
+            enc_options.kmin = kmin_limit;
             if print_warning != 0 {
                 eprintln!(
-                    "WARNING: Setting kmin = {}, so that kmax - kmin <= {}.",
-                    (*enc_options).kmin,
-                    MAX_CACHED_FRAMES
+                    "WARNING: Setting kmin = {}, so that kmin >= kmax / 2 + 1.",
+                    enc_options.kmin
                 );
             }
         }
-        debug_assert!((*enc_options).kmin < (*enc_options).kmax);
     }
+    // Limit the max number of frames that are allocated.
+    // Note: kmax >= 2 here, so 'kmax - MAX_CACHED_FRAMES' cannot overflow (unlike
+    // 'kmax - kmin' for a very negative user-provided kmin).
+    if enc_options.kmin < enc_options.kmax - MAX_CACHED_FRAMES {
+        enc_options.kmin = enc_options.kmax - MAX_CACHED_FRAMES;
+        if print_warning != 0 {
+            eprintln!(
+                "WARNING: Setting kmin = {}, so that kmax - kmin <= {}.",
+                enc_options.kmin, MAX_CACHED_FRAMES
+            );
+        }
+    }
+    debug_assert!(enc_options.kmin < enc_options.kmax);
 }
 
-unsafe fn default_encoder_options(enc_options: *mut WebPAnimEncoderOptions) {
-    unsafe {
-        (*enc_options).anim_params.loop_count = 0;
-        (*enc_options).anim_params.bgcolor = 0xffffffff; // White.
-        (*enc_options).minimize_size = 0;
-        disable_keyframes(enc_options);
-        (*enc_options).allow_mixed = 0;
-        (*enc_options).verbose = 0;
-    }
+fn default_encoder_options() -> WebPAnimEncoderOptions {
+    let mut enc_options = WebPAnimEncoderOptions {
+        anim_params: WebPMuxAnimParams { loop_count: 0, bgcolor: 0xffffffff }, // White.
+        minimize_size: 0,
+        kmin: 0,
+        kmax: 0,
+        allow_mixed: 0,
+        verbose: 0,
+        padding: [0; 4],
+    };
+    disable_keyframes(&mut enc_options);
+    enc_options
 }
 
 /// Internal, version-checked, entry point.
+///
+/// # Safety
+///
+/// The caller must ensure that, if `enc_options` is non-null, it is properly aligned,
+/// valid for writes of `size_of::<WebPAnimEncoderOptions>()` bytes within a single live
+/// allocation for the duration of the call, and not aliased by any other reference or
+/// concurrent access.
+#[must_use]
 #[unsafe(export_name = prefix!(WebPAnimEncoderOptionsInitInternal))]
 pub unsafe extern "C" fn WebPAnimEncoderOptionsInitInternal(
     enc_options: *mut WebPAnimEncoderOptions,
     abi_version: c_int,
 ) -> c_int {
-    unsafe {
-        if enc_options.is_null() || webp_abi_is_incompatible(abi_version, WEBP_MUX_ABI_VERSION) {
-            return 0;
-        }
-        default_encoder_options(enc_options);
-        1
+    if enc_options.is_null() || webp_abi_is_incompatible(abi_version, WEBP_MUX_ABI_VERSION) {
+        return 0;
     }
+    // SAFETY: `enc_options` is non-null (checked above), properly aligned, valid for writes
+    // of `size_of::<WebPAnimEncoderOptions>()` bytes within a single live allocation, and
+    // unaliased per `# Safety`.
+    unsafe { ptr::write(enc_options, default_encoder_options()) };
+    1
 }
 
 /// This value is used to match a later call to WebPReplaceTransparentPixels(),
@@ -279,7 +286,7 @@ unsafe fn clear_rectangle(
 ) {
     unsafe {
         for j in top..(top + height) {
-            let dst = (*picture).argb.offset((j * (*picture).argb_stride) as isize);
+            let dst = (*picture).argb.offset((j as isize) * ((*picture).argb_stride as isize));
             for i in left..(left + width) {
                 *dst.offset(i as isize) = TRANSPARENT_COLOR;
             }
@@ -303,10 +310,8 @@ unsafe fn webp_util_clear_pic(picture: *mut WebPPicture, rect: *const FrameRecta
     }
 }
 
-unsafe fn mark_no_error(enc: *mut WebPAnimEncoder) {
-    unsafe {
-        (*enc).error_str[0] = 0; // Empty string.
-    }
+fn mark_no_error(enc: &mut WebPAnimEncoder) {
+    enc.error_str[0] = 0; // Empty string.
 }
 
 unsafe fn mark_error(enc: *mut WebPAnimEncoder, str: *const c_char) {
@@ -354,7 +359,13 @@ pub unsafe extern "C" fn WebPAnimEncoderNewInternal(
         if enc.is_null() {
             return ptr::null_mut();
         }
-        mark_no_error(enc);
+        // SAFETY: `enc` is non-null (checked above) and points to a single live, exclusively
+        // owned allocation from `webp_safe_calloc` of `size_of::<WebPAnimEncoder>()` bytes with
+        // `ALLOC_ALIGN` (`align_of::<MaxAlign>() >= align_of::<WebPAnimEncoder>()`), valid for
+        // reads and writes. All-zero bytes form a valid, initialized `WebPAnimEncoder` (every
+        // field is a primitive integer, raw pointer, null-pointer-optimized `Option<extern "C" fn>`,
+        // or `#[repr(C)]` enum where `0` is a valid discriminant).
+        mark_no_error(&mut *enc);
 
         // Dimensions and options.
         (*enc).canvas_width = width;
@@ -362,9 +373,13 @@ pub unsafe extern "C" fn WebPAnimEncoderNewInternal(
 
         if !enc_options.is_null() {
             (*enc).options = std::ptr::read(enc_options);
+            // SAFETY: `enc` is non-null, properly aligned, and exclusively owned, so
+            // `&mut (*enc).options` is non-null, aligned, initialized, valid for reads and
+            // writes of `size_of::<WebPAnimEncoderOptions>()` bytes within `enc`'s live
+            // allocation, and unaliased.
             sanitize_encoder_options(&mut (*enc).options);
         } else {
-            default_encoder_options(&mut (*enc).options);
+            (*enc).options = default_encoder_options();
         }
 
         // Canvas buffers.
@@ -401,7 +416,11 @@ pub unsafe extern "C" fn WebPAnimEncoderNewInternal(
         }
 
         // Encoded frames.
-        reset_counters(enc);
+        // SAFETY: `enc` remains non-null, properly aligned (`ALLOC_ALIGN`), initialized, and
+        // valid for reads and writes of `size_of::<WebPAnimEncoder>()` bytes within its single
+        // live allocation; no intervening operations created live aliases or references into
+        // `enc` (all prior calls took temporary pointers to fields and returned before here).
+        reset_counters(&mut *enc);
         // Note: one extra storage is for the previous frame.
         (*enc).size = ((*enc).options.kmax - (*enc).options.kmin + 1) as size_t;
         // We need space for at least 2 frames. But when kmin, kmax are both zero,
@@ -518,6 +537,10 @@ unsafe fn compare_pixels_lossless(
 /// 'max_allowed_diff'.
 #[inline(always)]
 fn pixels_are_similar(src: u32, dst: u32, max_allowed_diff: c_int) -> bool {
+    if max_allowed_diff < 0 {
+        return false;
+    }
+    let max_diff = max_allowed_diff.saturating_mul(255) as u32;
     let src_a = (src >> 24) & 0xff;
     let src_r = (src >> 16) & 0xff;
     let src_g = (src >> 8) & 0xff;
@@ -528,9 +551,9 @@ fn pixels_are_similar(src: u32, dst: u32, max_allowed_diff: c_int) -> bool {
     let dst_b = (dst >> 0) & 0xff;
 
     src_a == dst_a
-        && ((src_r as i32 - dst_r as i32).abs() as u32) * dst_a <= (max_allowed_diff * 255) as u32
-        && ((src_g as i32 - dst_g as i32).abs() as u32) * dst_a <= (max_allowed_diff * 255) as u32
-        && ((src_b as i32 - dst_b as i32).abs() as u32) * dst_a <= (max_allowed_diff * 255) as u32
+        && ((src_r as i32 - dst_r as i32).abs() as u32) * dst_a <= max_diff
+        && ((src_g as i32 - dst_g as i32).abs() as u32) * dst_a <= max_diff
+        && ((src_b as i32 - dst_b as i32).abs() as u32) * dst_a <= max_diff
 }
 
 /// Returns true if 'length' number of pixels in 'src' and 'dst' are within an
@@ -562,7 +585,7 @@ unsafe fn is_empty_rect(rect: *const FrameRectangle) -> bool {
 }
 
 fn quality_to_max_diff(quality: f32) -> c_int {
-    let val = ((quality / 100.0) as f64).powf(0.5);
+    let val = ((quality as f64) / 100.0).powf(0.5);
     let max_diff = 31.0 * (1.0 - val) + 1.0 * val;
     (max_diff + 0.5) as c_int
 }
@@ -585,11 +608,18 @@ unsafe fn minimize_change_rectangle(
         debug_assert!((*src).width == (*dst).width && (*src).height == (*dst).height);
         debug_assert!((*rect).x_offset + (*rect).width <= (*dst).width);
         debug_assert!((*rect).y_offset + (*rect).height <= (*dst).height);
+        if is_empty_rect(rect) {
+            return goto_no_change(rect);
+        }
 
         // Left boundary.
         for i in (*rect).x_offset..(*rect).x_offset + (*rect).width {
-            let src_argb = (*src).argb.offset(((*rect).y_offset * (*src).argb_stride + i) as isize);
-            let dst_argb = (*dst).argb.offset(((*rect).y_offset * (*dst).argb_stride + i) as isize);
+            let src_argb = (*src)
+                .argb
+                .offset(((*rect).y_offset as isize) * ((*src).argb_stride as isize) + (i as isize));
+            let dst_argb = (*dst)
+                .argb
+                .offset(((*rect).y_offset as isize) * ((*dst).argb_stride as isize) + (i as isize));
             if compare_pixels(
                 src_argb,
                 (*src).argb_stride,
@@ -613,8 +643,12 @@ unsafe fn minimize_change_rectangle(
             if i < (*rect).x_offset {
                 break;
             }
-            let src_argb = (*src).argb.offset(((*rect).y_offset * (*src).argb_stride + i) as isize);
-            let dst_argb = (*dst).argb.offset(((*rect).y_offset * (*dst).argb_stride + i) as isize);
+            let src_argb = (*src)
+                .argb
+                .offset(((*rect).y_offset as isize) * ((*src).argb_stride as isize) + (i as isize));
+            let dst_argb = (*dst)
+                .argb
+                .offset(((*rect).y_offset as isize) * ((*dst).argb_stride as isize) + (i as isize));
             if compare_pixels(
                 src_argb,
                 (*src).argb_stride,
@@ -634,8 +668,12 @@ unsafe fn minimize_change_rectangle(
 
         // Top boundary.
         for j in (*rect).y_offset..(*rect).y_offset + (*rect).height {
-            let src_argb = (*src).argb.offset((j * (*src).argb_stride + (*rect).x_offset) as isize);
-            let dst_argb = (*dst).argb.offset((j * (*dst).argb_stride + (*rect).x_offset) as isize);
+            let src_argb = (*src)
+                .argb
+                .offset((j as isize) * ((*src).argb_stride as isize) + ((*rect).x_offset as isize));
+            let dst_argb = (*dst)
+                .argb
+                .offset((j as isize) * ((*dst).argb_stride as isize) + ((*rect).x_offset as isize));
             if compare_pixels(src_argb, 1, dst_argb, 1, (*rect).width, max_allowed_diff) {
                 (*rect).height -= 1; // Redundant row.
                 (*rect).y_offset += 1;
@@ -652,8 +690,12 @@ unsafe fn minimize_change_rectangle(
             if j < (*rect).y_offset {
                 break;
             }
-            let src_argb = (*src).argb.offset((j * (*src).argb_stride + (*rect).x_offset) as isize);
-            let dst_argb = (*dst).argb.offset((j * (*dst).argb_stride + (*rect).x_offset) as isize);
+            let src_argb = (*src)
+                .argb
+                .offset((j as isize) * ((*src).argb_stride as isize) + ((*rect).x_offset as isize));
+            let dst_argb = (*dst)
+                .argb
+                .offset((j as isize) * ((*dst).argb_stride as isize) + ((*rect).x_offset as isize));
             if compare_pixels(src_argb, 1, dst_argb, 1, (*rect).width, max_allowed_diff) {
                 (*rect).height -= 1; // Redundant row.
             } else {
@@ -709,6 +751,7 @@ struct SubFrameParams {
     pub sub_frame_lossy: WebPPicture,
 }
 
+#[must_use]
 unsafe fn sub_frame_params_init(
     params: *mut SubFrameParams,
     should_try: c_int,
@@ -736,6 +779,7 @@ unsafe fn sub_frame_params_free(params: *mut SubFrameParams) {
 /// Given previous and current canvas, picks the optimal rectangle for the
 /// current frame based on 'is_lossless' and other parameters. Assumes that the
 /// initial guess 'rect' is valid.
+#[must_use]
 unsafe fn get_sub_rect(
     prev_canvas: *const WebPPicture,
     curr_canvas: *const WebPPicture,
@@ -782,6 +826,7 @@ unsafe fn get_sub_rect(
 
 /// Picks optimal frame rectangle for both lossless and lossy compression. The
 /// initial guess for frame rectangles will be the full canvas.
+#[must_use]
 unsafe fn get_sub_rects(
     prev_canvas: *const WebPPicture,
     curr_canvas: *const WebPPicture,
@@ -827,13 +872,26 @@ unsafe fn get_sub_rects(
 }
 
 #[inline(always)]
-fn clip(v: c_int, min_v: c_int, max_v: c_int) -> c_int {
-    if v < min_v {
+fn clip(v: i64, min_v: c_int, max_v: c_int) -> c_int {
+    if v < min_v as i64 {
         min_v
-    } else if v > max_v {
+    } else if v > max_v as i64 {
         max_v
     } else {
-        v
+        v as c_int
+    }
+}
+
+/// Validates that 'picture' has valid dimensions, colorspace, strides, and
+/// allocated plane buffers.
+#[must_use]
+unsafe fn validate_allocated_picture(picture: *const WebPPicture) -> c_int {
+    unsafe {
+        let mut view: WebPPicture = mem::zeroed();
+        if picture.is_null() {
+            return 0;
+        }
+        WebPPictureView(picture, 0, 0, (*picture).width, (*picture).height, &mut view)
     }
 }
 
@@ -847,7 +905,9 @@ fn clip(v: c_int, min_v: c_int, max_v: c_int) -> c_int {
 ///   x_offset, y_offset, width, height - (in/out) rectangle between the two
 ///                                                input pictures.
 /// Returns true on success.
-pub unsafe fn webp_anim_encoder_refine_rect(
+#[must_use]
+#[unsafe(export_name = prefix!(WebPAnimEncoderRefineRect))]
+pub unsafe extern "C" fn webp_anim_encoder_refine_rect(
     prev_canvas: *const WebPPicture,
     curr_canvas: *const WebPPicture,
     is_lossless: c_int,
@@ -859,23 +919,30 @@ pub unsafe fn webp_anim_encoder_refine_rect(
 ) -> c_int {
     unsafe {
         let mut rect = FrameRectangle { x_offset: 0, y_offset: 0, width: 0, height: 0 };
-        if prev_canvas.is_null()
-            || curr_canvas.is_null()
+        if validate_allocated_picture(prev_canvas) == 0
+            || validate_allocated_picture(curr_canvas) == 0
             || (*prev_canvas).width != (*curr_canvas).width
             || (*prev_canvas).height != (*curr_canvas).height
             || (*prev_canvas).use_argb == 0
             || (*curr_canvas).use_argb == 0
+            || x_offset.is_null()
+            || y_offset.is_null()
+            || width.is_null()
+            || height.is_null()
+            || *width <= 0
+            || *height <= 0
+            || !(quality >= 0.0 && quality <= 100.0)
         {
             return 0;
         }
-        let right = clip(*x_offset + *width, 0, (*curr_canvas).width);
-        let left = clip(*x_offset, 0, (*curr_canvas).width - 1);
-        let bottom = clip(*y_offset + *height, 0, (*curr_canvas).height);
-        let top = clip(*y_offset, 0, (*curr_canvas).height - 1);
+        let right = clip(*x_offset as i64 + *width as i64, 0, (*curr_canvas).width);
+        let left = clip(*x_offset as i64, 0, (*curr_canvas).width);
+        let bottom = clip(*y_offset as i64 + *height as i64, 0, (*curr_canvas).height);
+        let top = clip(*y_offset as i64, 0, (*curr_canvas).height);
         rect.x_offset = left;
         rect.y_offset = top;
-        rect.width = clip(right - left, 0, (*curr_canvas).width - rect.x_offset);
-        rect.height = clip(bottom - top, 0, (*curr_canvas).height - rect.y_offset);
+        rect.width = clip((right - left) as i64, 0, (*curr_canvas).width - rect.x_offset);
+        rect.height = clip((bottom - top) as i64, 0, (*curr_canvas).height - rect.y_offset);
         minimize_change_rectangle(prev_canvas, curr_canvas, &mut rect, is_lossless, quality);
         snap_to_even_offsets(&mut rect);
         *x_offset = rect.x_offset;
@@ -899,10 +966,11 @@ unsafe fn dispose_frame_rectangle(
     }
 }
 
-unsafe fn rect_area(rect: *const FrameRectangle) -> u32 {
-    unsafe { (*rect).width as u32 * (*rect).height as u32 }
+unsafe fn rect_area(rect: *const FrameRectangle) -> size_t {
+    unsafe { (*rect).width as size_t * (*rect).height as size_t }
 }
 
+#[must_use]
 unsafe fn is_lossless_blending_possible(
     src: *const WebPPicture,
     dst: *const WebPPicture,
@@ -914,8 +982,12 @@ unsafe fn is_lossless_blending_possible(
         debug_assert!((*rect).y_offset + (*rect).height <= (*dst).height);
         for j in (*rect).y_offset..(*rect).y_offset + (*rect).height {
             for i in (*rect).x_offset..(*rect).x_offset + (*rect).width {
-                let src_pixel = *(*src).argb.offset((j * (*src).argb_stride + i) as isize);
-                let dst_pixel = *(*dst).argb.offset((j * (*dst).argb_stride + i) as isize);
+                let src_pixel = *(*src)
+                    .argb
+                    .offset((j as isize) * ((*src).argb_stride as isize) + (i as isize));
+                let dst_pixel = *(*dst)
+                    .argb
+                    .offset((j as isize) * ((*dst).argb_stride as isize) + (i as isize));
                 let dst_alpha = dst_pixel >> 24;
                 if dst_alpha != 0xff && src_pixel != dst_pixel {
                     // In this case, if we use blending, we can't attain the desired
@@ -928,6 +1000,7 @@ unsafe fn is_lossless_blending_possible(
     }
 }
 
+#[must_use]
 unsafe fn is_lossy_blending_possible(
     src: *const WebPPicture,
     dst: *const WebPPicture,
@@ -941,8 +1014,12 @@ unsafe fn is_lossy_blending_possible(
         debug_assert!((*rect).y_offset + (*rect).height <= (*dst).height);
         for j in (*rect).y_offset..(*rect).y_offset + (*rect).height {
             for i in (*rect).x_offset..(*rect).x_offset + (*rect).width {
-                let src_pixel = *(*src).argb.offset((j * (*src).argb_stride + i) as isize);
-                let dst_pixel = *(*dst).argb.offset((j * (*dst).argb_stride + i) as isize);
+                let src_pixel = *(*src)
+                    .argb
+                    .offset((j as isize) * ((*src).argb_stride as isize) + (i as isize));
+                let dst_pixel = *(*dst)
+                    .argb
+                    .offset((j as isize) * ((*dst).argb_stride as isize) + (i as isize));
                 let dst_alpha = dst_pixel >> 24;
                 if dst_alpha != 0xff
                     && !pixels_are_similar(src_pixel, dst_pixel, max_allowed_diff_lossy)
@@ -961,6 +1038,7 @@ unsafe fn is_lossy_blending_possible(
 /// transparent pixels.
 /// Returns true if at least one pixel gets modified.
 /// Remember the modified pixel locations as 1s in carryover_mask.
+#[must_use]
 unsafe fn increase_transparency(
     src: *const WebPPicture,
     rect: *const FrameRectangle,
@@ -974,8 +1052,8 @@ unsafe fn increase_transparency(
         debug_assert!(!src.is_null() && !dst.is_null() && !rect.is_null());
         debug_assert!((*src).width == (*dst).width && (*src).height == (*dst).height);
         for j in (*rect).y_offset..(*rect).y_offset + (*rect).height {
-            let psrc = (*src).argb.offset((j * (*src).argb_stride) as isize);
-            let pdst = (*dst).argb.offset((j * (*dst).argb_stride) as isize);
+            let psrc = (*src).argb.offset((j as isize) * ((*src).argb_stride as isize));
+            let pdst = (*dst).argb.offset((j as isize) * ((*dst).argb_stride as isize));
             for i in (*rect).x_offset..(*rect).x_offset + (*rect).width {
                 if *psrc.offset(i as isize) == *pdst.offset(i as isize)
                     && *pdst.offset(i as isize) != TRANSPARENT_COLOR
@@ -996,6 +1074,7 @@ unsafe fn increase_transparency(
 /// Assumes lossy compression is being used.
 /// Returns true if at least one pixel gets modified.
 /// Remember the modified pixel locations as 1s in carryover_mask.
+#[must_use]
 unsafe fn flatten_similar_blocks(
     src: *const WebPPicture,
     rect: *const FrameRectangle,
@@ -1013,7 +1092,8 @@ unsafe fn flatten_similar_blocks(
         let x_end = ((*rect).x_offset + (*rect).width) & !(block_size - 1);
         // carryover_mask spans over the rect part of the canvas.
         let mut carryover_mask_row = carryover_mask.offset(
-            ((y_start - (*rect).y_offset) * (*rect).width + (x_start - (*rect).x_offset)) as isize,
+            ((y_start - (*rect).y_offset) as isize) * ((*rect).width as isize)
+                + ((x_start - (*rect).x_offset) as isize),
         );
 
         debug_assert!(!src.is_null() && !dst.is_null() && !rect.is_null());
@@ -1028,16 +1108,21 @@ unsafe fn flatten_similar_blocks(
                 let mut avg_r = 0;
                 let mut avg_g = 0;
                 let mut avg_b = 0;
-                let psrc = (*src).argb.offset((j * (*src).argb_stride + i) as isize);
-                let pdst = (*dst).argb.offset((j * (*dst).argb_stride + i) as isize);
+                let psrc =
+                    (*src).argb.offset((j as isize) * ((*src).argb_stride as isize) + (i as isize));
+                let pdst =
+                    (*dst).argb.offset((j as isize) * ((*dst).argb_stride as isize) + (i as isize));
                 for y in 0..block_size {
                     for x in 0..block_size {
-                        let src_pixel = *psrc.offset((x + y * (*src).argb_stride) as isize);
+                        let src_pixel = *psrc
+                            .offset((x as isize) + (y as isize) * ((*src).argb_stride as isize));
                         let alpha = src_pixel >> 24;
                         if alpha == 0xff
                             && pixels_are_similar(
                                 src_pixel,
-                                *pdst.offset((x + y * (*dst).argb_stride) as isize),
+                                *pdst.offset(
+                                    (x as isize) + (y as isize) * ((*dst).argb_stride as isize),
+                                ),
                                 max_allowed_diff_lossy,
                             )
                         {
@@ -1057,20 +1142,25 @@ unsafe fn flatten_similar_blocks(
                             | ((avg_b / cnt as u32) << 0));
                     for y in 0..block_size {
                         for x in 0..block_size {
-                            *pdst.offset((x + y * (*dst).argb_stride) as isize) = color;
-                            *carryover_mask_block.offset((y * (*rect).width + x) as isize) = 1;
+                            *pdst.offset(
+                                (x as isize) + (y as isize) * ((*dst).argb_stride as isize),
+                            ) = color;
+                            *carryover_mask_block
+                                .offset((y as isize) * ((*rect).width as isize) + (x as isize)) = 1;
                         }
                     }
                     modified = 1;
                 }
                 carryover_mask_block = carryover_mask_block.offset(block_size as isize);
             }
-            carryover_mask_row = carryover_mask_row.offset((block_size * (*rect).width) as isize);
+            carryover_mask_row =
+                carryover_mask_row.offset((block_size as isize) * ((*rect).width as isize));
         }
         modified
     }
 }
 
+#[must_use]
 unsafe fn encode_frame(
     config: *const WebPConfig,
     pic: *mut WebPPicture,
@@ -1101,8 +1191,6 @@ struct Candidate {
     /// If this is true, such pixels are marked as 1s in
     /// WebPAnimEncoder::candidate_carryover_mask.
     pub carries_over: c_int,
-    /// True if this candidate should be evaluated.
-    pub evaluate: c_int,
 }
 
 /// Generates a candidate encoded frame given a picture and metadata.
@@ -1147,7 +1235,6 @@ unsafe fn encode_candidate(
             return error_code;
         }
 
-        (*candidate).evaluate = 1;
         error_code
     }
 }
@@ -1293,13 +1380,11 @@ unsafe fn pick_best_candidate(
             // Release the memory of the previous best candidate if any.
             if !(*best_candidate).is_null() {
                 WebPMemoryWriterClear(&mut (**best_candidate).mem);
-                (**best_candidate).evaluate = 0;
             }
             *best_candidate = candidate;
         } else {
             // Release the memory of the current candidate which is not the best one.
             WebPMemoryWriterClear(&mut (*candidate).mem);
-            (*candidate).evaluate = 0;
         }
     }
 }
@@ -1395,7 +1480,7 @@ unsafe fn generate_candidates(
                 memset(
                     (*enc).candidate_carryover_mask as *mut c_void,
                     0,
-                    ((*params).rect_ll.width as u64 * (*params).rect_ll.height as u64) as size_t,
+                    rect_area(&(*params).rect_ll),
                 );
                 (*enc).curr_canvas_copy_modified = increase_transparency(
                     canvas_carryover,
@@ -1415,6 +1500,9 @@ unsafe fn generate_candidates(
                 return error_code;
             }
             (*candidate_ll).carries_over = (*enc).curr_canvas_copy_modified;
+            // WebPEncode() clears the RGB bits of fully transparent pixels in
+            // lossless mode when exact=0, modifying curr_canvas_copy in-place.
+            (*enc).curr_canvas_copy_modified = 1;
             pick_best_candidate(
                 enc,
                 candidate_ll,
@@ -1432,8 +1520,7 @@ unsafe fn generate_candidates(
                 memset(
                     (*enc).candidate_carryover_mask as *mut c_void,
                     0,
-                    ((*params).rect_lossy.width as u64 * (*params).rect_lossy.height as u64)
-                        as size_t,
+                    rect_area(&(*params).rect_lossy),
                 );
                 (*enc).curr_canvas_copy_modified = flatten_similar_blocks(
                     canvas_carryover,
@@ -1468,6 +1555,7 @@ unsafe fn generate_candidates(
     }
 }
 
+#[must_use]
 unsafe fn increase_previous_duration(enc: *mut WebPAnimEncoder, duration: c_int) -> c_int {
     unsafe {
         let position = (*enc).count - 1;
@@ -1528,6 +1616,12 @@ unsafe fn increase_previous_duration(enc: *mut WebPAnimEncoder, duration: c_int)
             }
             (*enc).count += 1;
             (*enc).count_since_key_frame += 1;
+            if (*enc).keyframe != KEYFRAME_NONE {
+                // Freeze the already chosen keyframe before flushing all previous frames.
+                (*enc).count_since_key_frame = (*enc).count as c_int - 1 - (*enc).keyframe;
+                (*enc).best_delta = DELTA_INFINITY;
+                (*enc).keyframe = KEYFRAME_NONE;
+            }
             (*enc).flush_count = (*enc).count - 1;
             (*enc).prev_candidate_undecided = 0;
             (*enc).prev_rect = rect;
@@ -1612,7 +1706,7 @@ unsafe fn set_frame(
         let canvas_carryover = &(*enc).canvas_carryover as *const WebPPicture;
         // canvas_carryover with the area corresponding to the previous frame disposed
         // to background color.
-        let mut canvas_carryover_disposed: *mut WebPPicture = ptr::null_mut();
+        let mut canvas_carryover_disposed: WebPPicture = mem::zeroed();
         let mut candidates: [Candidate; CANDIDATE_COUNT] = mem::zeroed();
         let mut best_candidate: *mut Candidate = ptr::null_mut();
         let is_lossless = (*config).lossless;
@@ -1656,6 +1750,9 @@ unsafe fn set_frame(
         };
         *frame_skipped = 0;
 
+        if webp_picture_init(&mut canvas_carryover_disposed) == 0 {
+            return WebPEncodingError::Vp8EncErrorInvalidConfiguration;
+        }
         if !sub_frame_params_init(&mut dispose_none_params, 1, empty_rect_allowed_none)
             || !sub_frame_params_init(&mut dispose_bg_params, 0, empty_rect_allowed_bg)
         {
@@ -1673,7 +1770,12 @@ unsafe fn set_frame(
         ) == 0
         {
             error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
-            return goto_err(error_code, &mut candidates, dispose_none_params, dispose_bg_params);
+            return goto_err(
+                error_code,
+                canvas_carryover_disposed,
+                dispose_none_params,
+                dispose_bg_params,
+            );
         }
 
         if (consider_lossless != 0 && is_empty_rect(&dispose_none_params.rect_ll))
@@ -1683,26 +1785,33 @@ unsafe fn set_frame(
             // frame will be increased later.
             debug_assert!(empty_rect_allowed_none != 0);
             *frame_skipped = 1;
-            sub_frame_params_free(&mut dispose_none_params);
-            sub_frame_params_free(&mut dispose_bg_params);
-            return error_code;
+            return goto_end(
+                canvas_carryover_disposed,
+                dispose_none_params,
+                dispose_bg_params,
+                error_code,
+            );
         }
 
         if dispose_bg_possible != 0 {
-            // For memory optimization, canvas_carryover_disposed reuses the buffer from
-            // enc->prev_canvas. This is safe because prev_canvas is not read again
-            // before its contents are updated at the end of the CacheFrame() function.
-            canvas_carryover_disposed = &mut (*enc).prev_canvas as *mut WebPPicture;
             // Change-rectangle assuming previous frame was DISPOSE_BACKGROUND.
-            WebPCopyPixels(canvas_carryover, canvas_carryover_disposed);
+            if WebPPictureCopy(canvas_carryover, &mut canvas_carryover_disposed) == 0 {
+                error_code = WebPEncodingError::Vp8EncErrorOutOfMemory;
+                return goto_err(
+                    error_code,
+                    canvas_carryover_disposed,
+                    dispose_none_params,
+                    dispose_bg_params,
+                );
+            }
             dispose_frame_rectangle(
                 WebPMuxAnimDispose::WebpMuxDisposeBackground as c_int,
                 &(*enc).prev_rect,
-                canvas_carryover_disposed,
+                &mut canvas_carryover_disposed,
             );
 
             if get_sub_rects(
-                canvas_carryover_disposed,
+                &canvas_carryover_disposed,
                 curr_canvas,
                 is_key_frame,
                 is_first_frame,
@@ -1713,7 +1822,7 @@ unsafe fn set_frame(
                 error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
                 return goto_err(
                     error_code,
-                    &mut candidates,
+                    canvas_carryover_disposed,
                     dispose_none_params,
                     dispose_bg_params,
                 );
@@ -1753,7 +1862,7 @@ unsafe fn set_frame(
             if error_code != WebPEncodingError::Vp8EncOk {
                 return goto_err(
                     error_code,
-                    &mut candidates,
+                    canvas_carryover_disposed,
                     dispose_none_params,
                     dispose_bg_params,
                 );
@@ -1767,7 +1876,7 @@ unsafe fn set_frame(
                 enc,
                 candidates.as_mut_ptr(),
                 WebPMuxAnimDispose::WebpMuxDisposeBackground,
-                canvas_carryover_disposed,
+                &canvas_carryover_disposed,
                 is_lossless,
                 is_key_frame,
                 &mut dispose_bg_params,
@@ -1779,7 +1888,7 @@ unsafe fn set_frame(
             if error_code != WebPEncodingError::Vp8EncOk {
                 return goto_err(
                     error_code,
-                    &mut candidates,
+                    canvas_carryover_disposed,
                     dispose_none_params,
                     dispose_bg_params,
                 );
@@ -1789,31 +1898,37 @@ unsafe fn set_frame(
         debug_assert!(!best_candidate.is_null());
         *best_candidate_rect = (*best_candidate).rect;
 
-        return goto_end(dispose_none_params, dispose_bg_params, error_code);
+        return goto_end(
+            canvas_carryover_disposed,
+            dispose_none_params,
+            dispose_bg_params,
+            error_code,
+        );
 
         unsafe fn goto_err(
             error_code: WebPEncodingError,
-            candidates: &mut [Candidate],
+            canvas_carryover_disposed: WebPPicture,
             dispose_none_params: SubFrameParams,
             dispose_bg_params: SubFrameParams,
         ) -> WebPEncodingError {
             unsafe {
-                for i in 0..CANDIDATE_COUNT {
-                    if candidates[i].evaluate != 0 {
-                        WebPMemoryWriterClear(&mut candidates[i].mem)
-                    }
-                }
-
-                goto_end(dispose_none_params, dispose_bg_params, error_code)
+                goto_end(
+                    canvas_carryover_disposed,
+                    dispose_none_params,
+                    dispose_bg_params,
+                    error_code,
+                )
             }
         }
 
         unsafe fn goto_end(
+            mut canvas_carryover_disposed: WebPPicture,
             mut dispose_none_params: SubFrameParams,
             mut dispose_bg_params: SubFrameParams,
             error_code: WebPEncodingError,
         ) -> WebPEncodingError {
             unsafe {
+                WebPPictureFree(&mut canvas_carryover_disposed);
                 sub_frame_params_free(&mut dispose_none_params);
                 sub_frame_params_free(&mut dispose_bg_params);
                 error_code
@@ -1831,6 +1946,7 @@ unsafe fn key_frame_penalty(encoded_frame: *const EncodedFrame) -> i64 {
     }
 }
 
+#[must_use]
 unsafe fn cache_frame(enc: *mut WebPAnimEncoder, config: *const WebPConfig) -> c_int {
     unsafe {
         let mut ok = 0;
@@ -1841,8 +1957,15 @@ unsafe fn cache_frame(enc: *mut WebPAnimEncoder, config: *const WebPConfig) -> c
         let mut best_key_candidate_rect: FrameRectangle = mem::zeroed();
         let mut best_sub_candidate_rect: FrameRectangle = mem::zeroed();
         let mut candidate_undecided: c_int;
+        let orig_last_config = std::ptr::read(&(*enc).last_config);
+        let orig_last_config_reversed = std::ptr::read(&(*enc).last_config_reversed);
 
         (*enc).count += 1;
+        let orig_prev_dispose = if (*enc).is_first_frame == 0 {
+            get_previous_dispose_method(enc)
+        } else {
+            WebPMuxAnimDispose::WebpMuxDisposeNone
+        };
 
         'end_block: {
             'skip_block: {
@@ -2060,17 +2183,22 @@ unsafe fn cache_frame(enc: *mut WebPAnimEncoder, config: *const WebPConfig) -> c
 
         if ok == 0 || frame_skipped != 0 {
             frame_release(encoded_frame);
-            // We reset some counters, as the frame addition failed/was skipped.
-            (*enc).count -= 1;
-            if (*enc).is_first_frame == 0 {
-                (*enc).count_since_key_frame -= 1;
-            }
             if ok == 0 {
+                (*enc).last_config = orig_last_config;
+                (*enc).last_config_reversed = orig_last_config_reversed;
+                if (*enc).is_first_frame == 0 {
+                    set_previous_dispose_method(enc, orig_prev_dispose);
+                }
                 mark_error2(
                     enc,
                     "ERROR adding frame. WebPEncodingError\0".as_ptr() as *const c_char,
                     error_code as c_int,
                 );
+            }
+            // We reset some counters, as the frame addition failed/was skipped.
+            (*enc).count -= 1;
+            if (*enc).is_first_frame == 0 {
+                (*enc).count_since_key_frame -= 1;
             }
         }
         (*(*enc).curr_canvas).error_code = error_code; // report error_code
@@ -2079,6 +2207,7 @@ unsafe fn cache_frame(enc: *mut WebPAnimEncoder, config: *const WebPConfig) -> c
     }
 }
 
+#[must_use]
 unsafe fn flush_frames(enc: *mut WebPAnimEncoder) -> c_int {
     unsafe {
         while (*enc).flush_count > 0 {
@@ -2117,18 +2246,22 @@ unsafe fn flush_frames(enc: *mut WebPAnimEncoder) -> c_int {
             }
         }
 
-        if (*enc).count == 1 && (*enc).start != 0 {
-            // Move enc->start to index 0.
-            let enc_start_tmp = (*enc).start as usize;
-            let mut temp: EncodedFrame = mem::zeroed();
-            std::ptr::copy_nonoverlapping((*enc).encoded_frames.add(0), &mut temp, 1);
-            std::ptr::copy_nonoverlapping(
-                (*enc).encoded_frames.add(enc_start_tmp),
-                (*enc).encoded_frames.add(0),
-                1,
-            );
-            std::ptr::copy_nonoverlapping(&temp, (*enc).encoded_frames.add(enc_start_tmp), 1);
-            frame_release(&mut *(*enc).encoded_frames.add(enc_start_tmp));
+        if (*enc).count > 0 && (*enc).start != 0 {
+            // Move remaining frames starting at enc->start to index 0.
+            for i in 0..(*enc).count {
+                let old_idx = (*enc).start + i;
+                let mut temp: EncodedFrame = mem::zeroed();
+                std::ptr::copy_nonoverlapping((*enc).encoded_frames.add(i), &mut temp, 1);
+                std::ptr::copy_nonoverlapping(
+                    (*enc).encoded_frames.add(old_idx),
+                    (*enc).encoded_frames.add(i),
+                    1,
+                );
+                std::ptr::copy_nonoverlapping(&temp, (*enc).encoded_frames.add(old_idx), 1);
+                frame_release(&mut *(*enc).encoded_frames.add(old_idx));
+            }
+            (*enc).start = 0;
+        } else if (*enc).count == 0 {
             (*enc).start = 0;
         }
         1
@@ -2139,7 +2272,8 @@ unsafe fn flush_frames(enc: *mut WebPAnimEncoder) -> c_int {
 /// WebPAnimEncoder object.
 /// The last call to 'WebPAnimEncoderAdd' should be with frame = NULL, which
 /// indicates that no more frames are to be added. This call is also used to
-/// determine the duration of the last frame.
+/// determine the duration of the last frame. Frames can no longer be added once
+/// 'WebPAnimEncoderAssemble' has been called.
 /// Parameters:
 ///   enc - (in/out) object to which the frame is to be added.
 ///   frame - (in/out) frame data in ARGB or YUV(A) format. If it is in YUV(A)
@@ -2153,6 +2287,14 @@ unsafe fn flush_frames(enc: *mut WebPAnimEncoder) -> c_int {
 /// Returns:
 ///   On error, returns false and frame->error_code is set appropriately.
 ///   Otherwise, returns true.
+///
+/// # Safety
+///
+/// The caller must ensure that, if `enc` is non-null, it is a properly aligned, initialized
+/// `WebPAnimEncoder` valid for reads and writes of `size_of::<WebPAnimEncoder>()` bytes within
+/// a single live allocation and not aliased by any other reference or concurrent access for
+/// the duration of the call, and that any non-null `frame` or `encoder_config` pointers are
+/// valid for their respective operations.
 #[must_use]
 #[unsafe(export_name = prefix!(WebPAnimEncoderAdd))]
 pub unsafe extern "C" fn WebPAnimEncoderAdd(
@@ -2162,14 +2304,34 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
     encoder_config: *const WebPConfig,
 ) -> c_int {
     unsafe {
+        let mut config: WebPConfig = mem::zeroed();
+        let mut prev_frame_duration: u32 = 0;
+        let mut prev_duration: c_int = 0;
+        let mut will_split: bool = false;
+
         if enc.is_null() {
             return 0;
         }
-        mark_no_error(enc);
+        // SAFETY: `enc` is non-null (checked above), properly aligned, initialized, valid for
+        // reads and writes of `size_of::<WebPAnimEncoder>()` bytes within a single live
+        // allocation, and unaliased per `# Safety`.
+        mark_no_error(&mut *enc);
+
+        if (*enc).is_first_frame == 0 && (*enc).count == 0 {
+            // WebPAnimEncoderAssemble() flushed all frames, including the previous one.
+            if !frame.is_null() {
+                (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
+            }
+            mark_error(
+                enc,
+                "ERROR adding frame: animation already assembled\0".as_ptr() as *const c_char,
+            );
+            return 0;
+        }
 
         if (*enc).is_first_frame == 0 {
             // Make sure timestamps are non-decreasing (integer wrap-around is OK).
-            let prev_frame_duration = (timestamp as u32).wrapping_sub((*enc).prev_timestamp as u32);
+            prev_frame_duration = (timestamp as u32).wrapping_sub((*enc).prev_timestamp as u32);
             if prev_frame_duration >= MAX_DURATION as u32 {
                 if !frame.is_null() {
                     (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
@@ -2181,13 +2343,82 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
                 );
                 return 0;
             }
+        }
+
+        if !frame.is_null() {
+            (*frame).error_code = WebPEncodingError::Vp8EncOk;
+            if (*frame).width != (*enc).canvas_width || (*frame).height != (*enc).canvas_height {
+                (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
+                mark_error(
+                    enc,
+                    "ERROR adding frame: Invalid frame dimensions\0".as_ptr() as *const c_char,
+                );
+                return 0;
+            }
+
+            if validate_allocated_picture(frame) == 0 {
+                mark_error2(
+                    enc,
+                    "ERROR adding frame. WebPEncodingError\0".as_ptr() as *const c_char,
+                    (*frame).error_code as c_int,
+                );
+                return 0;
+            }
+
+            if (*frame).use_argb == 0 {
+                // Convert frame from YUV(A) to ARGB.
+                if (*enc).options.verbose != 0 {
+                    eprintln!(
+                        "WARNING: Converting frame from YUV(A) to ARGB format; this incurs a small loss."
+                    );
+                }
+                if crate::enc::WebPPictureYUVAToARGB(frame) == 0 {
+                    mark_error(
+                        enc,
+                        "ERROR converting frame from YUV(A) to ARGB\0".as_ptr() as *const c_char,
+                    );
+                    return 0;
+                }
+            }
+
+            if !encoder_config.is_null() {
+                if WebPValidateConfig(encoder_config) == 0 {
+                    (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
+                    mark_error(
+                        enc,
+                        "ERROR adding frame: Invalid WebPConfig\0".as_ptr() as *const c_char,
+                    );
+                    return 0;
+                }
+                config = std::ptr::read(encoder_config);
+            } else {
+                if webp_config_init(&mut config) == 0 {
+                    (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
+                    mark_error(enc, "Cannot Init config\0".as_ptr() as *const c_char);
+                    return 0;
+                }
+                config.lossless = 1;
+            }
+        }
+
+        if (*enc).is_first_frame == 0 {
+            let prev_enc_frame = get_frame(enc, (*enc).count - 1);
+            prev_duration = (*prev_enc_frame).sub_frame.duration;
+            will_split = prev_duration + (prev_frame_duration as c_int) >= MAX_DURATION as c_int;
             if increase_previous_duration(enc, prev_frame_duration as c_int) == 0 {
+                if !frame.is_null() {
+                    (*frame).error_code = WebPEncodingError::Vp8EncErrorOutOfMemory;
+                }
+                mark_error(enc, "ERROR adding frame: Out of memory\0".as_ptr() as *const c_char);
                 return 0;
             }
             // increase_previous_duration() may add a frame to avoid exceeding
             // MAX_DURATION which could cause cache_frame() to over read 'encoded_frames'
             // before the next flush.
-            if (*enc).count == (*enc).size && flush_frames(enc) == 0 {
+            if ((*enc).flush_count > 0 || (*enc).count == (*enc).size) && flush_frames(enc) == 0 {
+                if !frame.is_null() {
+                    (*frame).error_code = WebPEncodingError::Vp8EncErrorOutOfMemory;
+                }
                 return 0;
             }
         } else {
@@ -2201,59 +2432,31 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
             return 1;
         }
 
-        if (*frame).width != (*enc).canvas_width || (*frame).height != (*enc).canvas_height {
-            (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
-            mark_error(
-                enc,
-                "ERROR adding frame: Invalid frame dimensions\0".as_ptr() as *const c_char,
-            );
-            return 0;
-        }
-
-        if (*frame).use_argb == 0 {
-            // Convert frame from YUV(A) to ARGB.
-            if (*enc).options.verbose != 0 {
-                eprintln!(
-                    "WARNING: Converting frame from YUV(A) to ARGB format; this incurs a small loss."
-                );
-            }
-            if crate::enc::WebPPictureYUVAToARGB(frame) == 0 {
-                mark_error(
-                    enc,
-                    "ERROR converting frame from YUV(A) to ARGB\0".as_ptr() as *const c_char,
-                );
-                return 0;
-            }
-        }
-
-        let mut config: WebPConfig = mem::zeroed();
-        if !encoder_config.is_null() {
-            if WebPValidateConfig(encoder_config) == 0 {
-                mark_error(
-                    enc,
-                    "ERROR adding frame: Invalid WebPConfig\0".as_ptr() as *const c_char,
-                );
-                return 0;
-            }
-            config = std::ptr::read(encoder_config);
-        } else {
-            if webp_config_init(&mut config) == 0 {
-                mark_error(enc, "Cannot Init config\0".as_ptr() as *const c_char);
-                return 0;
-            }
-            config.lossless = 1;
-        }
         debug_assert!((*enc).curr_canvas.is_null());
         (*enc).curr_canvas = frame; // Store reference.
         debug_assert!((*enc).curr_canvas_copy_modified == 1);
         copy_current_canvas(enc);
 
         let ok = if cache_frame(enc, &config) != 0 && flush_frames(enc) != 0 { 1 } else { 0 };
+        if ok == 0 && (*frame).error_code == WebPEncodingError::Vp8EncOk {
+            (*frame).error_code = WebPEncodingError::Vp8EncErrorOutOfMemory;
+        }
 
         (*enc).curr_canvas = std::ptr::null_mut();
+        (*enc).curr_canvas_copy.progress_hook = None;
+        (*enc).curr_canvas_copy.user_data = std::ptr::null_mut();
+        (*enc).curr_canvas_copy.use_argb = 1;
         (*enc).curr_canvas_copy_modified = 1;
         if ok != 0 {
             (*enc).prev_timestamp = timestamp;
+        } else if (*enc).is_first_frame == 0 {
+            if will_split {
+                (*enc).prev_timestamp = timestamp;
+            } else {
+                let prev_enc_frame = get_frame(enc, (*enc).count - 1);
+                (*prev_enc_frame).sub_frame.duration = prev_duration;
+                (*prev_enc_frame).key_frame.duration = prev_duration;
+            }
         }
         ok
     }
@@ -2292,7 +2495,14 @@ unsafe fn decode_frame_onto_canvas(
             return 0;
         }
         config.output.is_external_memory = 1;
-        config.output.colorspace = WebpCspMode::MODE_BGRA;
+        #[cfg(target_endian = "big")]
+        {
+            config.output.colorspace = WebpCspMode::MODE_ARGB;
+        }
+        #[cfg(not(target_endian = "big"))]
+        {
+            config.output.colorspace = WebpCspMode::MODE_BGRA;
+        }
         config.output.u.rgba.rgba = sub_image.argb as *mut u8;
         config.output.u.rgba.stride = sub_image.argb_stride * 4;
         config.output.u.rgba.size =
@@ -2305,6 +2515,7 @@ unsafe fn decode_frame_onto_canvas(
     }
 }
 
+#[must_use]
 unsafe fn frame_to_full_canvas(
     enc: *mut WebPAnimEncoder,
     frame: *const WebPMuxFrameInfo,
@@ -2318,19 +2529,24 @@ unsafe fn frame_to_full_canvas(
         WebPMemoryWriterInit(&mut mem2);
 
         if decode_frame_onto_canvas(frame, canvas_buf) == 0 {
+            (*canvas_buf).use_argb = 1;
+            webp_data_init(full_image);
             WebPMemoryWriterClear(&mut mem1);
             WebPMemoryWriterClear(&mut mem2);
             return 0;
         }
         if encode_frame(&(*enc).last_config, canvas_buf, &mut mem1) == 0 {
+            (*canvas_buf).use_argb = 1;
+            webp_data_init(full_image);
             WebPMemoryWriterClear(&mut mem1);
             WebPMemoryWriterClear(&mut mem2);
             return 0;
         }
-        get_encoded_data(&mem1, full_image);
 
         if (*enc).options.allow_mixed != 0 {
             if encode_frame(&(*enc).last_config_reversed, canvas_buf, &mut mem2) == 0 {
+                (*canvas_buf).use_argb = 1;
+                webp_data_init(full_image);
                 WebPMemoryWriterClear(&mut mem1);
                 WebPMemoryWriterClear(&mut mem2);
                 return 0;
@@ -2339,9 +2555,13 @@ unsafe fn frame_to_full_canvas(
                 get_encoded_data(&mem2, full_image);
                 WebPMemoryWriterClear(&mut mem1);
             } else {
+                get_encoded_data(&mem1, full_image);
                 WebPMemoryWriterClear(&mut mem2);
             }
+        } else {
+            get_encoded_data(&mem1, full_image);
         }
+        (*canvas_buf).use_argb = 1;
         1
     }
 }
@@ -2419,6 +2639,14 @@ unsafe fn optimize_single_frame(
 ///   webp_data - (out) generated WebP data.
 /// Returns:
 ///   True on success.
+///
+/// # Safety
+///
+/// The caller must ensure that, if `enc` is non-null, it is a properly aligned, initialized
+/// `WebPAnimEncoder` valid for reads and writes of `size_of::<WebPAnimEncoder>()` bytes within
+/// a single live allocation and not aliased by any other reference or concurrent access for
+/// the duration of the call, and that if `webp_data` is non-null, it is properly aligned and
+/// valid for reads and writes of `size_of::<WebPData>()` bytes without aliasing `enc`.
 #[must_use]
 #[unsafe(export_name = prefix!(WebPAnimEncoderAssemble))]
 pub unsafe extern "C" fn WebPAnimEncoderAssemble(
@@ -2429,12 +2657,16 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
         if enc.is_null() {
             return 0;
         }
-        mark_no_error(enc);
+        // SAFETY: `enc` is non-null (checked above), properly aligned, initialized, valid for
+        // reads and writes of `size_of::<WebPAnimEncoder>()` bytes within a single live
+        // allocation, and unaliased per `# Safety`.
+        mark_no_error(&mut *enc);
 
         if webp_data.is_null() {
             mark_error(enc, "ERROR assembling: NULL input\0".as_ptr() as *const c_char);
             return 0;
         }
+        webp_data_init(webp_data);
 
         if (*enc).in_frame_count == 0 {
             mark_error(enc, "ERROR: No frames to assemble\0".as_ptr() as *const c_char);
@@ -2447,6 +2679,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
                 ((*enc).prev_timestamp as u32).wrapping_sub((*enc).first_timestamp as u32) as f64;
             let average_duration = (delta_time / ((*enc).in_frame_count - 1) as f64) as c_int;
             if increase_previous_duration(enc, average_duration) == 0 {
+                mark_error(enc, "ERROR assembling: Out of memory\0".as_ptr() as *const c_char);
                 return 0;
             }
         }
@@ -2461,12 +2694,14 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
         let mux = (*enc).mux;
         let mut err = WebPMuxSetCanvasSize(mux, (*enc).canvas_width, (*enc).canvas_height);
         if err != WebPMuxError::WebpMuxOk {
+            webp_data_clear(webp_data);
             mark_error2(enc, "ERROR assembling WebP\0".as_ptr() as *const c_char, err as c_int);
             return 0;
         }
 
         err = WebPMuxSetAnimationParams(mux, &(*enc).options.anim_params);
         if err != WebPMuxError::WebpMuxOk {
+            webp_data_clear(webp_data);
             mark_error2(enc, "ERROR assembling WebP\0".as_ptr() as *const c_char, err as c_int);
             return 0;
         }
@@ -2474,6 +2709,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
         // Assemble into a WebP bitstream.
         err = WebPMuxAssemble(mux, webp_data);
         if err != WebPMuxError::WebpMuxOk {
+            webp_data_clear(webp_data);
             mark_error2(enc, "ERROR assembling WebP\0".as_ptr() as *const c_char, err as c_int);
             return 0;
         }
@@ -2481,6 +2717,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
         if (*enc).out_frame_count == 1 {
             err = optimize_single_frame(enc, webp_data);
             if err != WebPMuxError::WebpMuxOk {
+                webp_data_clear(webp_data);
                 mark_error2(enc, "ERROR assembling WebP\0".as_ptr() as *const c_char, err as c_int);
                 return 0;
             }
@@ -2539,6 +2776,11 @@ pub unsafe extern "C" fn WebPAnimEncoderSetChunk(
 
 /// Gets a reference to the data of the chunk with id 'fourcc' in the enc object.
 /// The caller should NOT free the returned data.
+/// The returned reference points to storage owned by 'enc' and is only valid
+/// until the next call that modifies 'enc' or until WebPAnimEncoderDelete(). In
+/// particular, it must not be passed back to WebPAnimEncoderSetChunk() for any
+/// value of 'copy_data': that call deletes any existing chunk with the same
+/// 'fourcc', releasing the referenced storage, before storing the new data.
 /// Parameters:
 ///   enc - (in) object from which the chunk data is to be fetched
 ///   fourcc - (in) a character array containing the fourcc of the chunk;
@@ -2581,5 +2823,138 @@ pub unsafe extern "C" fn WebPAnimEncoderDeleteChunk(
             return WebPMuxError::WebpMuxInvalidArgument;
         }
         WebPMuxDeleteChunk((*enc).mux, fourcc as *const [c_char; 4])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_quality_to_max_diff_matches_f64_division() {
+        // Endpoints: val = 0.0 -> (31.0 + 0.5) as c_int = 31;
+        // val = 1.0 -> (1.0 + 0.5) as c_int = 1.
+        expect_eq!(quality_to_max_diff(0.0), 31);
+        expect_eq!(quality_to_max_diff(100.0), 1);
+
+        // Exact rounding boundaries where f32 division (quality / 100.0) diverged
+        // from C's (double)quality / 100. before widening to f64.
+        expect_eq!(quality_to_max_diff(72.25f32), 6);
+        expect_eq!(quality_to_max_diff(42.25f32), 12);
+        expect_eq!(quality_to_max_diff(30.25f32), 15);
+        expect_eq!(quality_to_max_diff(20.25f32), 18);
+        expect_eq!(quality_to_max_diff(12.25f32), 21);
+
+        // Verify parity with C's double-precision formula around all rounding
+        // boundaries max_diff = threshold - 0.5 for threshold in 2..=30.
+        for threshold in 2..=30 {
+            let target_val = (31.5 - f64::from(threshold)) / 30.0;
+            let quality_approx = (100.0 * target_val * target_val) as f32;
+            let base_bits = quality_approx.to_bits();
+            for delta in -16i32..=16i32 {
+                let quality = f32::from_bits(base_bits.wrapping_add_signed(delta));
+                if (0.0..=100.0).contains(&quality) {
+                    let val = ((quality as f64) / 100.0).powf(0.5);
+                    let expected = (31.0 * (1.0 - val) + 1.0 * val + 0.5) as c_int;
+                    expect_eq!(
+                        quality_to_max_diff(quality),
+                        expected,
+                        "quality={quality} (threshold={threshold}, delta={delta})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[gtest]
+    fn pixels_are_similar_negative_max_diff_returns_false() {
+        let high_quality_diff = quality_to_max_diff(150.0);
+        expect_lt!(high_quality_diff, 0);
+
+        for max_diff in [-1, -5, high_quality_diff, c_int::MIN] {
+            expect_false!(pixels_are_similar(0xff10_2030, 0xff10_2030, max_diff));
+            expect_false!(pixels_are_similar(0xff00_0000, 0xffff_ffff, max_diff));
+            expect_false!(pixels_are_similar(0x0000_0000, 0x0000_0000, max_diff));
+            expect_false!(pixels_are_similar(0x8000_0000, 0xff00_0000, max_diff));
+        }
+    }
+
+    #[gtest]
+    fn pixels_are_similar_zero_and_positive_thresholds() {
+        // Zero threshold requires exact RGB equality for non-transparent pixels.
+        expect_true!(pixels_are_similar(0xff10_2030, 0xff10_2030, 0));
+        expect_false!(pixels_are_similar(0xff10_2030, 0xff11_2030, 0));
+        expect_false!(pixels_are_similar(0xff10_2030, 0xff10_2130, 0));
+        expect_false!(pixels_are_similar(0xff10_2030, 0xff10_2031, 0));
+        // Fully transparent pixels have zero alpha weight, so RGB differences are ignored.
+        expect_true!(pixels_are_similar(0x0000_0000, 0x00ff_ffff, 0));
+
+        // Positive threshold at full opacity (alpha = 255).
+        expect_true!(pixels_are_similar(0xff10_2030, 0xff15_1b35, 5));
+        expect_false!(pixels_are_similar(0xff10_2030, 0xff16_2030, 5));
+        expect_false!(pixels_are_similar(0xff10_2030, 0xff10_2630, 5));
+        expect_false!(pixels_are_similar(0xff10_2030, 0xff10_2036, 5));
+
+        // Partial opacity scales channel diff by dst alpha (85 * 3 == 255, 85 * 4 > 255).
+        expect_true!(pixels_are_similar(0x5510_2030, 0x5513_2030, 1));
+        expect_false!(pixels_are_similar(0x5510_2030, 0x5514_2030, 1));
+
+        // Mismatched alpha is always rejected, even for large positive thresholds.
+        expect_false!(pixels_are_similar(0xfe10_2030, 0xff10_2030, 255));
+        expect_false!(pixels_are_similar(0xfe10_2030, 0xff10_2030, c_int::MAX));
+
+        // Extreme positive threshold saturates without overflow.
+        expect_true!(pixels_are_similar(0xff00_0000, 0xffff_ffff, c_int::MAX));
+    }
+
+    // `webp_anim_encoder_refine_rect` validates `0.0..=100.0` and rejects out-of-range
+    // `quality = 150.0` with `0`, leaving the caller's 4x4 rectangle out-parameters intact.
+    #[gtest]
+    fn webp_anim_encoder_refine_rect_out_of_range_quality_rejected() {
+        let mut prev_pixels = [0xff00_0000_u32; 16];
+        let mut curr_pixels = [0xffff_ffff_u32; 16];
+
+        let mut prev = WebPPicture::default();
+        let mut curr = WebPPicture::default();
+        expect_eq!(webp_picture_init(&mut prev), 1);
+        expect_eq!(webp_picture_init(&mut curr), 1);
+
+        prev.use_argb = 1;
+        prev.width = 4;
+        prev.height = 4;
+        prev.argb_stride = 4;
+        prev.argb = prev_pixels.as_mut_ptr();
+
+        curr.use_argb = 1;
+        curr.width = 4;
+        curr.height = 4;
+        curr.argb_stride = 4;
+        curr.argb = curr_pixels.as_mut_ptr();
+
+        let mut x_offset: c_int = 0;
+        let mut y_offset: c_int = 0;
+        let mut width: c_int = 4;
+        let mut height: c_int = 4;
+        // SAFETY: Both `prev` and `curr` are initialized 4x4 ARGB pictures whose `argb` pointers
+        // reference valid 16-element buffers matching `argb_stride = 4`, and all rect out-pointers
+        // reference valid mutable locals.
+        let ok = unsafe {
+            webp_anim_encoder_refine_rect(
+                &prev,
+                &curr,
+                /* is_lossless= */ 0,
+                /* quality= */ 150.0,
+                &mut x_offset,
+                &mut y_offset,
+                &mut width,
+                &mut height,
+            )
+        };
+        expect_eq!(ok, 0);
+        expect_eq!(x_offset, 0);
+        expect_eq!(y_offset, 0);
+        expect_eq!(width, 4);
+        expect_eq!(height, 4);
     }
 }

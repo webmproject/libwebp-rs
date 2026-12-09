@@ -308,7 +308,7 @@ unsafe fn convert2rgb_1<T>(
 #[cfg(target_feature = "neon")]
 macro_rules! neon_upsample_func {
     ($func_name:ident, $xstep:expr, $store_func:ident, $scalar_func:ident, $scalar_func_type:ty) => {
-        unsafe extern "C" fn $func_name(
+        unsafe fn $func_name(
             top_y: *const u8,     /* WEBP_RESTRICT */
             bottom_y: *const u8,  /* WEBP_RESTRICT */
             mut top_u: *const u8, /* WEBP_RESTRICT */
@@ -420,7 +420,7 @@ neon_upsample_func!(upsample_rgb565_line_pair_neon, 2, store_rgb565, vp8_yuv_to_
 // Entry point
 
 #[cfg(target_feature = "neon")]
-pub unsafe extern "C" fn WebPInitUpsamplersNEON() {
+pub unsafe fn WebPInitUpsamplersNEON() {
     unsafe {
         WebPUpsamplers[WebpCspMode::MODE_RGBA as usize] = Some(upsample_rgba_line_pair_neon);
         WebPUpsamplers[WebpCspMode::MODE_BGRA as usize] = Some(upsample_bgra_line_pair_neon);
@@ -444,7 +444,7 @@ pub unsafe extern "C" fn WebPInitUpsamplersNEON() {
 }
 
 #[cfg(not(all(target_feature = "neon", feature = "fancy_upsampling")))]
-pub unsafe extern "C" fn WebPInitUpsamplersNEON() {}
+pub unsafe fn WebPInitUpsamplersNEON() {}
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]

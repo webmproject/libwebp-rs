@@ -155,7 +155,7 @@ pub struct WebPDecBuffer {
     /// Dimensions.
     pub width: c_int,
     pub height: c_int,
-    /// If non-zero, 'internal_memory' pointer is not
+    /// If non-zero, 'private_memory' pointer is not
     /// used. If value is '2' or more, the external
     /// memory is considered 'slow' and multiple
     /// read/write will be avoided.
@@ -187,7 +187,7 @@ impl WebPDecBuffer {
         }
     }
 
-    /// Returns a view of the same pixels that never owns them (like `WebPCopyDecBuffer`).
+    /// Returns a view of the same pixels that never owns them (like `webp_copy_dec_buffer`).
     pub(crate) fn borrowed_copy(&self) -> Self {
         let mut copy = self.bitwise_copy();
         if !self.private_memory.is_null() {
@@ -221,8 +221,9 @@ pub fn webp_init_dec_buffer(buffer: *mut WebPDecBuffer) -> c_int {
 /// Enumeration of the status codes
 #[must_use]
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum VP8StatusCode {
+    #[default]
     Vp8StatusOk = 0,
     Vp8StatusOutOfMemory,
     Vp8StatusInvalidParam,

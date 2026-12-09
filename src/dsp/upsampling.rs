@@ -12,8 +12,8 @@
 use crate::dsp::upsampling_neon::WebPInitUpsamplersNEON;
 use crate::dsp::upsampling_sse41::WebPInitYUV444ConvertersSSE41;
 use crate::dsp::{
-    vp8_yuv_to_argb, vp8_yuv_to_bgr, vp8_yuv_to_bgra, vp8_yuv_to_rgb, vp8_yuv_to_rgb565,
-    vp8_yuv_to_rgba, vp8_yuv_to_rgba4444, CPUFeature, VP8GetCPUInfo, WebPInitUpsamplersSSE2,
+    get_vp8_cpu_info, vp8_yuv_to_argb, vp8_yuv_to_bgr, vp8_yuv_to_bgra, vp8_yuv_to_rgb,
+    vp8_yuv_to_rgb565, vp8_yuv_to_rgba, vp8_yuv_to_rgba4444, CPUFeature, WebPInitUpsamplersSSE2,
     WebPInitUpsamplersSSE41, WebPInitYUV444ConvertersSSE2, WebPUpsampleLinePairFunc,
     WebPYUV444Converter, WEBP_NEON_OMIT_C_CODE,
 };
@@ -25,7 +25,6 @@ use libc::c_int;
 // Fancy upsampler
 
 /// Fancy upsampling functions to convert YUV to RGB
-#[unsafe(export_name = prefix!(WebPUpsamplers))]
 #[cfg(feature = "fancy_upsampling")]
 pub static mut WebPUpsamplers: [WebPUpsampleLinePairFunc; WebpCspMode::MODE_LAST as usize] =
     [None; WebpCspMode::MODE_LAST as usize];
@@ -46,7 +45,7 @@ fn load_uv(u: u8, v: u8) -> u32 {
 #[cfg(feature = "fancy_upsampling")]
 macro_rules! upsample_func {
     ($func_name:ident, $func:ident, $xstep:expr, $func_type:ty) => {
-        pub unsafe extern "C" fn $func_name(
+        pub unsafe fn $func_name(
             top_y: *const u8,    /* WEBP_RESTRICT */
             bottom_y: *const u8, /* WEBP_RESTRICT */
             top_u: *const u8,    /* WEBP_RESTRICT */
@@ -167,7 +166,7 @@ upsample_func!(upsample_rgba4444_line_pair_rust, vp8_yuv_to_rgba4444, 2, c_int);
 upsample_func!(upsample_rgb565_line_pair_rust, vp8_yuv_to_rgb565, 2, c_int);
 
 #[cfg(all(feature = "fancy_upsampling", feature = "webp_reduce_csp"))]
-unsafe extern "C" fn EmptyUpsampleFunc(
+unsafe fn EmptyUpsampleFunc(
     _top_y: *const u8,
     _bottom_y: *const u8,
     _top_u: *const u8,
@@ -199,7 +198,7 @@ use EmptyUpsampleFunc as upsample_rgb565_line_pair_rust;
 #[cfg(not(feature = "fancy_upsampling"))]
 macro_rules! dual_sample_func {
     ($func_name:ident, $func:expr) => {
-        unsafe extern "C" fn $func_name(
+        unsafe fn $func_name(
             top_y: *const u8, /* WEBP_RESTRICT */
             bot_y: *const u8, /* WEBP_RESTRICT */
             top_u: *const u8, /* WEBP_RESTRICT */
@@ -236,7 +235,7 @@ macro_rules! dual_sample_func {
                     );
                 }
             }
-            if !bot_dst.is_null() {
+            if !bot_y.is_null() {
                 for x in 0..half_len {
                     $func(
                         *bot_y.offset(2 * x as isize + 0),
@@ -298,7 +297,7 @@ pub unsafe fn WebPGetLinePairConverter(alpha_is_last: bool) -> WebPUpsampleLineP
 
 macro_rules! yuv444_func {
     ($func_name:ident, $func:expr, $xstep:expr, $func_type:ty) => {
-        pub unsafe extern "C" fn $func_name(
+        pub unsafe fn $func_name(
             y: *const u8, /* WEBP_RESTRICT */
             u: *const u8, /* WEBP_RESTRICT */
             v: *const u8, /* WEBP_RESTRICT */
@@ -334,7 +333,7 @@ yuv444_func!(WebPYuv444ToRgba4444_C, vp8_yuv_to_rgba4444, 2, c_int);
 yuv444_func!(WebPYuv444ToRgb565_C, vp8_yuv_to_rgb565, 2, c_int);
 
 #[cfg(feature = "webp_reduce_csp")]
-unsafe extern "C" fn EmptyYuv444Func(
+unsafe fn EmptyYuv444Func(
     _y: *const u8,
     _u: *const u8,
     _v: *const u8,
@@ -354,7 +353,6 @@ use EmptyYuv444Func as WebPYuv444ToRgba4444_C;
 #[cfg(feature = "webp_reduce_csp")]
 use EmptyYuv444Func as WebPYuv444ToRgb565_C;
 
-#[unsafe(export_name = prefix!(WebPYUV444Converters))]
 pub static mut WebPYUV444Converters: [WebPYUV444Converter; WebpCspMode::MODE_LAST as usize] =
     [None; WebpCspMode::MODE_LAST as usize];
 
@@ -379,7 +377,7 @@ webp_dsp_init_func!(webp_init_yuv444_converters, {
     webp_yuv444_converters[WebpCspMode::MODE_Argb as usize] = Some(WebPYuv444ToArgb_C);
     webp_yuv444_converters[WebpCspMode::MODE_rgbA_4444 as usize] = Some(WebPYuv444ToRgba4444_C);
 
-    if let Some(get_cpu_info) = unsafe { (&raw const VP8GetCPUInfo).read() } {
+    if let Some(get_cpu_info) = get_vp8_cpu_info() {
         #[cfg(target_feature = "sse2")]
         if get_cpu_info(CPUFeature::Sse2) != 0 {
             unsafe {
@@ -435,7 +433,8 @@ webp_dsp_init_func!(webp_init_upsamplers, {
         }
 
         // If defined, use CPUInfo() to overwrite some pointers with faster versions.
-        if let Some(get_cpu_info) = unsafe { (&raw const VP8GetCPUInfo).read() } {
+        let vp8_cpu_info = get_vp8_cpu_info();
+        if let Some(get_cpu_info) = vp8_cpu_info {
             #[cfg(target_feature = "sse2")]
             if get_cpu_info(CPUFeature::Sse2) != 0 {
                 unsafe {
@@ -464,8 +463,7 @@ webp_dsp_init_func!(webp_init_upsamplers, {
 
         #[cfg(target_feature = "neon")]
         if WEBP_NEON_OMIT_C_CODE
-            || (unsafe { (&raw const VP8GetCPUInfo).read() }.is_some()
-                && (unsafe { (&raw const VP8GetCPUInfo).read() }.unwrap())(CPUFeature::Neon) != 0)
+            || vp8_cpu_info.map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0)
         {
             unsafe {
                 WebPInitUpsamplersNEON();

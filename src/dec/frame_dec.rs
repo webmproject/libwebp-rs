@@ -8,24 +8,19 @@
 //! Frame-reconstruction function. Memory allocation.
 
 use crate::dec::{
-    vp8_decompress_alpha_rows, vp8_init_scanline, vp8_set_error, VP8Decoder, VP8FInfo, VP8Io,
-    VP8MBData, VP8ThreadContext, VP8TopSamples, WebPHeaderStructure, B_DC_PRED, B_DC_PRED_NOLEFT,
-    B_DC_PRED_NOTOP, B_DC_PRED_NOTOPLEFT, MIN_WIDTH_FOR_THREADS, NUM_MB_SEGMENTS, U_OFF, VP8MB,
-    V_OFF, YUV_SIZE, Y_OFF,
+    vp8_decompress_alpha_rows, vp8_init_scanline, vp8_set_error, webp_get_alpha_window_rows,
+    VP8Decoder, VP8FInfo, VP8Io, VP8MBData, VP8ThreadContext, VP8TopSamples, WebPHeaderStructure,
+    B_DC_PRED, B_DC_PRED_NOLEFT, B_DC_PRED_NOTOP, B_DC_PRED_NOTOPLEFT, MIN_WIDTH_FOR_THREADS,
+    NUM_MB_SEGMENTS, U_OFF, VP8MB, V_OFF, YUV_SIZE, Y_OFF,
 };
-use crate::dsp::{
-    VP8DitherCombine8x8, VP8DspInit, VP8HFilter16, VP8HFilter16i, VP8HFilter8, VP8HFilter8i,
-    VP8PredChroma8, VP8PredLuma16, VP8PredLuma4, VP8SimpleHFilter16, VP8SimpleHFilter16i,
-    VP8SimpleVFilter16, VP8SimpleVFilter16i, VP8Transform, VP8TransformAC3, VP8TransformDC,
-    VP8TransformDCUV, VP8TransformUV, VP8VFilter16, VP8VFilter16i, VP8VFilter8, VP8VFilter8i, BPS,
-    VP8_DITHER_AMP_BITS,
-};
+use crate::dsp::{vp8_dec_dsp, VP8DspInit, Vp8DecDsp, BPS, VP8_DITHER_AMP_BITS};
 use crate::utils::{
     check_size_overflow, vp8_init_random, vp8_random_bits2, webp_align, VP8Random,
     WebPGetWorkerInterface, WebPSafeFree, WebPSafeMalloc, WebPWorkerStatus, VP8_RANDOM_DITHER_FIX,
     WEBP_ALIGN_CST,
 };
 use crate::webp::decode::{VP8StatusCode, WebPDecoderOptions};
+use crate::webp::format_constants::{ALPHA_HEADER_LEN, ALPHA_PREPROCESSED_LEVELS};
 use libc::{c_float, c_int, c_void, memcpy, memset, size_t};
 use std::mem::size_of;
 use std::ptr;
@@ -76,32 +71,94 @@ fn copy_32b(dst: *mut u8, src: *const u8) {
     }
 }
 
+/// Applies inverse luma 4x4 transform matching `bits >> 30` to `dst`.
+///
+/// # Safety
+///
+/// - If `(bits >> 30)` is `1`, `2`, or `3`:
+///   - `src` must be non-null, aligned to `align_of::<i16>()`, and valid for reads of 16
+///     initialized `i16` elements (`0..16`).
+///   - `dst` must be non-null and valid for reads and writes of a 4x4 `u8` pixel block with
+///     row stride `BPS`, disjoint from `src` and not accessed concurrently during the call.
+///   - The `Some(...)` kernel in `dsp.transform` (`3`), `dsp.transform_ac3` (`2`), or
+///     `dsp.transform_dc` (`1`) must be safe to invoke under these buffer preconditions.
 #[inline(always)]
-fn do_transform(bits: u32, src: *const i16, dst: *mut u8) {
+unsafe fn do_transform(dsp: &Vp8DecDsp, bits: u32, src: *const i16, dst: *mut u8) {
+    // SAFETY: Caller `# Safety` guarantees `src` (16 `i16`s), `dst` (4x4 `u8`s at stride `BPS`),
+    // non-aliasing, and that the selected `dsp` kernel is safe to call on them.
     unsafe {
         match bits >> 30 {
-            3 => (VP8Transform.expect("VP8Transform function is null"))(src, dst, 0),
-            2 => (VP8TransformAC3.expect("VP8TransformAC3 function is null"))(src, dst),
-            1 => (VP8TransformDC.expect("VP8TransformDC function is null"))(src, dst),
+            3 => (dsp.transform.expect("VP8Transform function is null"))(src, dst, 0),
+            2 => (dsp.transform_ac3.expect("VP8TransformAC3 function is null"))(src, dst),
+            1 => (dsp.transform_dc.expect("VP8TransformDC function is null"))(src, dst),
             _ => (),
         }
     }
 }
 
-fn do_uv_transform(bits: u32, src: *const i16, dst: *mut u8) {
+/// Applies inverse chroma transforms for a macroblock's 8x8 U or V plane.
+///
+/// # Safety
+///
+/// - If `bits & 0xff != 0`:
+///   - `src` must be non-null, aligned to `align_of::<i16>()`, and valid for reads of
+///     `4 * 16` initialized `i16` elements (`0..4 * 16`), matching four contiguous 4x4
+///     chroma residual blocks.
+///   - `dst` must be non-null and valid for reads and writes of an 8x8 `u8` pixel block
+///     with row stride `BPS` (specifically the four 4x4 sub-blocks at offsets `0`, `4`,
+///     `4 * BPS`, and `4 * BPS + 4`).
+///   - `src` (`0..4 * 16` `i16`s) and the `dst` 8x8 pixel region must not alias each other
+///     or be accessed concurrently for the duration of the call.
+///   - Any `Some(...)` kernel in `dsp.transform` (when `bits & 0xaa != 0`) or
+///     `dsp.transform_dc` (when `bits & 0xaa == 0`) must be safe to invoke under these
+///     buffer preconditions.
+#[inline(always)]
+unsafe fn do_uv_transform(dsp: &Vp8DecDsp, bits: u32, src: *const i16, dst: *mut u8) {
     // any non-zero coeff at all?
     if bits & 0xff != 0 {
         // any non-zero AC coefficient?
         if bits & 0xaa != 0 {
-            unsafe { (VP8TransformUV.expect("VP8TransformUV function is null"))(src, dst) };
+            let transform = dsp.transform.expect("VP8Transform function is null");
+            // SAFETY: By `do_uv_transform`'s `# Safety` contract, `src` is valid for reads
+            // of `4 * 16` initialized `i16`s, so `src` (blocks `0..2`) and `src.add(2 * 16)`
+            // (blocks `2..4`) each supply two contiguous 16-`i16` blocks; `dst` and
+            // `dst.add(4 * BPS)` address the upper and lower 4x8 `u8` halves with stride
+            // `BPS`, disjoint from `src` and each other; and `transform` (`do_two = 1`) is
+            // safe to invoke under those preconditions.
+            unsafe {
+                transform(src, dst, 1);
+                transform(src.add(2 * 16), dst.add(4 * (BPS as usize)), 1);
+            }
         // note we don't use the AC3 variant for U/V
         } else {
-            unsafe { (VP8TransformDCUV.expect("VP8TransformDCUV function is null"))(src, dst) };
+            let transform_dc = dsp.transform_dc.expect("VP8TransformDC function is null");
+            // SAFETY: By `do_uv_transform`'s `# Safety` contract, `src` is non-null,
+            // aligned to `align_of::<i16>()`, and valid for reads of `4 * 16` initialized
+            // `i16`s, so `*src`, `*src.add(16)`, `*src.add(2 * 16)`, and `*src.add(3 * 16)`
+            // are in-bounds aligned reads; `dst` and its offsets `+4`, `+4 * BPS`, and
+            // `+4 * BPS + 4` address the four disjoint 4x4 `u8` chroma sub-blocks with
+            // stride `BPS`, disjoint from `src`; and `transform_dc` is safe to invoke on
+            // each sub-block.
+            unsafe {
+                if *src != 0 {
+                    transform_dc(src, dst);
+                }
+                if *src.add(16) != 0 {
+                    transform_dc(src.add(16), dst.add(4));
+                }
+                if *src.add(2 * 16) != 0 {
+                    transform_dc(src.add(2 * 16), dst.add(4 * (BPS as usize)));
+                }
+                if *src.add(3 * 16) != 0 {
+                    transform_dc(src.add(3 * 16), dst.add(4 * (BPS as usize) + 4));
+                }
+            }
         }
     }
 }
 
 fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
+    let dsp = vp8_dec_dsp();
     let mb_y = ctx.mb_y;
     let cache_id = ctx.id;
     let y_dst = unsafe { dec.yuv_b.offset(Y_OFF as isize) };
@@ -223,26 +280,35 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
 
                 // predict and add residuals for all 4x4 blocks in turn.
                 for n in 0..16 {
-                    let dst = unsafe { y_dst.add(K_SCAN[n]) };
+                    // SAFETY: `K_SCAN[n]` lies within the 16x16 luma block in `dec.yuv_b`; `coeffs`
+                    // holds `24 * 16` initialized `i16`s so `coeffs.add(n * 16)` provides 16
+                    // initialized elements disjoint from `dst`; and `dsp` comes from `vp8_dec_dsp()`.
                     unsafe {
-                        VP8PredLuma4[block.imodes[n] as usize].unwrap_or_else(|| {
+                        let dst = y_dst.add(K_SCAN[n]);
+                        dsp.pred_luma4[block.imodes[n] as usize].unwrap_or_else(|| {
                             panic!("VP8PredLuma4 function not set for mode {}", block.imodes[n])
                         })(dst);
+                        do_transform(dsp, bits, coeffs.add(n * 16), dst);
                     }
-                    do_transform(bits, unsafe { coeffs.add(n * 16) }, dst);
                     bits <<= 2;
                 }
             } else {
                 // 16x16
                 let pred_func = check_mode(mb_x, mb_y, block.imodes[0] as c_int);
                 unsafe {
-                    VP8PredLuma16[pred_func as usize].unwrap_or_else(|| {
+                    dsp.pred_luma16[pred_func as usize].unwrap_or_else(|| {
                         panic!("VP8PredLuma16 function not set for pred_func {}", pred_func)
                     })(y_dst)
                 };
                 if bits != 0 {
                     for n in 0..16 {
-                        unsafe { do_transform(bits, coeffs.add(n * 16), y_dst.add(K_SCAN[n])) };
+                        // SAFETY: `coeffs.add(n * 16)` provides 16 initialized `i16`s in
+                        // `block.coeffs`, `y_dst.add(K_SCAN[n])` points to a disjoint 4x4 `u8`
+                        // sub-block in `dec.yuv_b` (stride `BPS`), and `dsp` comes from
+                        // `vp8_dec_dsp()`.
+                        unsafe {
+                            do_transform(dsp, bits, coeffs.add(n * 16), y_dst.add(K_SCAN[n]));
+                        }
                         bits <<= 2;
                     }
                 }
@@ -253,14 +319,19 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
                 let bits_uv = block.non_zero_uv;
                 let pred_func = check_mode(mb_x, mb_y, block.uvmode as c_int);
                 unsafe {
-                    VP8PredChroma8[pred_func as usize].unwrap_or_else(|| {
+                    dsp.pred_chroma8[pred_func as usize].unwrap_or_else(|| {
                         panic!("VP8PredChroma8 function not set for pred_func {}", pred_func)
                     })(u_dst);
-                    VP8PredChroma8[pred_func as usize].unwrap_or_else(|| {
+                    dsp.pred_chroma8[pred_func as usize].unwrap_or_else(|| {
                         panic!("VP8PredChroma8 function not set for pred_func {}", pred_func)
                     })(v_dst);
-                    do_uv_transform(bits_uv >> 0, coeffs.add(16 * 16), u_dst);
-                    do_uv_transform(bits_uv >> 8, coeffs.add(20 * 16), v_dst);
+                    // SAFETY: `coeffs` points to `block.coeffs` (`24 * 16` initialized `i16`s),
+                    // so `coeffs.add(16 * 16)` (U) and `coeffs.add(20 * 16)` (V) each have `4 * 16`
+                    // initialized `i16` elements; `u_dst` and `v_dst` point to disjoint 8x8 `u8`
+                    // chroma blocks in `dec.yuv_b` (stride `BPS`) disjoint from `block.coeffs`;
+                    // and `dsp` comes from `vp8_dec_dsp()`.
+                    do_uv_transform(dsp, bits_uv >> 0, coeffs.add(16 * 16), u_dst);
+                    do_uv_transform(dsp, bits_uv >> 8, coeffs.add(20 * 16), v_dst);
                 }
             }
 
@@ -325,7 +396,18 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
 ///                 U/V, so it's 8 samples total (because of the 2x upsampling).
 const K_FILTER_EXTRA_ROWS: [u8; 3] = [0, 2, 8];
 
-fn do_filter(dec: &VP8Decoder, mb_x: c_int, mb_y: c_int) {
+/// Applies the in-loop deblocking filter to macroblock `(mb_x, mb_y)`.
+///
+/// # Safety
+///
+/// - `dec.thread_ctx.f_info` must be valid for reads at index `mb_x as usize`.
+/// - `dec.cache_y`, `dec.cache_u`, and `dec.cache_v` (with row strides `dec.cache_y_stride` and
+///   `dec.cache_uv_stride`) must be valid for reads and writes across the macroblock and filter
+///   margin rows for worker slice `dec.thread_ctx.id` at column `mb_x`, and exclusively writable
+///   by the caller for the duration of the call.
+/// - The selected loop-filter kernels in `dsp` (`simple_*` when `dec.filter_type == 1`, otherwise
+///   `hfilter*`/`vfilter*`) must be safe to invoke under those buffer preconditions.
+unsafe fn do_filter(dec: &VP8Decoder, dsp: &Vp8DecDsp, mb_x: c_int, mb_y: c_int) {
     unsafe {
         let ctx = &dec.thread_ctx;
         let cache_id = ctx.id;
@@ -341,26 +423,26 @@ fn do_filter(dec: &VP8Decoder, mb_x: c_int, mb_y: c_int) {
         if dec.filter_type == 1 {
             // simple
             if mb_x > 0 {
-                (VP8SimpleHFilter16.expect("VP8SimpleHFilter16 function not set"))(
+                (dsp.simple_hfilter16.expect("VP8SimpleHFilter16 function not set"))(
                     y_dst,
                     y_bps,
                     limit + 4,
                 );
             }
             if f_info.f_inner != 0 {
-                (VP8SimpleHFilter16i.expect("VP8SimpleHFilter16i function not set"))(
+                (dsp.simple_hfilter16i.expect("VP8SimpleHFilter16i function not set"))(
                     y_dst, y_bps, limit,
                 );
             }
             if mb_y > 0 {
-                (VP8SimpleVFilter16.expect("VP8SimpleVFilter16 function not set"))(
+                (dsp.simple_vfilter16.expect("VP8SimpleVFilter16 function not set"))(
                     y_dst,
                     y_bps,
                     limit + 4,
                 );
             }
             if f_info.f_inner != 0 {
-                (VP8SimpleVFilter16i.expect("VP8SimpleVFilter16i function not set"))(
+                (dsp.simple_vfilter16i.expect("VP8SimpleVFilter16i function not set"))(
                     y_dst, y_bps, limit,
                 );
             }
@@ -371,14 +453,14 @@ fn do_filter(dec: &VP8Decoder, mb_x: c_int, mb_y: c_int) {
             let v_dst = dec.cache_v.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
             let hev_thresh = f_info.hev_thresh as c_int;
             if mb_x > 0 {
-                (VP8HFilter16.expect("VP8HFilter16 function not set"))(
+                (dsp.hfilter16.expect("VP8HFilter16 function not set"))(
                     y_dst,
                     y_bps,
                     limit + 4,
                     ilevel,
                     hev_thresh,
                 );
-                (VP8HFilter8.expect("VP8HFilter8 function not set"))(
+                (dsp.hfilter8.expect("VP8HFilter8 function not set"))(
                     u_dst,
                     v_dst,
                     uv_bps,
@@ -388,22 +470,22 @@ fn do_filter(dec: &VP8Decoder, mb_x: c_int, mb_y: c_int) {
                 );
             }
             if f_info.f_inner != 0 {
-                (VP8HFilter16i.expect("VP8HFilter16i function not set"))(
+                (dsp.hfilter16i.expect("VP8HFilter16i function not set"))(
                     y_dst, y_bps, limit, ilevel, hev_thresh,
                 );
-                (VP8HFilter8i.expect("VP8HFilter8i function not set"))(
+                (dsp.hfilter8i.expect("VP8HFilter8i function not set"))(
                     u_dst, v_dst, uv_bps, limit, ilevel, hev_thresh,
                 );
             }
             if mb_y > 0 {
-                (VP8VFilter16.expect("VP8VFilter16 function not set"))(
+                (dsp.vfilter16.expect("VP8VFilter16 function not set"))(
                     y_dst,
                     y_bps,
                     limit + 4,
                     ilevel,
                     hev_thresh,
                 );
-                (VP8VFilter8.expect("VP8VFilter8 function not set"))(
+                (dsp.vfilter8.expect("VP8VFilter8 function not set"))(
                     u_dst,
                     v_dst,
                     uv_bps,
@@ -413,10 +495,10 @@ fn do_filter(dec: &VP8Decoder, mb_x: c_int, mb_y: c_int) {
                 );
             }
             if f_info.f_inner != 0 {
-                (VP8VFilter16i.expect("VP8VFilter16i function not set"))(
+                (dsp.vfilter16i.expect("VP8VFilter16i function not set"))(
                     y_dst, y_bps, limit, ilevel, hev_thresh,
                 );
-                (VP8VFilter8i.expect("VP8VFilter8i function not set"))(
+                (dsp.vfilter8i.expect("VP8VFilter8i function not set"))(
                     u_dst, v_dst, uv_bps, limit, ilevel, hev_thresh,
                 );
             }
@@ -427,9 +509,13 @@ fn do_filter(dec: &VP8Decoder, mb_x: c_int, mb_y: c_int) {
 /// Filter the decoded macroblock row (if needed)
 fn filter_row(dec: &VP8Decoder) {
     let mb_y = dec.thread_ctx.mb_y;
+    let dsp = vp8_dec_dsp();
     debug_assert!(dec.thread_ctx.filter_row);
     for mb_x in dec.tl_mb_x..dec.br_mb_x {
-        do_filter(dec, mb_x, mb_y);
+        // SAFETY: `dec` was validated in `finish_row`, `mb_x` is in `tl_mb_x..br_mb_x`, `f_info`
+        // and the worker's `cache_y`/`cache_u`/`cache_v` slice for `dec.thread_ctx.id` are valid
+        // and exclusively owned by this worker, and `dsp` comes from `vp8_dec_dsp()`.
+        unsafe { do_filter(dec, dsp, mb_x, mb_y) };
     }
 }
 
@@ -531,24 +617,41 @@ pub unsafe fn vp8_init_dithering(options: *const WebPDecoderOptions, dec: *mut V
                 }
             }
             // potentially allow alpha dithering
-            (*dec).alpha_dithering = (*options).alpha_dithering_strength.clamp(0, 100);
+            if !(*dec).alpha_data.is_null()
+                && (*dec).alpha_data_size > ALPHA_HEADER_LEN
+                && (((*(*dec).alpha_data) >> 4) & 0x03) as c_int == ALPHA_PREPROCESSED_LEVELS
+            {
+                (*dec).alpha_dithering = (*options).alpha_dithering_strength.clamp(0, 100);
+            } else {
+                (*dec).alpha_dithering = 0;
+            }
         }
     }
 }
 
 /// Convert to range: [-2,2] for dither=50, [-4,4] for dither=100
-fn dither_8x8(rg: *mut VP8Random, dst: *mut u8, bps: c_int, amp: c_int) {
+///
+/// # Safety
+///
+/// - `rg` must be non-null, aligned, and valid for exclusive mutable access to a `VP8Random`.
+/// - `dst` must be non-null and valid for reads and writes of an 8x8 `u8` block with row stride
+///   `bps`, disjoint from `rg` and the local `dither` buffer.
+/// - `dither_combine` must be safe to invoke with `(dither.as_ptr(), dst, bps)` where `dither` is
+///   an initialized 64-byte `[u8; 64]` buffer.
+unsafe fn dither_8x8(
+    dither_combine: unsafe fn(*const u8, *mut u8, c_int),
+    rg: *mut VP8Random,
+    dst: *mut u8,
+    bps: c_int,
+    amp: c_int,
+) {
     let mut dither: [u8; 64] = [0; 64];
     for i in 0..8 * 8 {
         dither[i] = vp8_random_bits2(rg, VP8_DITHER_AMP_BITS + 1, amp) as u8;
     }
-    unsafe {
-        (VP8DitherCombine8x8.expect("VP8DitherCombine8x8 function not set"))(
-            dither.as_ptr(),
-            dst,
-            bps,
-        )
-    };
+    // SAFETY: Caller `# Safety` guarantees `dst` (8x8 `u8`s at stride `bps`) and `dither_combine`
+    // are safe for the initialized 64-byte `dither` buffer.
+    unsafe { dither_combine(dither.as_ptr(), dst, bps) };
 }
 
 /// # Safety
@@ -556,6 +659,8 @@ fn dither_8x8(rg: *mut VP8Random, dst: *mut u8, bps: c_int, amp: c_int) {
 /// - `(*dec).thread_ctx` and the cache slice for `(*dec).thread_ctx.id` must be exclusively owned
 ///   by the calling worker (not concurrently accessed by the main thread).
 unsafe fn dither_row(dec: *mut VP8Decoder) {
+    let dither_combine =
+        vp8_dec_dsp().dither_combine8x8.expect("VP8DitherCombine8x8 function not set");
     unsafe {
         debug_assert!((*dec).dither != 0);
         for mb_x in (*dec).tl_mb_x..(*dec).br_mb_x {
@@ -566,8 +671,23 @@ unsafe fn dither_row(dec: *mut VP8Decoder) {
             if data.dither >= MIN_DITHER_AMP as u8 {
                 let u_dst = (*dec).cache_u.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
                 let v_dst = (*dec).cache_v.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
-                dither_8x8(&raw mut (*dec).dithering_rg, u_dst, uv_bps, data.dither as c_int);
-                dither_8x8(&raw mut (*dec).dithering_rg, v_dst, uv_bps, data.dither as c_int);
+                // SAFETY: `dither_combine` comes from `vp8_dec_dsp().dither_combine8x8`, `rg` is
+                // exclusively owned by this worker, and `u_dst`/`v_dst` point to valid 8x8 `u8`
+                // chroma blocks in this worker's cache slice with stride `uv_bps`.
+                dither_8x8(
+                    dither_combine,
+                    &raw mut (*dec).dithering_rg,
+                    u_dst,
+                    uv_bps,
+                    data.dither as c_int,
+                );
+                dither_8x8(
+                    dither_combine,
+                    &raw mut (*dec).dithering_rg,
+                    v_dst,
+                    uv_bps,
+                    data.dither as c_int,
+                );
             }
         }
     }
@@ -598,6 +718,7 @@ fn macroblock_vpos(mb_y: c_int) -> c_int {
 /// - When invoked from a worker thread (`mt_method > 0`), the caller must ensure that
 ///   `(*dec).thread_ctx` and the cache slice for `thread_ctx.id` are not concurrently accessed by
 ///   the main thread.
+#[must_use]
 unsafe extern "C" fn finish_row(arg1: *mut c_void, arg2: *mut c_void) -> c_int {
     let dec = arg1 as *mut VP8Decoder;
     let io = arg2 as *mut VP8Io;
@@ -702,21 +823,21 @@ unsafe extern "C" fn finish_row(arg1: *mut c_void, arg2: *mut c_void) -> c_int {
         }
 
         // SAFETY: `dec` and `io` are valid and exclusively accessed by this row's output.
-        // `wrapping_offset` is used because `delta_y` can exceed `y_end - y_start` when
-        // `y_end <= crop_top` (in which case `put` is skipped below and `io.y/u/v/a` are not
-        // dereferenced).
+        // When `y_start < y_end` after advancing `y_start` to `crop_top`, `delta_y` is strictly
+        // less than the original `y_end - y_start`, keeping `io.y/u/v/a` within cache and alpha
+        // window bounds.
         unsafe {
             if y_start < (*io).crop_top {
                 let delta_y = (*io).crop_top - y_start;
                 y_start = (*io).crop_top;
                 debug_assert!((delta_y & 1) == 0);
-                (*io).y = (*io).y.wrapping_offset(((*dec).cache_y_stride * delta_y) as isize);
-                (*io).u =
-                    (*io).u.wrapping_offset(((*dec).cache_uv_stride * (delta_y >> 1)) as isize);
-                (*io).v =
-                    (*io).v.wrapping_offset(((*dec).cache_uv_stride * (delta_y >> 1)) as isize);
-                if !(*io).a.is_null() {
-                    (*io).a = (*io).a.wrapping_offset(((*io).width * delta_y) as isize);
+                if y_start < y_end {
+                    (*io).y = (*io).y.offset(((*dec).cache_y_stride * delta_y) as isize);
+                    (*io).u = (*io).u.offset(((*dec).cache_uv_stride * (delta_y >> 1)) as isize);
+                    (*io).v = (*io).v.offset(((*dec).cache_uv_stride * (delta_y >> 1)) as isize);
+                    if !(*io).a.is_null() {
+                        (*io).a = (*io).a.offset(((*io).width as isize) * (delta_y as isize));
+                    }
                 }
             }
         }
@@ -836,6 +957,7 @@ pub unsafe fn vp8_enter_critical(dec: *mut VP8Decoder, io: *mut VP8Io) -> VP8Sta
     unsafe {
         // Call setup() first. This may trigger additional decoding features on 'io'.
         // Note: Afterward, we must call teardown() no matter what.
+        // A more precise reason is reported in WebPDecParams::status.
         if (*io).setup.is_some_and(|f| f(io) == 0) {
             vp8_set_error(
                 dec,
@@ -900,11 +1022,15 @@ pub unsafe fn vp8_enter_critical(dec: *mut VP8Decoder, io: *mut VP8Io) -> VP8Sta
 pub unsafe fn vp8_exit_critical(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
     unsafe {
         let ok = if unsafe { (*dec).mt_method } > 0 {
-            unsafe {
+            let ok = unsafe {
                 ((*WebPGetWorkerInterface()).sync.expect("sync hook is not set"))(
                     &raw mut (*dec).worker,
                 )
+            };
+            if ok == 0 {
+                vp8_set_error(dec, VP8StatusCode::Vp8StatusUserAbort, c"Output aborted.".as_ptr());
             }
+            ok
         } else {
             1
         };
@@ -945,6 +1071,7 @@ const MT_CACHE_LINES: c_int = 3;
 const ST_CACHE_LINES: c_int = 1; // 1 cache row only for single-threaded case
 
 /// Initialize multi/single-thread worker
+#[must_use]
 fn init_thread_context(dec: &mut VP8Decoder) -> c_int {
     dec.cache_id = 0;
     if dec.mt_method > 0 {
@@ -992,7 +1119,8 @@ pub unsafe fn vp8_get_thread_method(
 //------------------------------------------------------------------------------
 // Memory setup
 
-fn allocate_memory(dec: &mut VP8Decoder) -> c_int {
+#[must_use]
+fn allocate_memory(dec: &mut VP8Decoder, io: &VP8Io) -> c_int {
     let num_caches = dec.num_caches;
     let mb_w = dec.mb_w;
     // Note: we use 'size_t' when there's no overflow risk, uint64_t otherwise.
@@ -1007,15 +1135,13 @@ fn allocate_memory(dec: &mut VP8Decoder) -> c_int {
     let yuv_size = YUV_SIZE as usize;
     let mb_data_size =
         (if dec.mt_method == 2 { 2 } else { 1 }) * mb_w as usize * size_of::<VP8MBData>();
+    let cache_y_stride = 16 * mb_w;
     let cache_height =
         (16 * num_caches + K_FILTER_EXTRA_ROWS[dec.filter_type as usize] as c_int) * 3 / 2;
-    let cache_size = top_size * cache_height as usize;
-    // alpha_size is the only one that scales as width x height.
-    let alpha_size = if !dec.alpha_data.is_null() {
-        dec.pic_hdr.width as u64 * dec.pic_hdr.height as u64
-    } else {
-        0
-    };
+    let cache_size = cache_y_stride as usize * cache_height as usize;
+    // alpha_size is the only one that may scale with height.
+    let alpha_size =
+        dec.pic_hdr.width as u64 * unsafe { webp_get_alpha_window_rows(dec, io) } as u64;
     let needed = intra_pred_mode_size as u64
         + top_size as u64
         + mb_info_size as u64
@@ -1027,8 +1153,14 @@ fn allocate_memory(dec: &mut VP8Decoder) -> c_int {
         + WEBP_ALIGN_CST as u64;
 
     if !check_size_overflow(needed) {
-        return 0;
-    } // check for overflow
+        return unsafe {
+            vp8_set_error(
+                dec,
+                VP8StatusCode::Vp8StatusOutOfMemory,
+                c"frame memory size overflow.".as_ptr(),
+            )
+        };
+    }
     if needed > dec.mem_size as u64 {
         WebPSafeFree(dec.mem);
         dec.mem_size = 0;
@@ -1080,7 +1212,7 @@ fn allocate_memory(dec: &mut VP8Decoder) -> c_int {
         }
         mem = mem.add(mb_data_size);
 
-        dec.cache_y_stride = 16 * mb_w;
+        dec.cache_y_stride = cache_y_stride;
         dec.cache_uv_stride = 8 * mb_w;
         {
             let extra_rows = K_FILTER_EXTRA_ROWS[dec.filter_type as usize] as c_int;
@@ -1128,7 +1260,7 @@ pub unsafe fn vp8_init_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
         if init_thread_context(&mut *dec) == 0 {
             return 0;
         }
-        if allocate_memory(&mut *dec) == 0 {
+        if allocate_memory(&mut *dec, &*io) == 0 {
             return 0;
         }
         init_io(&mut *dec, &mut *io);
@@ -1152,6 +1284,7 @@ mod tests {
         vp8_init_dithering, vp8_init_frame, vp8_new, vp8_process_row,
     };
     use crate::webp::decode::{VP8StatusCode, WebPDecoderOptions};
+    use crate::webp::format_constants::{ALPHA_HEADER_LEN, ALPHA_PREPROCESSED_LEVELS};
     use googletest::prelude::*;
     use libc::{c_int, c_void};
     use std::mem::MaybeUninit;
@@ -1208,11 +1341,19 @@ mod tests {
         verify_eq!(dec.dither, 0)?;
         verify_eq!(dec.alpha_dithering, 0)?;
 
-        // options != NULL
+        // options != NULL, alpha_data is NULL -> alpha_dithering = 0
         options.dithering_strength = 0;
         options.alpha_dithering_strength = 50;
         dec.dither = 0;
         dec.alpha_dithering = 0;
+        unsafe { vp8_init_dithering(&options, &mut dec) };
+        verify_eq!(dec.dither, 0)?;
+        verify_eq!(dec.alpha_dithering, 0)?;
+
+        // With valid alpha_data and ALPHA_PREPROCESSED_LEVELS
+        let alpha_buf: [u8; 2] = [(ALPHA_PREPROCESSED_LEVELS as u8) << 4, 0];
+        dec.alpha_data = alpha_buf.as_ptr();
+        dec.alpha_data_size = ALPHA_HEADER_LEN + 1;
         unsafe { vp8_init_dithering(&options, &mut dec) };
         verify_eq!(dec.dither, 0)?;
         verify_eq!(dec.alpha_dithering, 50)?;
@@ -1514,6 +1655,9 @@ mod tests {
         dec.filter_type = 1;
         dec.pic_hdr.width = 1;
         dec.pic_hdr.height = 1;
+        io.width = 1;
+        io.height = 1;
+        io.crop_bottom = 1;
         let dummy: u8 = 0;
         dec.alpha_data = &dummy;
 

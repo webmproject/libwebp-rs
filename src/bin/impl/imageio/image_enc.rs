@@ -40,6 +40,10 @@ pub enum WebPOutputFileFormat {
     YUVA,
 }
 
+pub use crate::example_format_decode::image_enc_impl::{
+    WebPWrite16bAsPGM, WebPWriteAlphaPlane, WebPWritePAM, WebPWritePGM, WebPWritePPM, WebPWriteYUV,
+};
+
 pub use super::image_enc_impl::*;
 
 #[cfg(test)]

@@ -468,6 +468,7 @@ unsafe fn parse_intra_mode(br: *mut VP8BitReader, dec: *mut VP8Decoder, mb_x: c_
 }
 
 /// parses one row of intra mode data in partition 0, returns !eof
+#[must_use]
 pub unsafe fn vp8_parse_intra_mode_row(br: *mut VP8BitReader, dec: *mut VP8Decoder) -> c_int {
     unsafe {
         for mb_x in 0..(*dec).mb_w {
@@ -722,7 +723,7 @@ mod tests {
 
     #[gtest]
     fn test_vp8_parse_intra_mode_row_simple() {
-        unsafe { VP8DspInit() };
+        VP8DspInit();
         let dec = unsafe { vp8_new() };
         debug_assert!(!dec.is_null());
         let mut br: VP8BitReader = unsafe { std::mem::zeroed() };
@@ -732,7 +733,7 @@ mod tests {
         ];
 
         unsafe {
-            vp8_init_bit_reader(&mut br, data.as_ptr(), data.len());
+            expect_eq!(vp8_init_bit_reader(&mut br, data.as_ptr(), data.len()), 1);
             let mut io: VP8Io = std::mem::zeroed();
             let res = vp8_init_io_internal(&mut io, WEBP_DECODER_ABI_VERSION);
             expect_eq!(res, 1);
@@ -751,7 +752,7 @@ mod tests {
 
     #[gtest]
     fn test_vp8_parse_proba_no_skip() {
-        unsafe { VP8DspInit() };
+        VP8DspInit();
         let dec = unsafe { vp8_new() };
         debug_assert!(!dec.is_null());
         let mut br: VP8BitReader = unsafe { std::mem::zeroed() };
@@ -760,7 +761,7 @@ mod tests {
         let data: [u8; 1024] = [0; 1024];
 
         unsafe {
-            vp8_init_bit_reader(&mut br, data.as_ptr(), data.len());
+            expect_eq!(vp8_init_bit_reader(&mut br, data.as_ptr(), data.len()), 1);
             let mut io: VP8Io = std::mem::zeroed();
             let res = vp8_init_io_internal(&mut io, WEBP_DECODER_ABI_VERSION);
             expect_eq!(res, 1);

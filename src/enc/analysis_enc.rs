@@ -162,10 +162,10 @@ fn assign_segments(enc: &mut VP8Encoder, alphas: &[c_int; MAX_ALPHA as usize + 1
     // 'num_segments' is previously validated and <= NUM_MB_SEGMENTS, but an
     // explicit check is needed to avoid spurious warning about 'n + 1' exceeding
     // array bounds of 'centers' with some compilers (noticed with gcc-4.9).
-    let nb = if enc.segment_hdr.num_segments < NUM_MB_SEGMENTS {
+    let nb = if enc.segment_hdr.num_segments < NUM_MB_SEGMENTS as c_int {
         enc.segment_hdr.num_segments
     } else {
-        NUM_MB_SEGMENTS
+        NUM_MB_SEGMENTS as c_int
     };
     let mut centers = [0 as c_int; NUM_MB_SEGMENTS as usize];
     let mut weighted_average = 0;
@@ -175,7 +175,7 @@ fn assign_segments(enc: &mut VP8Encoder, alphas: &[c_int; MAX_ALPHA as usize + 1
     let mut dist_accum = [0 as c_int; NUM_MB_SEGMENTS as usize];
 
     debug_assert!(nb >= 1);
-    debug_assert!(nb <= NUM_MB_SEGMENTS);
+    debug_assert!(nb <= NUM_MB_SEGMENTS as c_int);
 
     // bracket the input
     let mut min_a = 0usize;
@@ -428,7 +428,8 @@ fn default_mb_info(mb: &mut VP8MBInfo) {
 // and decide intra4/intra16, but that's usually almost always a bad choice at
 // this stage.
 
-fn reset_all_mb_info(enc: &mut VP8Encoder) {
+#[must_use]
+fn reset_all_mb_info(enc: &mut VP8Encoder) -> c_int {
     for n in 0..(enc.mb_w as usize * enc.mb_h as usize) {
         default_mb_info(unsafe { &mut (*enc.mb_info.add(n)) });
     }
@@ -438,9 +439,7 @@ fn reset_all_mb_info(enc: &mut VP8Encoder) {
     // Note: we can't compute this 'alpha' / 'uv_alpha' -> set to default value.
     enc.alpha = 0;
     enc.uv_alpha = 0;
-    unsafe {
-        webp_report_progress(enc.pic, enc.percent + 20, &mut enc.percent);
-    }
+    unsafe { webp_report_progress(enc.pic, enc.percent + 20, &mut enc.percent) }
 }
 
 /// struct used to collect job result
@@ -455,6 +454,7 @@ struct SegmentJob {
 
 /// Worker hook that analyzes the macroblocks in this job's row range,
 /// accumulating the alpha histogram used for segment assignment.
+#[must_use]
 unsafe extern "C" fn do_segments_job(arg1: *mut c_void, arg2: *mut c_void) -> c_int {
     let job = arg1 as *mut SegmentJob;
     let it = arg2 as *mut VP8EncIterator;
@@ -511,6 +511,7 @@ fn init_segment_job(enc: &mut VP8Encoder, job: &mut SegmentJob, start_row: c_int
 ///
 /// Main analysis loop. Decides the segmentations and complexity.
 /// Assigns a first guess for Intra16 and 'uvmode' prediction modes.
+#[must_use]
 pub unsafe fn vp8_enc_analyze(enc: *mut VP8Encoder) -> c_int {
     let enc = unsafe { &mut *enc };
     let mut ok = 1;
@@ -586,12 +587,16 @@ pub unsafe fn vp8_enc_analyze(enc: *mut VP8Encoder) -> c_int {
         }
     } else {
         // Use only one default segment.
-        reset_all_mb_info(enc);
+        ok = reset_all_mb_info(enc);
     }
     if ok == 0 {
-        // imprecise
         return unsafe {
-            webp_encoding_set_error(enc.pic, WebPEncodingError::Vp8EncErrorOutOfMemory)
+            if (*enc.pic).error_code != WebPEncodingError::Vp8EncOk {
+                0
+            } else {
+                // imprecise
+                webp_encoding_set_error(enc.pic, WebPEncodingError::Vp8EncErrorOutOfMemory)
+            }
         };
     }
     ok

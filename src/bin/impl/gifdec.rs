@@ -73,6 +73,7 @@ mod tests {
     use webp_rs::webp::encode::{
         webp_picture_init, WebPPicture, WebPPictureAlloc, WebPPictureFree,
     };
+    use webp_rs::webp::mux_types::WebPData;
 
     #[gtest]
     fn gif_ffi_layout_and_error_string_sanity() {
@@ -164,6 +165,116 @@ mod tests {
             GIFGetBackgroundColor(&cmap, 5, GIF_INDEX_INVALID, &mut bgcolor);
         }
         expect_eq!(bgcolor, 0xffff_ffff);
+
+        // Negative `bgcolor_index` (when not matching `transparent_index`) defaults to white
+        // without out-of-bounds reads.
+        bgcolor = 0;
+        // SAFETY: `cmap` and `bgcolor` are valid pointers; negative `bgcolor_index` is guarded.
+        unsafe {
+            GIFGetBackgroundColor(&cmap, GIF_INDEX_INVALID, GIF_INDEX_INVALID, &mut bgcolor);
+        }
+        expect_eq!(bgcolor, 0xffff_ffff);
+
+        // Negative `ColorCount` also defaults to opaque white (handled via `bgcolor_index >=
+        // ColorCount` in C as well).
+        let neg_cmap = ColorMapObject {
+            ColorCount: -1,
+            BitsPerPixel: 1,
+            SortFlag: false,
+            Colors: colors.as_mut_ptr(),
+        };
+        bgcolor = 0;
+        // SAFETY: `neg_cmap` and `bgcolor` are valid pointers.
+        unsafe {
+            GIFGetBackgroundColor(&neg_cmap, 0, GIF_INDEX_INVALID, &mut bgcolor);
+        }
+        expect_eq!(bgcolor, 0xffff_ffff);
+    }
+
+    #[gtest]
+    fn gif_ffi_functions_reject_null_and_overflowing_frame_dimensions() -> Result<()> {
+        let mut rect = GIFFrameRect::default();
+        let mut pic = alloc_argb_pic(4, 4, 0)?;
+        let mut dur: c_int = 0;
+        let mut disp = GIFDisposeMethod::GifDisposeNone;
+        let mut trans: c_int = 0;
+        let gce_buf: [GifByteType; 5] = [4, 0, 0, 0, 0];
+        // SAFETY: `GifFileType` is a `#[repr(C)]` struct of integers, booleans, and raw pointers;
+        // zeroed bytes are valid for null-check and dimension-validation tests before giflib
+        // reads.
+        let mut gif: crate::gifdec_rs::gif_ffi::GifFileType = unsafe { mem::zeroed() };
+        let mut null_ext_buf: *mut GifByteType = ptr::null_mut();
+        let mut dummy_byte: GifByteType = 0;
+        let mut nonnull_ext_buf: *mut GifByteType = &mut dummy_byte;
+        let mut loop_count: c_int = 0;
+        let mut metadata = WebPData { bytes: ptr::null(), size: 0 };
+
+        // SAFETY: Each entry point safely rejects null operands before dereferencing.
+        unsafe {
+            GIFGetBackgroundColor(ptr::null(), 0, GIF_INDEX_INVALID, ptr::null_mut());
+            expect_eq!(GIFReadGraphicsExtension(ptr::null(), &mut dur, &mut disp, &mut trans), 0);
+            expect_eq!(
+                GIFReadGraphicsExtension(gce_buf.as_ptr(), ptr::null_mut(), &mut disp, &mut trans),
+                0
+            );
+            expect_eq!(
+                GIFReadGraphicsExtension(gce_buf.as_ptr(), &mut dur, ptr::null_mut(), &mut trans),
+                0
+            );
+            expect_eq!(
+                GIFReadGraphicsExtension(gce_buf.as_ptr(), &mut dur, &mut disp, ptr::null_mut()),
+                0
+            );
+
+            expect_eq!(GIFReadFrame(ptr::null_mut(), 0, &mut rect, &mut pic), 0);
+            expect_eq!(GIFReadFrame(&mut gif, 0, ptr::null_mut(), &mut pic), 0);
+
+            expect_eq!(
+                GIFReadLoopCount(ptr::null_mut(), &mut nonnull_ext_buf, &mut loop_count),
+                0
+            );
+            expect_eq!(GIFReadLoopCount(&mut gif, ptr::null_mut(), &mut loop_count), 0);
+            expect_eq!(GIFReadLoopCount(&mut gif, &mut nonnull_ext_buf, ptr::null_mut()), 0);
+
+            expect_eq!(GIFReadMetadata(ptr::null_mut(), &mut nonnull_ext_buf, &mut metadata), 0);
+            expect_eq!(GIFReadMetadata(&mut gif, ptr::null_mut(), &mut metadata), 0);
+            expect_eq!(GIFReadMetadata(&mut gif, &mut nonnull_ext_buf, ptr::null_mut()), 0);
+            expect_eq!(GIFReadMetadata(&mut gif, &mut null_ext_buf, &mut metadata), 0);
+        }
+
+        // Null `picture` writes `rect`, passes `frame_memory_valid`, and returns `0` via
+        // `WebPPictureView`.
+        gif.Image.Width = 4;
+        gif.Image.Height = 4;
+        // SAFETY: `gif` has valid `Image` dimensions and `WebPPictureView` safely rejects null
+        // `picture`.
+        expect_eq!(
+            unsafe { GIFReadFrame(&mut gif, GIF_INDEX_INVALID, &mut rect, ptr::null_mut()) },
+            0
+        );
+        expect_eq!(rect.width, 4);
+        expect_eq!(rect.height, 4);
+
+        // `GIFReadFrame` writes `rect` and rejects negative/overflowing dimensions via
+        // `frame_memory_valid` before any giflib calls.
+        for (w, h) in [(-1, 4), (4, -1), (0x4000_0000, 5), (0x2000_0000, 9), (65536, 65537)] {
+            gif.Image.Width = w;
+            gif.Image.Height = h;
+            // SAFETY: `gif`, `rect`, and `pic` are valid initialized objects; dimension checks
+            // fail before any giflib calls.
+            expect_eq!(
+                unsafe { GIFReadFrame(&mut gif, GIF_INDEX_INVALID, &mut rect, &mut pic) },
+                0
+            );
+            expect_eq!(rect.width, w);
+            expect_eq!(rect.height, h);
+        }
+
+        // SAFETY: `pic` was allocated by `alloc_argb_pic`.
+        unsafe {
+            WebPPictureFree(&mut pic);
+        }
+        Ok(())
     }
 
     #[gtest]

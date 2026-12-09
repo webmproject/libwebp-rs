@@ -57,6 +57,11 @@ pub unsafe extern "C" fn ImgIoUtilReadFromStdin(
     while unsafe { feof(get_stdin()) } == 0 {
         // We double the buffer size each time and read as much as possible.
         let extra_size: size_t = if max_size == 0 { K_BLOCK_SIZE } else { max_size };
+        // Leave room for the terminating '\0' without wrapping the allocation size.
+        if max_size >= (!0usize) - extra_size {
+            error = true;
+            break;
+        }
         // we allocate one extra byte for the \0 terminator
         let new_data: *mut c_void =
             unsafe { realloc(input as *mut c_void, max_size + extra_size + 1) };

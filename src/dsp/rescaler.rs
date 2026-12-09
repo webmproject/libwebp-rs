@@ -8,13 +8,13 @@
 //! Rescaling functions
 
 use crate::dsp::{
-    CPUFeature, VP8GetCPUInfo, WebPRescalerDspInitNEON, WebPRescalerDspInitSSE2,
+    get_vp8_cpu_info, CPUFeature, WebPRescalerDspInitNEON, WebPRescalerDspInitSSE2,
     WebPRescalerExportRowFunc, WebPRescalerImportRowFunc, WEBP_NEON_OMIT_C_CODE, WEBP_USE_NEON,
     WEBP_USE_SSE2,
 };
 use crate::utils::{
-    webp_rescaler_frac, webp_rescaler_input_done, webp_rescaler_output_done, RescalerT,
-    WebPRescaler, WEBP_RESCALER_ONE, WEBP_RESCALER_RFIX,
+    webp_rescaler_frac, webp_rescaler_input_done, webp_rescaler_output_done, RescalerAccumT,
+    RescalerT, WebPRescaler, WEBP_RESCALER_ONE, WEBP_RESCALER_RFIX,
 };
 use crate::webp_dsp_init_func;
 use libc::c_int;
@@ -25,8 +25,8 @@ use libc::c_int;
 const ROUNDER: u64 = WEBP_RESCALER_ONE >> 1;
 
 #[inline(always)]
-fn mult_fix(x: u32, y: u32) -> u64 {
-    ((x as u64 * y as u64 + ROUNDER) >> WEBP_RESCALER_RFIX) as u64
+fn mult_fix(x: u64, y: u32) -> u64 {
+    (x.wrapping_mul(y as u64).wrapping_add(ROUNDER)) >> WEBP_RESCALER_RFIX
 }
 
 #[inline(always)]
@@ -113,7 +113,7 @@ pub unsafe fn WebPRescalerImportRowShrink_C(
                     *(*wrk).frow.add(x_out as usize) =
                         sum.wrapping_mul((*wrk).x_sub as u32).wrapping_sub(frac);
                     // fresh fractional start for next pixel
-                    sum = mult_fix(frac, (*wrk).fx_scale) as c_int as u32;
+                    sum = mult_fix(frac as u64, (*wrk).fx_scale) as c_int as u32;
                 }
                 x_out += x_stride;
             }
@@ -138,7 +138,7 @@ pub unsafe fn WebPRescalerExportRowExpand_C(wrk: *mut WebPRescaler) {
         if (*wrk).y_accum == 0 {
             for x_out in 0..x_out_max {
                 let j = *frow.add(x_out as usize);
-                let v = mult_fix(j, (*wrk).fy_scale) as c_int;
+                let v = mult_fix(j as u64, (*wrk).fy_scale) as c_int;
                 *dst.add(x_out as usize) = v.min(255) as u8;
             }
         } else {
@@ -149,38 +149,52 @@ pub unsafe fn WebPRescalerExportRowExpand_C(wrk: *mut WebPRescaler) {
                     .wrapping_mul(*frow.add(x_out as usize) as u64)
                     .wrapping_add((b as u64).wrapping_mul(*irow.add(x_out as usize) as u64));
                 let j = ((i + ROUNDER) >> WEBP_RESCALER_RFIX) as u32;
-                let v = mult_fix(j, (*wrk).fy_scale) as c_int;
+                let v = mult_fix(j as u64, (*wrk).fy_scale) as c_int;
                 *dst.add(x_out as usize) = v.min(255) as u8;
             }
         }
     }
 }
 
-pub unsafe fn WebPRescalerExportRowShrink_C(wrk: *mut WebPRescaler) {
-    unsafe {
-        let dst = (*wrk).dst;
-        let irow = (*wrk).irow;
-        let x_out_max = (*wrk).dst_width * (*wrk).num_channels;
-        let frow = (*wrk).frow;
-        let yscale = (*wrk).fy_scale.wrapping_mul((-(*wrk).y_accum) as u32);
-        debug_assert!(!webp_rescaler_output_done(wrk));
-        debug_assert!((*wrk).y_accum <= 0);
-        debug_assert!((*wrk).y_expand == 0);
+macro_rules! export_row_shrink {
+    ($irow_type:ty, $irow_field:ident, $wrk:expr) => {{
+        let dst = (*$wrk).dst;
+        let irow: *mut $irow_type = (*$wrk).$irow_field;
+        let x_out_max = (*$wrk).dst_width * (*$wrk).num_channels;
+        let frow = (*$wrk).frow;
+        let yscale = (*$wrk).fy_scale.wrapping_mul((-(*$wrk).y_accum) as u32);
+        debug_assert!(!webp_rescaler_output_done($wrk));
+        debug_assert!((*$wrk).y_accum <= 0);
+        debug_assert!((*$wrk).y_expand == 0);
         if yscale != 0 {
             for x_out in 0..x_out_max {
                 let frac = mult_fix_floor(*frow.add(x_out as usize), yscale) as u32;
-                let v = mult_fix((*irow.add(x_out as usize)).wrapping_sub(frac), (*wrk).fxy_scale)
-                    as c_int;
-                *dst.add(x_out as usize) = v.min(255) as u8;
-                *irow.add(x_out as usize) = frac; // new fractional start
+                let v = mult_fix(
+                    (*irow.add(x_out as usize)).wrapping_sub(frac as $irow_type) as u64,
+                    (*$wrk).fxy_scale,
+                ) as c_int;
+                *dst.add(x_out as usize) = if v > 255 { 255 } else { v as u8 };
+                *irow.add(x_out as usize) = frac as $irow_type; // new fractional start
             }
         } else {
             for x_out in 0..x_out_max {
-                let v = mult_fix(*irow.add(x_out as usize), (*wrk).fxy_scale) as c_int;
-                *dst.add(x_out as usize) = v.min(255) as u8;
+                let v = mult_fix(*irow.add(x_out as usize) as u64, (*$wrk).fxy_scale) as c_int;
+                *dst.add(x_out as usize) = if v > 255 { 255 } else { v as u8 };
                 *irow.add(x_out as usize) = 0;
             }
         }
+    }};
+}
+
+pub unsafe fn WebPRescalerExportRowShrink_C(wrk: *mut WebPRescaler) {
+    unsafe {
+        export_row_shrink!(RescalerT, irow, wrk);
+    }
+}
+
+unsafe fn rescaler_export_row_shrink64_c(wrk: *mut WebPRescaler) {
+    unsafe {
+        export_row_shrink!(RescalerAccumT, irow64, wrk);
     }
 }
 
@@ -210,14 +224,25 @@ pub unsafe fn WebPRescalerExportRow(wrk: *mut WebPRescaler) {
             if (*wrk).y_expand != 0 {
                 WebPRescalerExportRowExpand.expect("WebPRescalerExportRowExpand not set")(wrk);
             } else if (*wrk).fxy_scale != 0 {
-                WebPRescalerExportRowShrink.expect("WebPRescalerExportRowShrink not set")(wrk);
+                if (*wrk).use_64bit != 0 {
+                    rescaler_export_row_shrink64_c(wrk);
+                } else {
+                    WebPRescalerExportRowShrink.expect("WebPRescalerExportRowShrink not set")(wrk);
+                }
             } else {
                 // special case
-                debug_assert!((*wrk).src_height == (*wrk).dst_height && (*wrk).x_add == 1);
-                debug_assert!((*wrk).src_width == 1 && (*wrk).dst_width <= 2);
-                for i in 0..((*wrk).num_channels * (*wrk).dst_width) {
-                    *(*wrk).dst.add(i as usize) = *(*wrk).irow.add(i as usize) as u8;
-                    *(*wrk).irow.add(i as usize) = 0;
+                if (*wrk).use_64bit != 0 {
+                    for i in 0..((*wrk).num_channels * (*wrk).dst_width) {
+                        *(*wrk).dst.add(i as usize) = *(*wrk).irow64.add(i as usize) as u8;
+                        *(*wrk).irow64.add(i as usize) = 0;
+                    }
+                } else {
+                    debug_assert!((*wrk).src_height == (*wrk).dst_height && (*wrk).x_add == 1);
+                    debug_assert!((*wrk).src_width == 1 && (*wrk).dst_width <= 2);
+                    for i in 0..((*wrk).num_channels * (*wrk).dst_width) {
+                        *(*wrk).dst.add(i as usize) = *(*wrk).irow.add(i as usize) as u8;
+                        *(*wrk).irow.add(i as usize) = 0;
+                    }
                 }
             }
             (*wrk).y_accum += (*wrk).y_add;
@@ -262,7 +287,8 @@ webp_dsp_init_func!(webp_rescaler_dsp_init, {
                 Some(WebPRescalerImportRowShrink_C),
             );
 
-            if let Some(get_cpu_info) = (&raw const VP8GetCPUInfo).read() {
+            let vp8_cpu_info = get_vp8_cpu_info();
+            if let Some(get_cpu_info) = vp8_cpu_info {
                 if WEBP_USE_SSE2 && get_cpu_info(CPUFeature::Sse2) != 0 {
                     WebPRescalerDspInitSSE2();
                 }
@@ -270,8 +296,7 @@ webp_dsp_init_func!(webp_rescaler_dsp_init, {
 
             if WEBP_USE_NEON
                 && (WEBP_NEON_OMIT_C_CODE
-                    || (&raw const VP8GetCPUInfo)
-                        .read()
+                    || vp8_cpu_info
                         .map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0))
             {
                 WebPRescalerDspInitNEON();

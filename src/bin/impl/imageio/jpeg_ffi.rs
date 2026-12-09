@@ -26,7 +26,27 @@ pub const TRUE: c_int = 1;
 pub const FALSE: c_int = 0;
 
 pub const JERR_FILE_READ: c_int = 36;
+#[cfg_attr(fuzzing, allow(dead_code))]
 pub const JERR_INPUT_EOF: c_int = 43;
+
+/// Maximum string parameter length in [`jpeg_error_mgr::msg_parm`].
+pub const JMSG_STR_PARM_MAX: usize = 80;
+
+/// Maximum number of components in a single JPEG scan (`MAX_COMPS_IN_SCAN`).
+pub const MAX_COMPS_IN_SCAN: usize = 4;
+
+/// Maximum number of DCT blocks per MCU (`D_MAX_BLOCKS_IN_MCU`).
+pub const D_MAX_BLOCKS_IN_MCU: usize = 10;
+
+/// Parameter payload union in [`jpeg_error_mgr`], matching `<jpeglib.h>`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union jpeg_msg_parm {
+    /// Integer message arguments.
+    pub i: [c_int; 8],
+    /// String message argument.
+    pub s: [c_char; JMSG_STR_PARM_MAX],
+}
 
 #[repr(C)]
 pub struct jpeg_error_mgr {
@@ -36,7 +56,7 @@ pub struct jpeg_error_mgr {
     pub format_message: Option<unsafe extern "C" fn(cinfo: j_common_ptr, buffer: *mut c_char)>,
     pub reset_error_mgr: Option<unsafe extern "C" fn(cinfo: j_common_ptr)>,
     pub msg_code: c_int,
-    pub msg_parm: [u8; 80],
+    pub msg_parm: jpeg_msg_parm,
     pub trace_level: c_int,
     pub num_warnings: c_long,
     pub jpeg_message_table: *const *const c_char,
@@ -144,7 +164,6 @@ pub struct jpeg_decompress_struct {
     pub ac_huff_tbl_ptrs: [*mut c_void; 4],
     pub data_precision: c_int,
     pub comp_info: *mut c_void,
-    pub is_baseline: c_int,
     pub progressive_mode: c_int,
     pub arith_code: c_int,
     pub arith_dc_L: [uint8_t; 16],
@@ -161,40 +180,197 @@ pub struct jpeg_decompress_struct {
     pub Adobe_transform: uint8_t,
     pub CCIR601_sampling: c_int,
     pub marker_list: jpeg_saved_marker_ptr,
-    pub _opaque_tail: [u8; 224],
+    pub max_h_samp_factor: c_int,
+    pub max_v_samp_factor: c_int,
+    pub min_DCT_scaled_size: c_int,
+    pub total_iMCU_rows: c_uint,
+    pub sample_range_limit: *mut uint8_t,
+    pub comps_in_scan: c_int,
+    pub cur_comp_info: [*mut c_void; MAX_COMPS_IN_SCAN],
+    pub MCUs_per_row: c_uint,
+    pub MCU_rows_in_scan: c_uint,
+    pub blocks_in_MCU: c_int,
+    pub MCU_membership: [c_int; D_MAX_BLOCKS_IN_MCU],
+    pub Ss: c_int,
+    pub Se: c_int,
+    pub Ah: c_int,
+    pub Al: c_int,
+    pub unread_marker: c_int,
+    pub master: *mut c_void,
+    pub main: *mut c_void,
+    pub coef: *mut c_void,
+    pub post: *mut c_void,
+    pub inputctl: *mut c_void,
+    pub marker: *mut c_void,
+    pub entropy: *mut c_void,
+    pub idct: *mut c_void,
+    pub upsample: *mut c_void,
+    pub cconvert: *mut c_void,
+    pub cquantize: *mut c_void,
 }
 
+/// Initializes a [`jpeg_decompress_struct`] via `ImgIoJpegCreateDecompress`.
+///
+/// # Safety
+///
+/// The caller must ensure all of the following for the duration of the call:
+/// - `cinfo` is non-null, properly aligned, points to a live, initialized
+///   `jpeg_decompress_struct` (including initialized `err` and `client_data`,
+///   or zero-initialized bytes, since `jpeg_CreateDecompress` reads both before
+///   zeroing `*cinfo`), and is exclusively accessible with no aliasing
+///   references or concurrent access.
+/// - `(*cinfo).err` points to a live [`jpeg_error_mgr`] allocated by
+///   [`ImgIoJpegErrorMgrCreate`] (not yet freed via
+///   [`ImgIoJpegErrorMgrDestroy`]), exclusively accessible with no aliasing
+///   references, concurrent access, or active nested `setjmp` on it.
 #[cfg(feature = "have_jpeg")]
 #[inline(always)]
-pub unsafe fn jpeg_create_decompress(cinfo: j_decompress_ptr) {
+pub unsafe fn jpeg_create_decompress(cinfo: j_decompress_ptr) -> c_int {
+    // SAFETY: Per the `# Safety` contract above, `cinfo` and `(*cinfo).err`
+    // are live, initialized, and exclusively accessible for the duration of
+    // the call without nested `setjmp`; `JPEG_LIB_VERSION == 62` and
+    // `mem::size_of::<jpeg_decompress_struct>()` match `<jpeglib.h>`'s
+    // `struct jpeg_decompress_struct` on the active target.
     unsafe {
-        jpeg_CreateDecompress(
+        ImgIoJpegCreateDecompress(
             cinfo,
             JPEG_LIB_VERSION,
             mem::size_of::<jpeg_decompress_struct>() as size_t,
-        );
+        )
     }
-}
-
-unsafe extern "C" {
-    pub fn _setjmp(env: *mut c_void) -> c_int;
-    pub fn longjmp(env: *mut c_void, val: c_int) -> !;
 }
 
 #[cfg(feature = "have_jpeg")]
 #[link(name = "jpeg")]
 unsafe extern "C" {
-    pub fn jpeg_std_error(err: *mut jpeg_error_mgr) -> *mut jpeg_error_mgr;
-    pub fn jpeg_CreateDecompress(cinfo: j_decompress_ptr, version: c_int, structsize: size_t);
     pub fn jpeg_destroy_decompress(cinfo: j_decompress_ptr);
-    pub fn jpeg_read_header(cinfo: j_decompress_ptr, require_image: c_int) -> c_int;
-    pub fn jpeg_start_decompress(cinfo: j_decompress_ptr) -> c_int;
-    pub fn jpeg_read_scanlines(
-        cinfo: j_decompress_ptr,
+    pub fn jpeg_resync_to_restart(cinfo: j_decompress_ptr, desired: c_int) -> c_int;
+}
+
+// C forwarders and setjmp/longjmp error wrappers defined in imageio/jpeg_cfi_shims.c.
+// Pass the callback forwarders to libjpeg instead of Rust callbacks because
+// libjpeg's Universal CFI checks trap on a Rust callee (rustc does not emit
+// the type hash), and keep setjmp/longjmp strictly in C frames.
+// TODO(b/586036867): Remove callback forwarders once rustc emits type hashes.
+//
+// SAFETY: imageio/jpeg_cfi_shims.c defines each of these symbols with C linkage
+// and the signature declared here. libjpeg's `boolean` is declared as `c_int`,
+// as in `fill_input_buffer` above.
+#[cfg(feature = "have_jpeg")]
+unsafe extern "C" {
+    pub fn ImgIoJpegContextInitShim(cinfo: j_decompress_ptr);
+    pub fn ImgIoJpegContextFillShim(cinfo: j_decompress_ptr) -> c_int;
+    pub fn ImgIoJpegContextSkipShim(cinfo: j_decompress_ptr, num_bytes: c_long);
+    pub fn ImgIoJpegContextTermShim(cinfo: j_decompress_ptr);
+    pub fn ImgIoJpegErrorMgrCreate(silent: c_int) -> *mut jpeg_error_mgr;
+    pub fn ImgIoJpegErrorMgrDestroy(err: *mut jpeg_error_mgr);
+    pub fn ImgIoJpegCreateDecompress(
+        dinfo: j_decompress_ptr,
+        version: c_int,
+        structsize: size_t,
+    ) -> c_int;
+    pub fn ImgIoJpegSaveMarkers(
+        dinfo: j_decompress_ptr,
+        marker_code: c_int,
+        length_limit: c_uint,
+    ) -> c_int;
+    pub fn ImgIoJpegReadHeader(dinfo: j_decompress_ptr, require_image: c_int) -> c_int;
+    pub fn ImgIoJpegStartDecompress(dinfo: j_decompress_ptr) -> c_int;
+    pub fn ImgIoJpegReadScanlines(
+        dinfo: j_decompress_ptr,
         scanlines: *mut *mut uint8_t,
         max_lines: c_uint,
-    ) -> c_uint;
-    pub fn jpeg_finish_decompress(cinfo: j_decompress_ptr) -> c_int;
-    pub fn jpeg_save_markers(cinfo: j_decompress_ptr, marker: c_int, length_limit: c_uint);
-    pub fn jpeg_resync_to_restart(cinfo: j_decompress_ptr, desired: c_int) -> c_int;
+        lines_read: *mut c_uint,
+    ) -> c_int;
+    pub fn ImgIoJpegFinishDecompress(dinfo: j_decompress_ptr) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn msg_parm_union_matches_c_abi_size_and_alignment() {
+        expect_eq!(mem::size_of::<jpeg_msg_parm>(), JMSG_STR_PARM_MAX);
+        expect_eq!(mem::align_of::<jpeg_msg_parm>(), mem::align_of::<c_int>());
+        expect_eq!(
+            mem::offset_of!(jpeg_error_mgr, trace_level),
+            mem::offset_of!(jpeg_error_mgr, msg_parm) + JMSG_STR_PARM_MAX
+        );
+    }
+
+    #[gtest]
+    fn jpeg_decompress_struct_tail_layout_matches_c_fields() {
+        let ptr_size = mem::size_of::<*mut c_void>();
+        let ptr_align = mem::align_of::<*mut c_void>();
+        let int_size = mem::size_of::<c_int>();
+
+        expect_eq!(
+            mem::offset_of!(jpeg_decompress_struct, progressive_mode),
+            mem::offset_of!(jpeg_decompress_struct, comp_info) + ptr_size
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            expect_eq!(mem::offset_of!(jpeg_decompress_struct, CCIR601_sampling), 392);
+            expect_eq!(mem::offset_of!(jpeg_decompress_struct, marker_list), 400);
+            expect_eq!(mem::size_of::<jpeg_decompress_struct>(), 632);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            expect_eq!(mem::offset_of!(jpeg_decompress_struct, CCIR601_sampling), 300);
+            expect_eq!(mem::offset_of!(jpeg_decompress_struct, marker_list), 304);
+            expect_eq!(mem::size_of::<jpeg_decompress_struct>(), 464);
+        }
+
+        let marker_end = mem::offset_of!(jpeg_decompress_struct, marker_list) + ptr_size;
+        expect_eq!(mem::offset_of!(jpeg_decompress_struct, max_h_samp_factor), marker_end);
+        expect_eq!(
+            mem::offset_of!(jpeg_decompress_struct, sample_range_limit),
+            marker_end + 4 * int_size
+        );
+        let after_range_limit =
+            mem::offset_of!(jpeg_decompress_struct, sample_range_limit) + ptr_size;
+        expect_eq!(mem::offset_of!(jpeg_decompress_struct, comps_in_scan), after_range_limit);
+        let expected_cur_comp_info = (after_range_limit + int_size).next_multiple_of(ptr_align);
+        expect_eq!(mem::offset_of!(jpeg_decompress_struct, cur_comp_info), expected_cur_comp_info);
+        expect_eq!(
+            mem::offset_of!(jpeg_decompress_struct, master),
+            mem::offset_of!(jpeg_decompress_struct, unread_marker) + int_size
+        );
+        expect_eq!(
+            mem::size_of::<jpeg_decompress_struct>(),
+            mem::offset_of!(jpeg_decompress_struct, cquantize) + ptr_size
+        );
+    }
+
+    #[cfg(feature = "have_jpeg")]
+    #[gtest]
+    fn jpeg_create_decompress_accepts_target_struct_size_and_populates_subobjects() -> Result<()> {
+        // SAFETY: `ImgIoJpegErrorMgrCreate(1)` allocates a zero-initialized `jpeg_error_mgr`
+        // backed by `ImgIoJpegErrorMgr` with silent output message enabled.
+        let err = unsafe { ImgIoJpegErrorMgrCreate(1) };
+        verify_false!(err.is_null())?;
+
+        // SAFETY: `jpeg_decompress_struct` contains only C primitives, pointers, and byte
+        // arrays for which all-zero bytes is valid.
+        let mut dinfo: jpeg_decompress_struct = unsafe { mem::zeroed() };
+        dinfo.err = err;
+
+        // SAFETY: `&raw mut dinfo` is valid and `dinfo.err` was returned by
+        // `ImgIoJpegErrorMgrCreate`.
+        let ok = unsafe { jpeg_create_decompress(&raw mut dinfo) };
+        expect_eq!(ok, 1);
+        expect_false!(dinfo.mem.is_null());
+        expect_false!(dinfo.inputctl.is_null());
+        expect_false!(dinfo.marker.is_null());
+
+        // SAFETY: `dinfo` was initialized by `jpeg_create_decompress` and `err` outlives
+        // `jpeg_destroy_decompress`.
+        unsafe {
+            jpeg_destroy_decompress(&raw mut dinfo);
+            ImgIoJpegErrorMgrDestroy(err);
+        }
+        Ok(())
+    }
 }

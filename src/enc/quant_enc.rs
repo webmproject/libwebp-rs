@@ -9,10 +9,10 @@
 
 use crate::dec::{NUM_BMODES, NUM_MB_SEGMENTS, NUM_PRED_MODES};
 use crate::dsp::{
-    is_flat, is_flat_source_16, VP8Copy16x8, VP8Copy4x4, VP8EncPredChroma8, VP8EncPredLuma16,
-    VP8EncPredLuma4, VP8EncQuantize2Blocks, VP8EncQuantizeBlock, VP8EncQuantizeBlockWHT,
-    VP8FTransform, VP8FTransform2, VP8FTransformWHT, VP8ITransform, VP8SSE16x16, VP8SSE16x8,
-    VP8SSE4x4, VP8TDisto16x16, VP8TDisto4x4, VP8TransformWHT, BPS, VP8_ENC_BANDS,
+    is_flat, is_flat_source_16, vp8_dec_dsp, VP8Copy16x8, VP8Copy4x4, VP8EncPredChroma8,
+    VP8EncPredLuma16, VP8EncPredLuma4, VP8EncQuantize2Blocks, VP8EncQuantizeBlock,
+    VP8EncQuantizeBlockWHT, VP8FTransform, VP8FTransform2, VP8FTransformWHT, VP8ITransform,
+    VP8SSE16x16, VP8SSE16x8, VP8SSE4x4, VP8TDisto16x16, VP8TDisto4x4, BPS, VP8_ENC_BANDS,
 };
 use crate::enc::vp8i_enc::{
     bias, quantdiv, ScoreT, VP8EncIterator, VP8Encoder, VP8ModeScore, C8DC8, C8HE8, C8TM8, C8VE8,
@@ -111,52 +111,39 @@ const FREQ_SHARPENING: [u8; 16] = [0, 30, 60, 90, 30, 60, 90, 90, 60, 90, 90, 90
 // Initialize quantization parameters in VP8Matrix
 
 /// Returns the average quantizer
-fn expand_matrix(m: *mut VP8Matrix, type_: c_int) -> c_int {
+fn expand_matrix(m: &mut VP8Matrix, type_: c_int) -> c_int {
     for i in 0..2 {
         let is_ac_coeff = if i > 0 { 1 } else { 0 };
         let b = BIAS_MATRICES[type_ as usize][is_ac_coeff];
-        unsafe {
-            (*m).iq[i] = ((1 << QFIX) / (*m).q[i] as u32) as u16;
-            (*m).bias[i] = bias(b as usize) as u32;
-            // zthresh is the exact value such that QUANTDIV(coeff, i_q, b) is:
-            //   * zero if coeff <= zthresh
-            //   * non-zero if coeff > zthresh
-            (*m).zthresh[i] = ((1 << QFIX) - 1 - (*m).bias[i]) / (*m).iq[i] as u32;
-        }
+        m.iq[i] = ((1 << QFIX) / m.q[i] as u32) as u16;
+        m.bias[i] = bias(b as usize) as u32;
+        // zthresh is the exact value such that QUANTDIV(coeff, i_q, b) is:
+        //   * zero if coeff <= zthresh
+        //   * non-zero if coeff > zthresh
+        m.zthresh[i] = ((1 << QFIX) - 1 - m.bias[i]) / m.iq[i] as u32;
     }
     for i in 2..16 {
-        unsafe {
-            (*m).q[i] = (*m).q[1];
-            (*m).iq[i] = (*m).iq[1];
-            (*m).bias[i] = (*m).bias[1];
-            (*m).zthresh[i] = (*m).zthresh[1];
-        }
+        m.q[i] = m.q[1];
+        m.iq[i] = m.iq[1];
+        m.bias[i] = m.bias[1];
+        m.zthresh[i] = m.zthresh[1];
     }
     let mut sum: c_int = 0;
     for i in 0..16 {
         if type_ == 0 {
             // we only use sharpening for AC luma coeffs
-            unsafe {
-                (*m).sharpen[i] =
-                    ((FREQ_SHARPENING[i] as u32 * (*m).q[i] as u32) >> SHARPEN_BITS) as u16;
-            }
+            m.sharpen[i] = ((FREQ_SHARPENING[i] as u32 * m.q[i] as u32) >> SHARPEN_BITS) as u16;
         } else {
-            unsafe {
-                (*m).sharpen[i] = 0;
-            }
+            m.sharpen[i] = 0;
         }
-        unsafe {
-            sum += (*m).q[i] as c_int;
-        }
+        sum += m.q[i] as c_int;
     }
     (sum + 8) >> 4
 }
 
-fn check_lambda_value(v: *mut c_int) {
-    unsafe {
-        if *v < 1 {
-            *v = 1
-        }
+fn check_lambda_value(v: &mut c_int) {
+    if *v < 1 {
+        *v = 1
     }
 }
 
@@ -286,8 +273,8 @@ fn quality_to_jpeg_compression(c: c_double, alpha: c_double) -> c_double {
     c.powf(expn)
 }
 
-fn segments_are_equivalent(s1: *mut VP8SegmentInfo, s2: *mut VP8SegmentInfo) -> c_int {
-    unsafe { (((*s1).quant == (*s2).quant) && ((*s1).fstrength == (*s2).fstrength)) as c_int }
+fn segments_are_equivalent(s1: &VP8SegmentInfo, s2: &VP8SegmentInfo) -> bool {
+    s1.quant == s2.quant && s1.fstrength == s2.fstrength
 }
 
 fn simplify_segments(enc: *mut VP8Encoder) {
@@ -297,19 +284,19 @@ fn simplify_segments(enc: *mut VP8Encoder) {
         // 'num_segments' is previously validated and <= NUM_MB_SEGMENTS, but an
         // explicit check is needed to avoid a spurious warning about 'i' exceeding
         // array bounds of 'dqm' with some compilers (noticed with gcc-4.9).
-        let num_segments = if (*enc).segment_hdr.num_segments < NUM_MB_SEGMENTS {
+        let num_segments = if (*enc).segment_hdr.num_segments < NUM_MB_SEGMENTS as c_int {
             (*enc).segment_hdr.num_segments
         } else {
-            NUM_MB_SEGMENTS
+            NUM_MB_SEGMENTS as c_int
         };
         let mut num_final_segments = 1;
         for s1 in 1..num_segments {
             // find similar segments
-            let segment1 = &mut (*enc).dqm[s1 as usize];
+            let segment1 = &(*enc).dqm[s1 as usize];
             let mut found = false;
             for s2 in 0..num_final_segments {
-                let segment2 = &mut (*enc).dqm[s2 as usize];
-                if segments_are_equivalent(segment1, segment2) != 0 {
+                let segment2 = &(*enc).dqm[s2 as usize];
+                if segments_are_equivalent(segment1, segment2) {
                     found = true;
                     map[s1 as usize] = s2;
                     break;
@@ -343,7 +330,7 @@ pub fn vp8_set_segment_params(enc: *mut VP8Encoder, quality: c_float) {
     unsafe {
         let num_segments = (*enc).segment_hdr.num_segments;
         let amp = SNS_TO_DQ * (*(*enc).config).sns_strength as c_double / 100. / 128.;
-        let qual = (quality / 100.) as c_double;
+        let qual = (quality as c_double) / 100.;
         let c_base = if (*(*enc).config).emulate_jpeg_size != 0 {
             quality_to_jpeg_compression(qual, (*enc).alpha as c_double / 255.)
         } else {
@@ -363,7 +350,7 @@ pub fn vp8_set_segment_params(enc: *mut VP8Encoder, quality: c_float) {
         (*enc).base_quant = (*enc).dqm[0].quant;
 
         // fill-in values for the unused segments (required by the syntax)
-        for i in num_segments..NUM_MB_SEGMENTS {
+        for i in num_segments..NUM_MB_SEGMENTS as c_int {
             (*enc).dqm[i as usize].quant = (*enc).base_quant;
         }
 
@@ -846,7 +833,9 @@ fn reconstruct_intra_16(
         let enc = (*it).enc;
         let ref_ = (*it).yuv_p.add(VP8I16ModeOffsets[mode as usize] as usize);
         let src = (*it).yuv_in.add(Y_OFF_ENC);
-        let dqm = &mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        // Keep as a raw pointer: callers hold a raw pointer to `(*enc).dqm` across
+        // this call, and forming a whole-struct `&mut` here would invalidate it.
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
         let mut tmp: [[i16; 16]; 16] = Default::default();
         let mut dc_tmp: [i16; 16] = Default::default();
 
@@ -903,7 +892,10 @@ fn reconstruct_intra_16(
         }
 
         // Transform back
-        VP8TransformWHT.expect("VP8TransformWHT must be set")(&mut dc_tmp[0], &mut tmp[0][0]);
+        (vp8_dec_dsp().transform_wht.expect("VP8TransformWHT must be set"))(
+            &mut dc_tmp[0],
+            &mut tmp[0][0],
+        );
         for n in (0..16).step_by(2) {
             VP8ITransform.expect("VP8ITransform must be set")(
                 ref_.add(VP8Scan[n] as usize),
@@ -927,7 +919,9 @@ fn reconstruct_intra_4(
     unsafe {
         let enc = (*it).enc;
         let ref_ = (*it).yuv_p.add(VP8I4ModeOffsets[mode as usize] as usize);
-        let dqm = &mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        // Keep as a raw pointer: callers hold a raw pointer to `(*enc).dqm` across
+        // this call, and forming a whole-struct `&mut` here would invalidate it.
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
         let mut tmp: [i16; 16] = Default::default();
 
         VP8FTransform.expect("VP8FTransform must be set")(src, ref_, &mut tmp[0]);
@@ -1131,49 +1125,33 @@ fn reconstruct_uv(
 // RD-opt decision. Reconstruct each modes, evalue distortion and bit-cost.
 // Pick the mode is lower RD-cost = Rate + lambda * Distortion.
 
-fn store_max_delta(dqm: *mut VP8SegmentInfo, dcs: *const i16) {
-    unsafe {
-        // We look at the first three AC coefficients to determine what is the average
-        // delta between each sub-4x4 block.
-        let v0 = (*dcs.add(1)).abs();
-        let v1 = (*dcs.add(2)).abs();
-        let v2 = (*dcs.add(4)).abs();
-        let mut max_v = if v1 > v0 { v1 } else { v0 };
-        max_v = if v2 > max_v { v2 } else { max_v };
-        if max_v as i32 > (*dqm).max_edge {
-            (*dqm).max_edge = max_v as i32
-        };
-    }
-}
-
-fn swap_mode_score(a: *mut *mut VP8ModeScore, b: *mut *mut VP8ModeScore) {
-    unsafe {
-        let tmp: *mut VP8ModeScore = *a;
-        *a = *b;
-        *b = tmp;
-    }
-}
-
-fn swap_ptr(a: *mut *mut u8, b: *mut *mut u8) {
-    unsafe {
-        let tmp: *mut u8 = *a;
-        *a = *b;
-        *b = tmp;
-    }
+fn store_max_delta(dqm: &mut VP8SegmentInfo, dcs: &[i16; 16]) {
+    // We look at the first three AC coefficients to determine what is the average
+    // delta between each sub-4x4 block.
+    let v0 = dcs[1].abs();
+    let v1 = dcs[2].abs();
+    let v2 = dcs[4].abs();
+    let mut max_v = if v1 > v0 { v1 } else { v0 };
+    max_v = if v2 > max_v { v2 } else { max_v };
+    if max_v as i32 > dqm.max_edge {
+        dqm.max_edge = max_v as i32
+    };
 }
 
 fn swap_out(it: *mut VP8EncIterator) {
     unsafe {
-        swap_ptr(&mut (*it).yuv_out, &mut (*it).yuv_out2);
+        mem::swap(&mut (*it).yuv_out, &mut (*it).yuv_out2);
     }
 }
 
 fn pick_best_intra_16(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
     const NUM_BLOCKS: c_int = 16;
     unsafe {
-        let dqm = &mut (*(*it).enc).dqm[(*(*it).mb).segment() as usize];
-        let lambda = dqm.lambda_i16;
-        let tlambda = dqm.tlambda;
+        // Keep as a raw pointer: helpers in this call stack access `(*enc).dqm`
+        // via `it`, so holding `&mut` across calls causes aliasing UB.
+        let dqm = &raw mut (*(*it).enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_i16;
+        let tlambda = (*dqm).tlambda;
         let src: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
         let mut rd_tmp = VP8ModeScore::default();
         let mut rd_cur: *mut VP8ModeScore = &mut rd_tmp;
@@ -1181,7 +1159,7 @@ fn pick_best_intra_16(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
         let mut flat = is_flat_source_16((*it).yuv_in.add(Y_OFF_ENC));
 
         (*rd).mode_i16 = -1;
-        for mode in 0..NUM_PRED_MODES {
+        for mode in 0..NUM_PRED_MODES as c_int {
             let tmp_dst: *mut u8 = (*it).yuv_out2.add(Y_OFF_ENC); // scratch buffer
             (*rd_cur).mode_i16 = mode;
 
@@ -1213,7 +1191,7 @@ fn pick_best_intra_16(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
             // Since we always examine Intra16 first, we can overwrite *rd directly.
             set_rd_score(lambda, rd_cur);
             if (mode == 0 || (*rd_cur).score < (*rd_best).score) {
-                swap_mode_score(&mut rd_cur, &mut rd_best);
+                mem::swap(&mut rd_cur, &mut rd_best);
                 swap_out(it);
             }
         }
@@ -1227,7 +1205,7 @@ fn pick_best_intra_16(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
         // distortion, record max delta so we can later adjust the minimal filtering
         // strength needed to smooth these blocks out.
         if ((*rd).nz & 0x100ffff) == 0x1000000 && (*rd).d > (*dqm).min_disto as i64 {
-            store_max_delta(dqm, &(*rd).y_dc_levels[0]);
+            store_max_delta(&mut *dqm, &(*rd).y_dc_levels);
         }
     }
 }
@@ -1257,7 +1235,9 @@ fn get_cost_mode_i4(it: *mut VP8EncIterator, modes: *const u8) -> *const u16 {
 fn pick_best_intra_4(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) -> c_int {
     unsafe {
         let enc = (*it).enc;
-        let dqm = &mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        // Keep as a raw pointer: helpers in this call stack access `(*enc).dqm`
+        // via `it`, so holding `&mut` across calls causes aliasing UB.
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
         let lambda = (*dqm).lambda_i4;
         let tlambda = (*dqm).tlambda;
         let src0: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
@@ -1284,7 +1264,7 @@ fn pick_best_intra_4(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) -> c_int {
 
             init_score(&mut rd_i4);
             make_intra_4_preds(it);
-            for mode in 0..NUM_BMODES {
+            for mode in 0..NUM_BMODES as c_int {
                 let mut rd_tmp = VP8ModeScore::default();
                 let mut tmp_levels: [i16; 16] = Default::default();
 
@@ -1325,7 +1305,7 @@ fn pick_best_intra_4(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) -> c_int {
                 if best_mode < 0 || rd_tmp.score < rd_i4.score {
                     copy_score(&mut rd_i4, &rd_tmp);
                     best_mode = mode;
-                    swap_ptr(&mut tmp_dst, &mut best_block);
+                    mem::swap(&mut tmp_dst, &mut best_block);
                     libc::memcpy(
                         ptr::from_mut(&mut rd_best.y_ac_levels[(*it).i4 as usize][0]).cast(),
                         ptr::from_mut(&mut tmp_levels[0]).cast(),
@@ -1386,7 +1366,7 @@ fn pick_best_uv(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
 
         (*rd).mode_uv = -1;
         init_score(&mut rd_best);
-        for mode in 0..NUM_PRED_MODES {
+        for mode in 0..NUM_PRED_MODES as c_int {
             let mut rd_uv = VP8ModeScore::default();
 
             // Reconstruct
@@ -1417,7 +1397,7 @@ fn pick_best_uv(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
                         size_of::<[[i8; 3]; 2]>(),
                     );
                 }
-                swap_ptr(&mut dst, &mut tmp_dst);
+                mem::swap(&mut dst, &mut tmp_dst);
             }
         }
         vp8_set_intra_uv_mode(it, (*rd).mode_uv);
@@ -1501,7 +1481,7 @@ fn refine_using_distortion(
             // First, evaluate Intra16 distortion
             let mut best_mode = -1;
             let src: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
-            for mode in 0..NUM_PRED_MODES {
+            for mode in 0..NUM_PRED_MODES as c_int {
                 let ref_: *mut u8 = (*it).yuv_p.add(VP8I16ModeOffsets[mode as usize] as usize);
                 let score = VP8SSE16x16.expect("VP8SSE16x16 must be set")(src, ref_) as ScoreT
                     * RD_DISTO_MULT as ScoreT
@@ -1540,7 +1520,7 @@ fn refine_using_distortion(
                 let mode_costs: *const u16 = get_cost_mode_i4(it, &(*rd).modes_i4[0]);
 
                 make_intra_4_preds(it);
-                for mode in 0..NUM_BMODES {
+                for mode in 0..NUM_BMODES as c_int {
                     let ref_: *mut u8 = (*it).yuv_p.add(VP8I4ModeOffsets[mode as usize] as usize);
                     let score = VP8SSE4x4.expect("VP8SSE4x4 must be set")(src, ref_) as ScoreT
                         * RD_DISTO_MULT as ScoreT
@@ -1589,7 +1569,7 @@ fn refine_using_distortion(
             let mut best_mode = -1;
             let mut best_uv_score: ScoreT = MAX_COST;
             let src: *mut u8 = (*it).yuv_in.add(U_OFF_ENC);
-            for mode in 0..NUM_PRED_MODES {
+            for mode in 0..NUM_PRED_MODES as c_int {
                 let ref_: *mut u8 = (*it).yuv_p.add(VP8UVModeOffsets[mode as usize] as usize);
                 let score: ScoreT = (VP8SSE16x8.expect("VP8SSE16x8 must be set")(src, ref_)
                     * RD_DISTO_MULT
@@ -1809,7 +1789,6 @@ mod tests {
                 lambda_i4: 54,
                 lambda_uv: 108,
                 lambda_mode: 18,
-                lambda_trellis: 0,
                 tlambda: 1,
                 lambda_trellis_i16: 1369,
                 lambda_trellis_i4: 2016,
@@ -1884,7 +1863,6 @@ mod tests {
                 lambda_i4: 1785,
                 lambda_uv: 3544,
                 lambda_mode: 595,
-                lambda_trellis: 0,
                 tlambda: 1,
                 lambda_trellis_i16: 46656,
                 lambda_trellis_i4: 66654,
@@ -1941,7 +1919,6 @@ mod tests {
                 lambda_i4: 93,
                 lambda_uv: 186,
                 lambda_mode: 31,
-                lambda_trellis: 0,
                 tlambda: 1,
                 lambda_trellis_i16: 2450,
                 lambda_trellis_i4: 3472,
@@ -2016,7 +1993,6 @@ mod tests {
                 lambda_i4: 1785,
                 lambda_uv: 3544,
                 lambda_mode: 595,
-                lambda_trellis: 0,
                 tlambda: 1,
                 lambda_trellis_i16: 46656,
                 lambda_trellis_i4: 66654,
@@ -2074,7 +2050,6 @@ mod tests {
                 lambda_i4: 54,
                 lambda_uv: 108,
                 lambda_mode: 18,
-                lambda_trellis: 0,
                 tlambda: 63,
                 lambda_trellis_i16: 1369,
                 lambda_trellis_i4: 2016,
@@ -2149,7 +2124,6 @@ mod tests {
                 lambda_i4: 1785,
                 lambda_uv: 3544,
                 lambda_mode: 595,
-                lambda_trellis: 0,
                 tlambda: 362,
                 lambda_trellis_i16: 46656,
                 lambda_trellis_i4: 66654,
@@ -2206,7 +2180,6 @@ mod tests {
                 lambda_i4: 93,
                 lambda_uv: 186,
                 lambda_mode: 31,
-                lambda_trellis: 0,
                 tlambda: 82,
                 lambda_trellis_i16: 2450,
                 lambda_trellis_i4: 3472,
@@ -2281,7 +2254,6 @@ mod tests {
                 lambda_i4: 1785,
                 lambda_uv: 3544,
                 lambda_mode: 595,
-                lambda_trellis: 0,
                 tlambda: 362,
                 lambda_trellis_i16: 46656,
                 lambda_trellis_i4: 66654,
@@ -2469,7 +2441,7 @@ mod tests {
         let mut s1 = VP8SegmentInfo::default();
         // Mostly random numbers, the important thing is no field is 0, to be different than the
         // default on every dimension.
-        let mut s2 = VP8SegmentInfo {
+        let s2 = VP8SegmentInfo {
             y1: VP8Matrix {
                 q: [40, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48],
                 iq: [
@@ -2519,7 +2491,6 @@ mod tests {
             lambda_i4: 54,
             lambda_uv: 108,
             lambda_mode: 18,
-            lambda_trellis: 1,
             tlambda: 1,
             lambda_trellis_i16: 1369,
             lambda_trellis_i4: 2016,
@@ -2527,16 +2498,16 @@ mod tests {
             i4_penalty: 2304000,
         };
 
-        verify_eq!(segments_are_equivalent(&mut s1, &mut s2), 0)?;
+        verify_false!(segments_are_equivalent(&s1, &s2))?;
         s1.quant = 44;
         // equal quants, but different fstrengths
-        verify_eq!(segments_are_equivalent(&mut s1, &mut s2), 0)?;
+        verify_false!(segments_are_equivalent(&s1, &s2))?;
         s1.fstrength = 3;
         // equal quants and fstrengths
-        verify_eq!(segments_are_equivalent(&mut s1, &mut s2), 1)?;
+        verify_true!(segments_are_equivalent(&s1, &s2))?;
         // equal fstrengths, but different quants
         s1.quant = 43;
-        verify_eq!(segments_are_equivalent(&mut s1, &mut s2), 0)?;
+        verify_false!(segments_are_equivalent(&s1, &s2))?;
 
         Ok(())
     }
@@ -2781,6 +2752,24 @@ mod tests {
                 want_filter_level: 63,
                 want_num_segments: 4,
                 want_tlambdas: vec![1, 1, 1, 1],
+            },
+            // Boundary quality where f32 division (quality / 100.) yielded quant=2 instead of
+            // C's f64-division quant=3.
+            TestCase {
+                name: "quality=96.539734 sns_strength=0 emulate_jpeg_size=false".to_string(),
+                quality: 96.539734f32,
+                sns_strength: 0,
+                emulate_jpeg_size: 0,
+                want_base_quant: 3,
+                want_quants: vec![3, 3, 3, 3],
+                want_dq_y1_dc: 0,
+                want_dq_y2_ac: 0,
+                want_dq_y2_dc: 0,
+                want_dq_uv_ac: 0,
+                want_dq_uv_dc: 0,
+                want_filter_level: 4,
+                want_num_segments: 1,
+                want_tlambdas: vec![1, 0, 0, 0],
             },
         ];
         for test in cases {

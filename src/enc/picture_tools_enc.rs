@@ -10,6 +10,7 @@
 use crate::dsp::{
     vp8_rgb_to_u, vp8_rgb_to_v, vp8_rgb_to_y, WebPAlphaReplace, WebPInitAlphaProcessing, YUV_HALF,
 };
+use crate::enc::picture_enc::webp_validate_allocated_picture;
 use crate::webp::encode::{WebPEncCSP, WebPPicture};
 use libc::{c_int, c_void, memset};
 
@@ -102,6 +103,9 @@ pub unsafe extern "C" fn WebPReplaceTransparentPixels(pic: *mut WebPPicture, mut
     if !pic.is_null() && unsafe { (*pic).use_argb != 0 } {
         let mut y = unsafe { (*pic).height };
         let mut argb = unsafe { (*pic).argb };
+        if unsafe { webp_validate_allocated_picture(pic) } == 0 {
+            return;
+        }
         color &= 0xffffff; // force alpha=0
         unsafe {
             WebPInitAlphaProcessing();
@@ -121,7 +125,7 @@ pub unsafe extern "C" fn WebPReplaceTransparentPixels(pic: *mut WebPPicture, mut
 /// to help compressibility (no guarantee, though).
 #[unsafe(export_name = prefix!(WebPCleanupTransparentArea))]
 pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
-    if pic.is_null() {
+    if unsafe { webp_validate_allocated_picture(pic) } == 0 {
         return;
     }
     let pic = unsafe { &mut *pic };
@@ -134,22 +138,16 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
         for y in 0..h {
             let mut need_reset = true;
             for x in 0..w {
-                let off = (y * pic.argb_stride + x) * SIZE;
-                if unsafe {
-                    is_transparent_argb_area(pic.argb.offset(off as isize), pic.argb_stride, SIZE)
-                } != 0
+                let off = (y as isize * pic.argb_stride as isize + x as isize) * SIZE as isize;
+                if unsafe { is_transparent_argb_area(pic.argb.offset(off), pic.argb_stride, SIZE) }
+                    != 0
                 {
                     if need_reset {
-                        argb_value = unsafe { *pic.argb.offset(off as isize) };
+                        argb_value = unsafe { *pic.argb.offset(off) };
                         need_reset = false;
                     }
                     unsafe {
-                        flatten_argb(
-                            pic.argb.offset(off as isize),
-                            argb_value,
-                            pic.argb_stride,
-                            SIZE,
-                        );
+                        flatten_argb(pic.argb.offset(off), argb_value, pic.argb_stride, SIZE);
                     }
                 } else {
                     need_reset = true;
@@ -167,7 +165,7 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
         let mut v_ptr = pic.v;
         let mut a_ptr = pic.a;
         let mut values = [0 as c_int; 3];
-        if a_ptr.is_null() || y_ptr.is_null() || u_ptr.is_null() || v_ptr.is_null() {
+        if a_ptr.is_null() {
             return;
         }
         let mut y = 0;
@@ -284,7 +282,7 @@ pub unsafe extern "C" fn WebPBlendAlpha(picture: *mut WebPPicture, background_rg
     let red = ((background_rgb >> 16) & 0xff) as c_int;
     let green = ((background_rgb >> 8) & 0xff) as c_int;
     let blue = ((background_rgb >> 0) & 0xff) as c_int;
-    if picture.is_null() {
+    if unsafe { webp_validate_allocated_picture(picture) } == 0 {
         return;
     }
     let picture = unsafe { &mut *picture };
@@ -300,7 +298,7 @@ pub unsafe extern "C" fn WebPBlendAlpha(picture: *mut WebPPicture, background_rg
         let mut u_ptr = picture.u;
         let mut v_ptr = picture.v;
         let mut a_ptr = picture.a;
-        if has_alpha == 0 || a_ptr.is_null() {
+        if has_alpha == 0 {
             return; // nothing to do
         }
         for y in 0..picture.height {

@@ -4,6 +4,20 @@
 // license that can be found in the LICENSE file or at
 // https://developers.google.com/open-source/licenses/bsd
 
+#[cfg(feature = "capi_prefix")]
+macro_rules! prefix {
+    ($name:expr) => {
+        concat!("R_", stringify!($name))
+    };
+}
+
+#[cfg(not(feature = "capi_prefix"))]
+macro_rules! prefix {
+    ($name:expr) => {
+        stringify!($name)
+    };
+}
+
 pub mod image_dec;
 pub mod image_enc;
 pub mod imageio_util;

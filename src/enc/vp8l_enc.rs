@@ -142,28 +142,53 @@ fn hash_pix(pix: u32) -> u8 {
     ((((pix as u64 + (pix as u64 >> 19)) * 0x39c5fba7u64) & 0xffffffffu64) >> 24) as u8
 }
 
-fn analyze_entropy(
+/// Sets *red_and_blue_always_zero to 1 if the red and blue components are always
+/// zero in the input image.
+/// Sets *red_and_blue_transformed_always_zero to 1 if the red and blue
+/// components are always zero after applying the best transform
+/// (*min_entropy_ix).
+///
+/// # Safety
+///
+/// When `!(use_palette && palette_size <= 16)`, `argb` must point to `height`
+/// rows of at least `width` readable `u32`s spaced `argb_stride` apart (and
+/// `argb[0]` must be valid). When `use_palette && palette_size <= 16`,
+/// `palette_sorted` must contain at least `palette_size` entries.
+#[must_use]
+unsafe fn analyze_entropy(
     argb: *const u32,
     width: c_int,
     height: c_int,
     argb_stride: c_int,
     use_palette: bool,
     palette_size: c_int,
+    palette_sorted: &[u32],
     transform_bits: c_int,
     min_entropy_ix: &mut EntropyIx,
     red_and_blue_always_zero: &mut c_int,
+    red_and_blue_transformed_always_zero: &mut c_int,
 ) -> bool {
     if use_palette && palette_size <= 16 {
         // In the case of small palettes, we pack 2, 4 or 8 pixels together. In
         // practice, small palettes are better than any other transform.
         *min_entropy_ix = EntropyIx::Palette;
         *red_and_blue_always_zero = 1;
+        for i in 0..palette_size {
+            if (palette_sorted[i as usize] & 0x00ff00ff) != 0 {
+                *red_and_blue_always_zero = 0;
+                break;
+            }
+        }
+        *red_and_blue_transformed_always_zero = 1;
         return true;
     }
 
     let histo = webp_safe_calloc(1, size_of::<Histograms>()) as *mut Histograms;
-    if !histo.is_null() {
-        unsafe {
+    if histo.is_null() {
+        return false;
+    }
+    unsafe {
+        {
             let mut prev_row: *const u32 = ptr::null();
             let mut curr_row = argb;
             let mut pix_prev = *argb.offset(0); // Skip the first pixel.
@@ -210,7 +235,8 @@ fn analyze_entropy(
                 prev_row = curr_row;
                 curr_row = curr_row.offset(argb_stride as isize);
             }
-
+        }
+        {
             let mut entropy_comp = [0u64; HistoIx::HistoTotal as usize];
             let mut entropy = [0u64; EntropyIx::NumEntropyIx as usize];
             let last_mode_to_analyze =
@@ -226,9 +252,9 @@ fn analyze_entropy(
             (*histo).category[HistoIx::HistoBluePred as usize][0] += 1;
             (*histo).category[HistoIx::HistoAlphaPred as usize][0] += 1;
 
-            for j in 0..HistoIx::HistoTotal as usize {
-                entropy_comp[j] =
-                    vp8l_bits_entropy((*histo).category[j].as_ptr(), NUM_BUCKETS as c_int) as u64;
+            for i in 0..HistoIx::HistoTotal as usize {
+                entropy_comp[i] =
+                    vp8l_bits_entropy((*histo).category[i].as_ptr(), NUM_BUCKETS as c_int) as u64;
             }
             entropy[EntropyIx::Direct as usize] = entropy_comp[HistoIx::HistoAlpha as usize]
                 + entropy_comp[HistoIx::HistoRed as usize]
@@ -270,41 +296,52 @@ fn analyze_entropy(
                 (palette_size as u64 * 8) << LOG_2_PRECISION_BITS;
 
             *min_entropy_ix = EntropyIx::Direct;
-            for k in (EntropyIx::Direct as u8 + 1)..=(last_mode_to_analyze as u8) {
-                if entropy[*min_entropy_ix as usize] > entropy[k as usize] {
-                    *min_entropy_ix = EntropyIx::try_from(k).expect("Invalid entropy index");
+            for i in (EntropyIx::Direct as u8 + 1)..=(last_mode_to_analyze as u8) {
+                if entropy[*min_entropy_ix as usize] > entropy[i as usize] {
+                    *min_entropy_ix = EntropyIx::try_from(i).expect("Invalid entropy index");
                 }
             }
             debug_assert!(*min_entropy_ix as c_int <= last_mode_to_analyze as c_int);
-            *red_and_blue_always_zero = 1;
-            // Let's check if the histogram of the chosen entropy mode has
-            // non-zero red and blue values. If all are zero, we can later skip
-            // the cross color optimization.
+        }
+        // Every skipped pixel above equals an earlier pixel (pix_prev or
+        // prev_row[x]), so argb[0] together with kHistoRed and kHistoBlue cover
+        // all distinct colors in the image.
+        *red_and_blue_always_zero = ((*argb.offset(0) & 0x00ff00ff) == 0) as c_int;
+        let mut i = 1;
+        while *red_and_blue_always_zero != 0 && i < NUM_BUCKETS {
+            if ((*histo).category[HistoIx::HistoRed as usize][i]
+                | (*histo).category[HistoIx::HistoBlue as usize][i])
+                != 0
             {
-                const HISTO_PAIRS: [[HistoIx; 2]; 5] = [
-                    [HistoIx::HistoRed, HistoIx::HistoBlue],
-                    [HistoIx::HistoRedPred, HistoIx::HistoBluePred],
-                    [HistoIx::HistoRedSubGreen, HistoIx::HistoBlueSubGreen],
-                    [HistoIx::HistoRedPredSubGreen, HistoIx::HistoBluePredSubGreen],
-                    [HistoIx::HistoRed, HistoIx::HistoBlue],
-                ];
-                let red_histo =
-                    &(*histo).category[HISTO_PAIRS[*min_entropy_ix as usize][0] as usize];
-                let blue_histo =
-                    &(*histo).category[HISTO_PAIRS[*min_entropy_ix as usize][1] as usize];
-                for i in 1..NUM_BUCKETS {
-                    if (red_histo[i] | blue_histo[i]) != 0 {
-                        *red_and_blue_always_zero = 0;
-                        break;
-                    }
+                *red_and_blue_always_zero = 0;
+                break;
+            }
+            i += 1;
+        }
+        // Let's check if the histogram of the chosen entropy mode has
+        // non-zero red and blue values. If all are zero, we can later skip
+        // the cross color optimization.
+        {
+            const HISTO_PAIRS: [[HistoIx; 2]; 5] = [
+                [HistoIx::HistoRed, HistoIx::HistoBlue],
+                [HistoIx::HistoRedPred, HistoIx::HistoBluePred],
+                [HistoIx::HistoRedSubGreen, HistoIx::HistoBlueSubGreen],
+                [HistoIx::HistoRedPredSubGreen, HistoIx::HistoBluePredSubGreen],
+                [HistoIx::HistoRed, HistoIx::HistoBlue],
+            ];
+            let red_histo = &(*histo).category[HISTO_PAIRS[*min_entropy_ix as usize][0] as usize];
+            let blue_histo = &(*histo).category[HISTO_PAIRS[*min_entropy_ix as usize][1] as usize];
+            *red_and_blue_transformed_always_zero = 1;
+            for i in 1..NUM_BUCKETS {
+                if (red_histo[i] | blue_histo[i]) != 0 {
+                    *red_and_blue_transformed_always_zero = 0;
+                    break;
                 }
             }
         }
         webp_safe_free(histo as *mut c_void);
-        true
-    } else {
-        false
     }
+    true
 }
 
 /// Clamp histogram and transform bits.
@@ -340,7 +377,14 @@ fn clamp_bits(
 fn get_histo_bits(method: c_int, use_palette: bool, width: c_int, height: c_int) -> c_int {
     // Make tile size a function of encoding method (Range: 0 to 6).
     let histo_bits = (if use_palette { 9 } else { 7 }) - method;
-    clamp_bits(width, height, histo_bits, MIN_HUFFMAN_BITS, MAX_HUFFMAN_BITS, MAX_HUFF_IMAGE_SIZE)
+    clamp_bits(
+        width,
+        height,
+        histo_bits,
+        MIN_HUFFMAN_BITS,
+        MAX_HUFFMAN_BITS,
+        MAX_HUFF_IMAGE_SIZE as c_int,
+    )
 }
 
 fn get_transform_bits(method: c_int, histo_bits: c_int) -> c_int {
@@ -378,11 +422,52 @@ struct CrunchConfig {
 const CRUNCH_CONFIGS_MAX: usize =
     (EntropyIx::NumEntropyIx as usize) + 2 * PaletteSorting::PaletteSortingNum as usize;
 
+/// Palette size above which the spatial-sort trial pays off for itself,
+/// regardless of AnalyzeEntropy()'s guess.
+const MIN_PALETTE_SIZE_FOR_SPATIAL_SORT: c_int = 225;
+
+/// Appends one crunch_config per PaletteSorting method compatible with
+/// entropy_idx.
+/// * MinLA refinements: kPaletteAndSpatial only (they need a predictor).
+/// * kModifiedZeng: optional (win is small, <~3% of images). Reserved for -z 9.
+fn add_palette_sorting_configs(
+    entropy_idx: EntropyIx,
+    include_modified_zeng: bool,
+    crunch_configs: &mut [CrunchConfig; CRUNCH_CONFIGS_MAX],
+    crunch_configs_size: &mut c_int,
+) {
+    for sorting_method in 0..(PaletteSorting::PaletteSortingNum as u8) {
+        let typed_sorting_method =
+            PaletteSorting::try_from(sorting_method).expect("Invalid PaletteSorting index");
+        // TODO(vrabaud) kSortedDefault should be tested. It is omitted for now
+        // for backward compatibility.
+        if typed_sorting_method == PaletteSorting::UnusedPalette
+            || typed_sorting_method == PaletteSorting::SortedDefault
+        {
+            continue;
+        }
+        if typed_sorting_method == PaletteSorting::ModifiedZeng && !include_modified_zeng {
+            continue;
+        }
+        if (typed_sorting_method == PaletteSorting::MinLAFromZeng
+            || typed_sorting_method == PaletteSorting::MinLAFromDelta)
+            && entropy_idx != EntropyIx::PaletteAndSpatial
+        {
+            continue;
+        }
+        debug_assert!((*crunch_configs_size as usize) < CRUNCH_CONFIGS_MAX);
+        crunch_configs[*crunch_configs_size as usize].entropy_idx = entropy_idx as c_int;
+        crunch_configs[*crunch_configs_size as usize].palette_sorting_type = typed_sorting_method;
+        *crunch_configs_size += 1;
+    }
+}
+
+#[must_use]
 fn encoder_analyze(
     enc: &mut VP8LEncoder,
     crunch_configs: &mut [CrunchConfig; CRUNCH_CONFIGS_MAX],
     crunch_configs_size: &mut c_int,
-    red_and_blue_always_zero: &mut c_int,
+    red_and_blue_transformed_always_zero: &mut c_int,
 ) -> bool {
     let pic = unsafe { &*enc.pic };
     let width = pic.width;
@@ -420,17 +505,22 @@ fn encoder_analyze(
         *crunch_configs_size = 1;
     } else {
         let mut min_entropy_ix = EntropyIx::Direct;
-        if !analyze_entropy(
-            pic.argb,
-            width,
-            height,
-            pic.argb_stride,
-            use_palette,
-            enc.palette_size,
-            transform_bits,
-            &mut min_entropy_ix,
-            red_and_blue_always_zero,
-        ) {
+        let mut red_and_blue_always_zero = 0;
+        if !unsafe {
+            analyze_entropy(
+                pic.argb,
+                width,
+                height,
+                pic.argb_stride,
+                use_palette,
+                enc.palette_size,
+                &enc.palette_sorted,
+                transform_bits,
+                &mut min_entropy_ix,
+                &mut red_and_blue_always_zero,
+                red_and_blue_transformed_always_zero,
+            )
+        } {
             return false;
         }
         if method == 6 && config.quality == 100.0 {
@@ -438,6 +528,13 @@ fn encoder_analyze(
             // Go brute force on all transforms.
             *crunch_configs_size = 0;
             for i in 0..EntropyIx::NumEntropyIx as c_int {
+                // Subtracting green when red and blue are already always 0 only
+                // duplicates the negated green channel into red and blue.
+                if (i == EntropyIx::SubGreen as c_int || i == EntropyIx::SpatialSubGreen as c_int)
+                    && red_and_blue_always_zero != 0
+                {
+                    continue;
+                }
                 // We can only apply kPalette or kPaletteAndSpatial if we can indeed use
                 // a palette.
                 if (i != EntropyIx::Palette as c_int && i != EntropyIx::PaletteAndSpatial as c_int)
@@ -448,21 +545,12 @@ fn encoder_analyze(
                         && (i == EntropyIx::Palette as c_int
                             || i == EntropyIx::PaletteAndSpatial as c_int)
                     {
-                        for sorting_method in 0..(PaletteSorting::PaletteSortingNum as u8) {
-                            let typed_sorting_method = PaletteSorting::try_from(sorting_method)
-                                .expect("Invalid PaletteSorting index");
-                            // TODO(vrabaud) kSortedDefault should be tested. It is omitted
-                            // for now for backward compatibility.
-                            if typed_sorting_method == PaletteSorting::UnusedPalette
-                                || typed_sorting_method == PaletteSorting::SortedDefault
-                            {
-                                continue;
-                            }
-                            crunch_configs[*crunch_configs_size as usize].entropy_idx = i;
-                            crunch_configs[*crunch_configs_size as usize].palette_sorting_type =
-                                typed_sorting_method;
-                            *crunch_configs_size += 1;
-                        }
+                        add_palette_sorting_configs(
+                            EntropyIx::try_from(i as u8).expect("Invalid EntropyIx"),
+                            /* include_modified_zeng= */ true,
+                            crunch_configs,
+                            crunch_configs_size,
+                        );
                     } else {
                         crunch_configs[*crunch_configs_size as usize].entropy_idx = i;
                         crunch_configs[*crunch_configs_size as usize].palette_sorting_type =
@@ -480,14 +568,21 @@ fn encoder_analyze(
             } else {
                 PaletteSorting::UnusedPalette
             };
-            if config.quality >= 75.0 && method == 5 {
-                // Test with and without color cache.
-                do_no_cache = true;
-                // If we have a palette, also check in combination with spatial.
-                if min_entropy_ix == EntropyIx::Palette {
-                    *crunch_configs_size = 2;
-                    crunch_configs[1].entropy_idx = EntropyIx::PaletteAndSpatial as c_int;
-                    crunch_configs[1].palette_sorting_type = PaletteSorting::MinimizeDelta;
+            if method >= 4 && config.quality >= 50.0 {
+                if method == 5 {
+                    // Test with and without color cache.
+                    do_no_cache = true;
+                }
+                if use_palette
+                    && (min_entropy_ix == EntropyIx::Palette
+                        || enc.palette_size >= MIN_PALETTE_SIZE_FOR_SPATIAL_SORT)
+                {
+                    add_palette_sorting_configs(
+                        EntropyIx::PaletteAndSpatial,
+                        /* include_modified_zeng= */ false,
+                        crunch_configs,
+                        crunch_configs_size,
+                    );
                 }
             }
         }
@@ -511,6 +606,7 @@ fn encoder_analyze(
     true
 }
 
+#[must_use]
 fn encoder_init(enc: &mut VP8LEncoder) -> bool {
     let pic = unsafe { &*enc.pic };
     let width = pic.width;
@@ -531,6 +627,7 @@ fn encoder_init(enc: &mut VP8LEncoder) -> bool {
 }
 
 /// Returns false in case of memory error.
+#[must_use]
 fn get_huff_bit_lengths_and_codes(
     histogram_image: &VP8LHistogramSet,
     huffman_codes: &mut [HuffmanTreeCode],
@@ -696,25 +793,30 @@ fn clear_huffman_tree_if_only_one_symbol(huffman_code: &mut HuffmanTreeCode) {
     }
 }
 
-fn store_huffman_tree_to_bit_mask(
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call, `bw`'s internal buffer pointers
+/// satisfy `bw.buf <= bw.cur <= bw.end` within a single live writable allocation created by
+/// `webp_safe_malloc`, `bw.cur` is aligned for `Vp8lWtype` whenever a flush can occur, and
+/// `bw.used >= 0`.
+unsafe fn store_huffman_tree_to_bit_mask(
     bw: &mut VP8LBitWriter,
-    tokens: *const HuffmanTreeToken,
-    num_tokens: c_int,
-    huffman_code: &HuffmanTreeCode,
+    tokens: &[HuffmanTreeToken],
+    codes: &[u16; CODE_LENGTH_CODES],
+    code_lengths: &[u8; CODE_LENGTH_CODES],
 ) {
-    for i in 0..num_tokens {
+    for token in tokens {
+        let ix = token.code as usize;
+        let extra_bits = token.extra_bits as u32;
+        // SAFETY: `bw: &mut VP8LBitWriter` is non-null, aligned, and exclusively accessible, and
+        // its internal buffer/cursor/`used` invariants hold per `# Safety`. Each `vp8l_put_bits`
+        // call preserves those invariants for the subsequent call and loop iterations.
         unsafe {
-            let ix = (*tokens.offset(i as isize)).code;
-            let extra_bits = (*tokens.offset(i as isize)).extra_bits;
-            vp8l_put_bits(
-                bw,
-                *huffman_code.codes.offset(ix as isize) as u32,
-                *huffman_code.code_lengths.offset(ix as isize) as c_int,
-            );
+            vp8l_put_bits(bw, codes[ix] as u32, code_lengths[ix] as c_int);
             match ix {
-                16 => vp8l_put_bits(bw, extra_bits as u32, 2),
-                17 => vp8l_put_bits(bw, extra_bits as u32, 3),
-                18 => vp8l_put_bits(bw, extra_bits as u32, 7),
+                16 => vp8l_put_bits(bw, extra_bits, 2),
+                17 => vp8l_put_bits(bw, extra_bits, 3),
+                18 => vp8l_put_bits(bw, extra_bits, 7),
                 _ => {}
             }
         }
@@ -722,7 +824,19 @@ fn store_huffman_tree_to_bit_mask(
 }
 
 /// 'huff_tree' and 'tokens' are pre-alloacated buffers.
-fn store_full_huffman_code(
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `bw` satisfies `store_huffman_tree_to_bit_mask`'s `# Safety` invariants.
+/// - `huff_tree` is non-null and valid for reads/writes by `vp8l_create_huffman_tree`.
+/// - `tree.num_symbols >= 0` with `(tree.num_symbols as usize) * size_of::<HuffmanTreeToken>()
+///   <= isize::MAX as usize`, and `tree.code_lengths` is valid for reads of `tree.num_symbols`
+///   initialized `u8` entries.
+/// - `tokens` is non-null, aligned for `HuffmanTreeToken`, valid for reads and writes of
+///   `tree.num_symbols` `HuffmanTreeToken` entries within a single live allocation, disjoint
+///   from `bw`, `huff_tree`, and `tree`, and not mutated through any alias.
+unsafe fn store_full_huffman_code(
     bw: &mut VP8LBitWriter,
     huff_tree: *mut HuffmanTree,
     tokens: *mut HuffmanTreeToken,
@@ -795,7 +909,28 @@ fn store_full_huffman_code(
                 }
             }
         }
-        store_huffman_tree_to_bit_mask(bw, tokens, length, &huffman_code);
+        if length > 0 {
+            // SAFETY:
+            // - `std::slice::from_raw_parts`: `length > 0` ensures non-negative `length as usize`,
+            //   and `vp8l_create_compressed_huffman_tree` wrote `num_tokens <= max_tokens`
+            //   (`tree.num_symbols`) initialized `HuffmanTreeToken` entries into `tokens` (with
+            //   `length <= num_tokens`). By `# Safety`, `tokens` is non-null, aligned, readable
+            //   within a single live allocation of `<= isize::MAX` bytes, and unmutated while
+            //   `token_slice` is borrowed (the borrow ends when `store_huffman_tree_to_bit_mask`
+            //   returns).
+            // - `store_huffman_tree_to_bit_mask`: `bw` satisfies its `# Safety` invariants from
+            //   this function's `# Safety` contract, preserved by the earlier `vp8l_put_bits`
+            //   calls in this function.
+            unsafe {
+                let token_slice = std::slice::from_raw_parts(tokens, length as usize);
+                store_huffman_tree_to_bit_mask(
+                    bw,
+                    token_slice,
+                    &code_length_bitdepth_symbols,
+                    &code_length_bitdepth,
+                );
+            }
+        }
     }
 }
 
@@ -870,6 +1005,7 @@ fn write_huffman_code_with_extra_bits(
     };
 }
 
+#[must_use]
 fn store_image_to_bit_mask(
     bw: &mut VP8LBitWriter,
     width: c_int,
@@ -948,6 +1084,7 @@ fn store_image_to_bit_mask(
 
 /// Special case of EncodeImageInternal() for cache-bits=0, histo_bits=31.
 /// pic and percent are for progress.
+#[must_use]
 unsafe fn encode_image_no_huffman(
     bw: &mut VP8LBitWriter,
     argb: *const u32,
@@ -1097,6 +1234,7 @@ unsafe fn encode_image_no_huffman(
 }
 
 /// pic and percent are for progress.
+#[must_use]
 unsafe fn encode_image_internal(
     bw: &mut VP8LBitWriter,
     argb: *const u32,
@@ -1600,6 +1738,7 @@ fn apply_subtract_green(
     };
 }
 
+#[must_use]
 fn apply_predict_filter(
     enc: &mut VP8LEncoder,
     width: c_int,
@@ -1679,6 +1818,7 @@ fn apply_predict_filter(
     }
 }
 
+#[must_use]
 fn apply_cross_color_filter(
     enc: &mut VP8LEncoder,
     width: c_int,
@@ -1736,6 +1876,7 @@ fn apply_cross_color_filter(
 
 // -----------------------------------------------------------------------------
 
+#[must_use]
 fn write_riff_header(pic: &WebPPicture, riff_size: size_t, vp8l_size: size_t) -> bool {
     let mut riff: [u8; RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE + VP8L_SIGNATURE_SIZE] = [
         b'R',
@@ -1767,6 +1908,7 @@ fn write_riff_header(pic: &WebPPicture, riff_size: size_t, vp8l_size: size_t) ->
     unsafe { pic.writer.expect("writer must be set")(riff.as_ptr(), size_of_val(&riff), pic) != 0 }
 }
 
+#[must_use]
 fn write_image_size(pic: &WebPPicture, bw: &mut VP8LBitWriter) -> bool {
     let width = pic.width - 1;
     let height = pic.height - 1;
@@ -1779,6 +1921,7 @@ fn write_image_size(pic: &WebPPicture, bw: &mut VP8LBitWriter) -> bool {
     bw.error == 0
 }
 
+#[must_use]
 fn write_real_alpha_and_version(bw: &mut VP8LBitWriter, has_alpha: c_int) -> bool {
     unsafe {
         vp8l_put_bits(bw, has_alpha as u32, 1);
@@ -1787,6 +1930,7 @@ fn write_real_alpha_and_version(bw: &mut VP8LBitWriter, has_alpha: c_int) -> boo
     bw.error == 0
 }
 
+#[must_use]
 fn write_image(pic: &WebPPicture, bw: &mut VP8LBitWriter, coded_size: &mut size_t) -> bool {
     let webpll_data = unsafe { vp8l_bit_writer_finish(bw) };
     let webpll_size = unsafe { vp8l_bit_writer_num_bytes(bw) };
@@ -1831,6 +1975,7 @@ fn clear_transform_buffer(enc: &mut VP8LEncoder) {
 /// Flags influencing the memory allocated:
 ///  enc->transform_bits
 ///  enc->use_predict, enc->use_cross_color
+#[must_use]
 fn allocate_transform_buffer(enc: &mut VP8LEncoder, width: c_int, height: c_int) -> bool {
     let image_size = width as u64 * height as u64;
     // vp8l_residual_image needs room for 2 scanlines of uint32 pixels with an extra
@@ -1876,6 +2021,7 @@ fn allocate_transform_buffer(enc: &mut VP8LEncoder, width: c_int, height: c_int)
     true
 }
 
+#[must_use]
 fn make_input_image_copy(enc: &mut VP8LEncoder) -> bool {
     let picture = unsafe { &*enc.pic };
     let width = picture.width;
@@ -1949,14 +2095,14 @@ fn apply_palette_hash2(color: u32) -> u32 {
 #[inline(always)]
 fn apply_palette_for(
     src: &mut *const u32,
-    src_stride: u32,
+    src_stride: c_int,
     dst: &mut *mut u32,
-    dst_stride: u32,
+    dst_stride: c_int,
     palette: &[u32],
     width: c_int,
     height: c_int,
     xbits: c_int,
-    tmp_row: *mut u8,
+    tmp_row: &mut [u8],
     color_index: impl Fn(u32) -> u32,
 ) {
     let mut prev_pix = palette[0];
@@ -1968,17 +2114,18 @@ fn apply_palette_for(
                 prev_idx = color_index(pix);
                 prev_pix = pix;
             }
-            unsafe {
-                *tmp_row.add(x as usize) = prev_idx as u8;
-            }
+            tmp_row[x as usize] = prev_idx as u8;
         }
         unsafe {
             VP8LBundleColorMap.expect("VP8LBundleColorMap must be set")(
-                tmp_row, width, xbits, *dst,
+                tmp_row.as_ptr(),
+                width,
+                xbits,
+                *dst,
             );
         }
-        *src = unsafe { (*src).add(src_stride as usize) };
-        *dst = unsafe { (*dst).add(dst_stride as usize) };
+        *src = unsafe { (*src).wrapping_offset(src_stride as isize) };
+        *dst = unsafe { (*dst).wrapping_offset(dst_stride as isize) };
     }
 }
 
@@ -1986,11 +2133,12 @@ fn apply_palette_for(
 /// using 'row' as a temporary buffer of size 'width'.
 /// We assume that all src[] values have a corresponding entry in the palette.
 /// Note: src[] can be the same as dst[]
+#[must_use]
 fn apply_palette(
     mut src: *const u32,
-    src_stride: u32,
+    src_stride: c_int,
     mut dst: *mut u32,
-    dst_stride: u32,
+    dst_stride: c_int,
     palette: &[u32],
     palette_size: c_int,
     width: c_int,
@@ -2016,7 +2164,7 @@ fn apply_palette(
             width,
             height,
             xbits,
-            tmp_row.as_mut_ptr(),
+            &mut tmp_row,
             |pix| search_color_greedy(palette, palette_size, pix),
         );
     } else {
@@ -2058,7 +2206,7 @@ fn apply_palette(
                 width,
                 height,
                 xbits,
-                tmp_row.as_mut_ptr(),
+                &mut tmp_row,
                 |pix| buffer[apply_palette_hash0(pix) as usize] as u32,
             );
         } else if (i == 1) {
@@ -2071,7 +2219,7 @@ fn apply_palette(
                 width,
                 height,
                 xbits,
-                tmp_row.as_mut_ptr(),
+                &mut tmp_row,
                 |pix| buffer[apply_palette_hash1(pix) as usize] as u32,
             );
         } else if (i == 2) {
@@ -2084,7 +2232,7 @@ fn apply_palette(
                 width,
                 height,
                 xbits,
-                tmp_row.as_mut_ptr(),
+                &mut tmp_row,
                 |pix| buffer[apply_palette_hash2(pix) as usize] as u32,
             );
         } else {
@@ -2105,7 +2253,7 @@ fn apply_palette(
                 width,
                 height,
                 xbits,
-                tmp_row.as_mut_ptr(),
+                &mut tmp_row,
                 |pix| {
                     idx_map
                         [search_color_no_idx(palette_sorted.as_ptr(), pix, palette_size) as usize]
@@ -2117,6 +2265,7 @@ fn apply_palette(
 }
 
 /// Note: Expects "enc.palette" to be set properly.
+#[must_use]
 fn map_image_from_palette(enc: &mut VP8LEncoder) -> bool {
     let pic = unsafe { &*enc.pic };
     let width = pic.width;
@@ -2142,9 +2291,9 @@ fn map_image_from_palette(enc: &mut VP8LEncoder) -> bool {
     }
     if !apply_palette(
         pic.argb,
-        pic.argb_stride as u32,
+        pic.argb_stride,
         enc.argb,
-        enc.current_width as u32,
+        enc.current_width,
         &palette,
         palette_size,
         width,
@@ -2159,6 +2308,7 @@ fn map_image_from_palette(enc: &mut VP8LEncoder) -> bool {
 }
 
 /// Save palette[] to bitstream.
+#[must_use]
 fn encode_palette(
     bw: &mut VP8LBitWriter,
     low_effort: bool,
@@ -2207,6 +2357,7 @@ fn encode_palette(
 // -----------------------------------------------------------------------------
 // VP8LEncoder
 
+#[must_use]
 fn vp8l_encoder_new(config: *const WebPConfig, picture: *const WebPPicture) -> *mut VP8LEncoder {
     let enc = webp_safe_calloc(1, size_of::<VP8LEncoder>()) as *mut VP8LEncoder;
     if enc.is_null() {
@@ -2253,10 +2404,11 @@ struct StreamEncodeContext {
     enc: *mut VP8LEncoder,
     crunch_configs: [CrunchConfig; CRUNCH_CONFIGS_MAX],
     num_crunch_configs: c_int,
-    red_and_blue_always_zero: c_int,
+    red_and_blue_transformed_always_zero: c_int,
     stats: *mut WebPAuxStats,
 }
 
+#[must_use]
 unsafe extern "C" fn encode_stream_hook(input: *mut c_void, data2: *mut c_void) -> c_int {
     let params = input as *mut StreamEncodeContext;
     let config = unsafe { (*params).config };
@@ -2265,7 +2417,8 @@ unsafe extern "C" fn encode_stream_hook(input: *mut c_void, data2: *mut c_void) 
     let enc = unsafe { (*params).enc };
     let crunch_configs = unsafe { &mut (*params).crunch_configs };
     let num_crunch_configs = unsafe { (*params).num_crunch_configs };
-    let red_and_blue_always_zero = unsafe { (*params).red_and_blue_always_zero };
+    let red_and_blue_transformed_always_zero =
+        unsafe { (*params).red_and_blue_transformed_always_zero };
     let stats = if cfg!(not(feature = "webp_disable_stats")) {
         unsafe { (*params).stats }
     } else {
@@ -2282,6 +2435,9 @@ unsafe extern "C" fn encode_stream_hook(input: *mut c_void, data2: *mut c_void) 
     let mut best_size: size_t = !0;
     let mut bw_init: VP8LBitWriter = unsafe { std::ptr::read(bw) };
     let mut bw_best: VP8LBitWriter = unsafe { std::mem::zeroed() };
+    let mut tested_palettes =
+        [[0u32; MAX_PALETTE_SIZE]; PaletteSorting::PaletteSortingNum as usize];
+    let mut num_tested_palettes: usize = 0;
 
     if unsafe { vp8l_bit_writer_init(&mut bw_best, 0) } == 0
         || (num_crunch_configs > 1 && unsafe { vp8l_bit_writer_clone(bw, &mut bw_best) } == 0)
@@ -2311,7 +2467,7 @@ unsafe extern "C" fn encode_stream_hook(input: *mut c_void, data2: *mut c_void) 
                 (*enc).use_cross_color = 0;
             } else {
                 (*enc).use_cross_color =
-                    if red_and_blue_always_zero != 0 { 0 } else { (*enc).use_predict };
+                    if red_and_blue_transformed_always_zero != 0 { 0 } else { (*enc).use_predict };
             }
             // Reset any parameter in the encoder that is set in the previous iteration.
             (*enc).cache_bits = 0;
@@ -2348,6 +2504,8 @@ unsafe extern "C" fn encode_stream_hook(input: *mut c_void, data2: *mut c_void) 
 
         // Encode palette
         if unsafe { (*enc).use_palette } != 0 {
+            let mut is_duplicate = false;
+            let palette_len = unsafe { (*enc).palette_size } as usize;
             if unsafe {
                 palette_sort(
                     crunch_configs[idx as usize].palette_sorting_type,
@@ -2363,6 +2521,33 @@ unsafe extern "C" fn encode_stream_hook(input: *mut c_void, data2: *mut c_void) 
                 }
                 return goto_error(&mut bw_best, params);
             }
+            if idx == 0
+                || crunch_configs[idx as usize].entropy_idx
+                    != crunch_configs[(idx - 1) as usize].entropy_idx
+            {
+                num_tested_palettes = 0;
+            }
+            let enc_palette = unsafe {
+                std::slice::from_raw_parts((&raw const (*enc).palette).cast::<u32>(), palette_len)
+            };
+            for p in 0..num_tested_palettes {
+                if &tested_palettes[p][..palette_len] == enc_palette {
+                    is_duplicate = true;
+                    break;
+                }
+            }
+            if is_duplicate {
+                if unsafe {
+                    webp_report_progress(picture, percent + remaining_percent, &mut percent)
+                } == 0
+                {
+                    return goto_error(&mut bw_best, params);
+                }
+                continue;
+            }
+            debug_assert!(num_tested_palettes < PaletteSorting::PaletteSortingNum as usize);
+            tested_palettes[num_tested_palettes][..palette_len].copy_from_slice(enc_palette);
+            num_tested_palettes += 1;
             let percent_range = remaining_percent / 4;
             if !unsafe {
                 encode_palette(&mut *bw, low_effort, &mut *enc, percent_range, &mut percent)
@@ -2519,6 +2704,7 @@ unsafe extern "C" fn encode_stream_hook(input: *mut c_void, data2: *mut c_void) 
 
 /// Encodes the main image stream using the supplied bit writer.
 /// Returns false in case of error (stored in picture->error_code).
+#[must_use]
 pub unsafe fn vp8l_encode_stream(
     config: *const WebPConfig,
     picture: *const WebPPicture,
@@ -2530,7 +2716,7 @@ pub unsafe fn vp8l_encode_stream(
         std::array::from_fn(|_| CrunchConfig::default());
     let mut num_crunch_configs_main = 0;
     let mut num_crunch_configs_side = 0;
-    let mut red_and_blue_always_zero = 0;
+    let mut red_and_blue_transformed_always_zero = 0;
     let mut worker_main = unsafe { MaybeUninit::<WebPWorker>::zeroed().assume_init() };
     let mut worker_side = unsafe { MaybeUninit::<WebPWorker>::zeroed().assume_init() };
     let mut params_main = unsafe { MaybeUninit::<StreamEncodeContext>::zeroed().assume_init() };
@@ -2561,7 +2747,7 @@ pub unsafe fn vp8l_encode_stream(
             &mut *enc_main,
             &mut crunch_configs,
             &mut num_crunch_configs_main,
-            &mut red_and_blue_always_zero,
+            &mut red_and_blue_transformed_always_zero,
         ) || !encoder_init(&mut *enc_main)
     } {
         return unsafe {
@@ -2594,7 +2780,7 @@ pub unsafe fn vp8l_encode_stream(
             let worker = if idx == 0 { &mut worker_main } else { &mut worker_side };
             let param = if idx == 0 { &mut params_main } else { &mut params_side };
             param.config = config;
-            param.red_and_blue_always_zero = red_and_blue_always_zero;
+            param.red_and_blue_transformed_always_zero = red_and_blue_transformed_always_zero;
             if idx == 0 {
                 param.picture = picture;
                 param.stats = unsafe { (*picture).stats };
@@ -2747,6 +2933,7 @@ pub unsafe fn vp8l_encode_stream(
 /// Encodes the picture.
 /// Returns 0 if config or picture is NULL or picture doesn't have valid argb
 /// input.
+#[must_use]
 pub unsafe fn vp8l_encode_image(config: *const WebPConfig, picture: *const WebPPicture) -> c_int {
     let mut coded_size = 0;
     let mut percent = 0;

@@ -604,9 +604,8 @@ unsafe fn cstr_to_wide_nul(ptr: *const c_char) -> Vec<u16> {
 ///
 /// # Safety
 ///
-/// `filename` must be a valid NUL-terminated C string and `bitstream` must be a valid
-/// writable `WebPData` pointer.
-unsafe fn read_file_to_webp_data(filename: *const c_char, bitstream: *mut WebPData) -> c_int {
+/// `filename` must be a valid NUL-terminated C string that does not alias `bitstream`.
+unsafe fn read_file_to_webp_data(filename: *const c_char, bitstream: &mut WebPData) -> c_int {
     #[cfg(target_os = "windows")]
     // SAFETY: `filename` is a valid NUL-terminated C string.
     let filename_wide = unsafe { cstr_to_wide_nul(filename) };
@@ -615,7 +614,7 @@ unsafe fn read_file_to_webp_data(filename: *const c_char, bitstream: *mut WebPDa
     #[cfg(not(target_os = "windows"))]
     let filename_platform: *const c_char = filename;
     // SAFETY: `filename_platform` is a valid NUL-terminated platform path string and
-    // `bitstream` is a valid writable `WebPData` pointer.
+    // `bitstream: &mut WebPData` coerces to an exclusively writable `*mut WebPData` pointer.
     unsafe { ExUtilReadFileToWebPData(filename_platform, bitstream) }
 }
 
@@ -624,8 +623,8 @@ unsafe fn read_file_to_webp_data(filename: *const c_char, bitstream: *mut WebPDa
 /// `filename` must be a valid null-terminated C string.
 unsafe fn create_mux(filename: *const c_char, mux: &mut *mut WebPMux) -> c_int {
     let mut bitstream = WebPData::default();
-    // SAFETY: `filename` is a valid C string and `bitstream` is a valid stack `WebPData`.
-    if unsafe { read_file_to_webp_data(filename, &raw mut bitstream) } == 0 {
+    // SAFETY: `filename` is a valid C string disjoint from local `bitstream`.
+    if unsafe { read_file_to_webp_data(filename, &mut bitstream) } == 0 {
         return 0;
     }
     *mux = webp_mux_create(&raw const bitstream, 1);
@@ -1631,15 +1630,19 @@ unsafe fn initialize_config(
     }
 
     config.arg_count = num_feature_args;
-    // SAFETY: `calloc` is safe to call for any count and element size.
-    config.args =
-        unsafe { calloc(num_feature_args as size_t, size_of::<FeatureArg>()) } as *mut FeatureArg;
-    if config.args.is_null() {
-        // SAFETY: `get_stderr()` returns the valid C `stderr` stream.
-        unsafe {
-            fprintf(get_stderr(), c"ERROR: Memory allocation error.\n".as_ptr());
+    if num_feature_args > 0 {
+        // SAFETY: `calloc` is safe to call for any count and element size.
+        config.args = unsafe { calloc(num_feature_args as size_t, size_of::<FeatureArg>()) }
+            as *mut FeatureArg;
+        if config.args.is_null() {
+            // SAFETY: `get_stderr()` returns the valid C `stderr` stream.
+            unsafe {
+                fprintf(get_stderr(), c"ERROR: Memory allocation error.\n".as_ptr());
+            }
+            return InitStatus::Err;
         }
-        return InitStatus::Err;
+    } else {
+        config.args = null_mut();
     }
 
     // Parse command-line.
@@ -1925,12 +1928,12 @@ unsafe fn process(config: &Config) -> c_int {
                                         id: WebPChunkId::WebpChunkAnmf,
                                         ..Default::default()
                                     };
-                                    // SAFETY: `cur_arg.filename` is a valid C string and
-                                    // `frame.bitstream` is a valid local `WebPData`.
+                                    // SAFETY: `cur_arg.filename` is a valid C string disjoint from
+                                    // local `frame.bitstream`.
                                     ok = unsafe {
                                         read_file_to_webp_data(
                                             cur_arg.filename,
-                                            &raw mut frame.bitstream,
+                                            &mut frame.bitstream,
                                         )
                                     };
                                     if ok == 0 {
@@ -2026,10 +2029,10 @@ unsafe fn process(config: &Config) -> c_int {
                         if ok == 0 {
                             break 'err2;
                         }
-                        // SAFETY: `config.args` has at least 1 valid entry for this action, and
-                        // `chunk` is a valid local `WebPData`.
+                        // SAFETY: `config.args` has at least 1 valid entry for this action, with a
+                        // valid C string filename disjoint from local `chunk`.
                         ok = unsafe {
-                            read_file_to_webp_data((*config.args.add(0)).filename, &raw mut chunk)
+                            read_file_to_webp_data((*config.args.add(0)).filename, &mut chunk)
                         };
                         if ok == 0 {
                             break 'err2;
@@ -2331,6 +2334,10 @@ unsafe fn process(config: &Config) -> c_int {
                         // Apply non-negative durations to their destination frames.
                         for i in 1..=num_frames {
                             let mut frame = WebPMuxFrameInfo::default();
+                            // SAFETY: `frame.bitstream` is a valid local `WebPData`.
+                            unsafe {
+                                webp_data_init(&raw mut frame.bitstream);
+                            }
                             // SAFETY: `mux` is valid and `frame` is a valid local struct.
                             err = unsafe { WebPMuxGetFrame(mux, i as u32, &raw mut frame) };
                             if err != WebPMuxError::WebpMuxOk

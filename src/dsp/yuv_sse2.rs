@@ -209,15 +209,7 @@ unsafe fn pack_and_store_565_sse2(r: &__m128i, g: &__m128i, b: &__m128i, dst: *m
 /// triplet by triplet in the output buffer rgb as rgbrgbrgbrgb ...
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
-unsafe fn planar_to_24b_sse2(
-    in0: &mut __m128i,
-    in1: &mut __m128i,
-    in2: &mut __m128i,
-    in3: &mut __m128i,
-    in4: &mut __m128i,
-    in5: &mut __m128i,
-    rgb: *mut u8,
-) {
+unsafe fn planar_to_24b_sse2(in_: [__m128i; 6], rgb: *mut u8) {
     unsafe {
         // The input is 6 registers of sixteen 8b but for the sake of explanation,
         // let's take 6 registers of four 8b values.
@@ -231,20 +223,20 @@ unsafe fn planar_to_24b_sse2(
         // Repeat the same permutations twice more:
         //   r0r4g0g4 | b0b4r1r5 | g1g5b1b5 | r2r6g2g6 | b2b6r3r7 | g3g7b3b7
         //   r0g0b0r1 | g1b1r2g2 | b2r3g3b3 | r4g4b4r5 | g5b5r6g6 | b6r7g7b7
-        vp8_planar_to24b_sse2(in0, in1, in2, in3, in4, in5);
+        let [out0, out1, out2, out3, out4, out5] = vp8_planar_to24b_sse2(in_);
 
-        _mm_storeu_si128(rgb.add(0) as *mut __m128i, *in0);
-        _mm_storeu_si128(rgb.add(16) as *mut __m128i, *in1);
-        _mm_storeu_si128(rgb.add(32) as *mut __m128i, *in2);
-        _mm_storeu_si128(rgb.add(48) as *mut __m128i, *in3);
-        _mm_storeu_si128(rgb.add(64) as *mut __m128i, *in4);
-        _mm_storeu_si128(rgb.add(80) as *mut __m128i, *in5);
+        _mm_storeu_si128(rgb.add(0) as *mut __m128i, out0);
+        _mm_storeu_si128(rgb.add(16) as *mut __m128i, out1);
+        _mm_storeu_si128(rgb.add(32) as *mut __m128i, out2);
+        _mm_storeu_si128(rgb.add(48) as *mut __m128i, out3);
+        _mm_storeu_si128(rgb.add(64) as *mut __m128i, out4);
+        _mm_storeu_si128(rgb.add(80) as *mut __m128i, out5);
     }
 }
 
 /// Process 32 pixels and store the result (16b, 24b or 32b per pixel) in *dst.
 #[cfg(target_feature = "sse2")]
-pub unsafe extern "C" fn VP8YuvToRgba32_SSE2(
+pub unsafe fn VP8YuvToRgba32_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
     u: *const u8,     /* WEBP_RESTRICT */
     v: *const u8,     /* WEBP_RESTRICT */
@@ -264,7 +256,7 @@ pub unsafe extern "C" fn VP8YuvToRgba32_SSE2(
 }
 
 #[cfg(target_feature = "sse2")]
-pub unsafe extern "C" fn VP8YuvToBgra32_SSE2(
+pub unsafe fn VP8YuvToBgra32_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
     u: *const u8,     /* WEBP_RESTRICT */
     v: *const u8,     /* WEBP_RESTRICT */
@@ -284,7 +276,7 @@ pub unsafe extern "C" fn VP8YuvToBgra32_SSE2(
 }
 
 #[cfg(target_feature = "sse2")]
-pub unsafe extern "C" fn VP8YuvToArgb32_SSE2(
+pub unsafe fn VP8YuvToArgb32_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
     u: *const u8,     /* WEBP_RESTRICT */
     v: *const u8,     /* WEBP_RESTRICT */
@@ -304,7 +296,7 @@ pub unsafe extern "C" fn VP8YuvToArgb32_SSE2(
 }
 
 #[cfg(target_feature = "sse2")]
-pub unsafe extern "C" fn VP8YuvToRgba444432_SSE2(
+pub unsafe fn VP8YuvToRgba444432_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
     u: *const u8,     /* WEBP_RESTRICT */
     v: *const u8,     /* WEBP_RESTRICT */
@@ -324,7 +316,7 @@ pub unsafe extern "C" fn VP8YuvToRgba444432_SSE2(
 }
 
 #[cfg(target_feature = "sse2")]
-pub unsafe extern "C" fn VP8YuvToRgb56532_SSE2(
+pub unsafe fn VP8YuvToRgb56532_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
     u: *const u8,     /* WEBP_RESTRICT */
     v: *const u8,     /* WEBP_RESTRICT */
@@ -343,7 +335,7 @@ pub unsafe extern "C" fn VP8YuvToRgb56532_SSE2(
 }
 
 #[cfg(target_feature = "sse2")]
-pub unsafe extern "C" fn VP8YuvToRgb32_SSE2(
+pub unsafe fn VP8YuvToRgb32_SSE2(
     y: *const u8, /* WEBP_RESTRICT */
     u: *const u8, /* WEBP_RESTRICT */
     v: *const u8, /* WEBP_RESTRICT */
@@ -369,20 +361,20 @@ pub unsafe extern "C" fn VP8YuvToRgb32_SSE2(
         yuv444_to_rgb_sse2(y.add(24), u.add(24), v.add(24), &mut r3, &mut g3, &mut b3);
 
         // Cast to 8b and store as RRRRGGGGBBBB.
-        let mut rgb0 = _mm_packus_epi16(r0, r1);
-        let mut rgb1 = _mm_packus_epi16(r2, r3);
-        let mut rgb2 = _mm_packus_epi16(g0, g1);
-        let mut rgb3 = _mm_packus_epi16(g2, g3);
-        let mut rgb4 = _mm_packus_epi16(b0, b1);
-        let mut rgb5 = _mm_packus_epi16(b2, b3);
+        let rgb0 = _mm_packus_epi16(r0, r1);
+        let rgb1 = _mm_packus_epi16(r2, r3);
+        let rgb2 = _mm_packus_epi16(g0, g1);
+        let rgb3 = _mm_packus_epi16(g2, g3);
+        let rgb4 = _mm_packus_epi16(b0, b1);
+        let rgb5 = _mm_packus_epi16(b2, b3);
 
         // Pack as RGBRGBRGBRGB.
-        planar_to_24b_sse2(&mut rgb0, &mut rgb1, &mut rgb2, &mut rgb3, &mut rgb4, &mut rgb5, dst);
+        planar_to_24b_sse2([rgb0, rgb1, rgb2, rgb3, rgb4, rgb5], dst);
     }
 }
 
 #[cfg(target_feature = "sse2")]
-pub unsafe extern "C" fn VP8YuvToBgr32_SSE2(
+pub unsafe fn VP8YuvToBgr32_SSE2(
     y: *const u8, /* WEBP_RESTRICT */
     u: *const u8, /* WEBP_RESTRICT */
     v: *const u8, /* WEBP_RESTRICT */
@@ -408,15 +400,15 @@ pub unsafe extern "C" fn VP8YuvToBgr32_SSE2(
         yuv444_to_rgb_sse2(y.add(24), u.add(24), v.add(24), &mut r3, &mut g3, &mut b3);
 
         // Cast to 8b and store as BBBBGGGGRRRR.
-        let mut bgr0 = _mm_packus_epi16(b0, b1);
-        let mut bgr1 = _mm_packus_epi16(b2, b3);
-        let mut bgr2 = _mm_packus_epi16(g0, g1);
-        let mut bgr3 = _mm_packus_epi16(g2, g3);
-        let mut bgr4 = _mm_packus_epi16(r0, r1);
-        let mut bgr5 = _mm_packus_epi16(r2, r3);
+        let bgr0 = _mm_packus_epi16(b0, b1);
+        let bgr1 = _mm_packus_epi16(b2, b3);
+        let bgr2 = _mm_packus_epi16(g0, g1);
+        let bgr3 = _mm_packus_epi16(g2, g3);
+        let bgr4 = _mm_packus_epi16(r0, r1);
+        let bgr5 = _mm_packus_epi16(r2, r3);
 
         // Pack as BGRBGRBGRBGR.
-        planar_to_24b_sse2(&mut bgr0, &mut bgr1, &mut bgr2, &mut bgr3, &mut bgr4, &mut bgr5, dst);
+        planar_to_24b_sse2([bgr0, bgr1, bgr2, bgr3, bgr4, bgr5], dst);
     }
 }
 
@@ -424,7 +416,7 @@ pub unsafe extern "C" fn VP8YuvToBgr32_SSE2(
 // Arbitrary-length row conversion functions
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn yuv_to_rgba_row_sse2(
+unsafe fn yuv_to_rgba_row_sse2(
     mut y: *const u8,
     mut u: *const u8,
     mut v: *const u8,
@@ -459,7 +451,7 @@ unsafe extern "C" fn yuv_to_rgba_row_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn yuv_to_bgra_row_sse2(
+unsafe fn yuv_to_bgra_row_sse2(
     mut y: *const u8, /* WEBP_RESTRICT */
     mut u: *const u8, /* WEBP_RESTRICT */
     mut v: *const u8, /* WEBP_RESTRICT */
@@ -494,7 +486,7 @@ unsafe extern "C" fn yuv_to_bgra_row_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn yuv_to_argb_row_sse2(
+unsafe fn yuv_to_argb_row_sse2(
     mut y: *const u8, /* WEBP_RESTRICT */
     mut u: *const u8, /* WEBP_RESTRICT */
     mut v: *const u8, /* WEBP_RESTRICT */
@@ -529,7 +521,7 @@ unsafe extern "C" fn yuv_to_argb_row_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn yuv_to_rgb_row_sse2(
+unsafe fn yuv_to_rgb_row_sse2(
     mut y: *const u8, /* WEBP_RESTRICT */
     mut u: *const u8, /* WEBP_RESTRICT */
     mut v: *const u8, /* WEBP_RESTRICT */
@@ -558,17 +550,15 @@ unsafe extern "C" fn yuv_to_rgb_row_sse2(
             yuv420_to_rgb_sse2(y.add(24), u.add(12), v.add(12), &mut r3, &mut g3, &mut b3);
 
             // Cast to 8b and store as RRRRGGGGBBBB.
-            let mut rgb0 = _mm_packus_epi16(r0, r1);
-            let mut rgb1 = _mm_packus_epi16(r2, r3);
-            let mut rgb2 = _mm_packus_epi16(g0, g1);
-            let mut rgb3 = _mm_packus_epi16(g2, g3);
-            let mut rgb4 = _mm_packus_epi16(b0, b1);
-            let mut rgb5 = _mm_packus_epi16(b2, b3);
+            let rgb0 = _mm_packus_epi16(r0, r1);
+            let rgb1 = _mm_packus_epi16(r2, r3);
+            let rgb2 = _mm_packus_epi16(g0, g1);
+            let rgb3 = _mm_packus_epi16(g2, g3);
+            let rgb4 = _mm_packus_epi16(b0, b1);
+            let rgb5 = _mm_packus_epi16(b2, b3);
 
             // Pack as RGBRGBRGBRGB.
-            planar_to_24b_sse2(
-                &mut rgb0, &mut rgb1, &mut rgb2, &mut rgb3, &mut rgb4, &mut rgb5, dst,
-            );
+            planar_to_24b_sse2([rgb0, rgb1, rgb2, rgb3, rgb4, rgb5], dst);
 
             y = y.add(32);
             u = u.add(16);
@@ -589,7 +579,7 @@ unsafe extern "C" fn yuv_to_rgb_row_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn yuv_to_bgr_row_sse2(
+unsafe fn yuv_to_bgr_row_sse2(
     mut y: *const u8, /* WEBP_RESTRICT */
     mut u: *const u8, /* WEBP_RESTRICT */
     mut v: *const u8, /* WEBP_RESTRICT */
@@ -618,17 +608,15 @@ unsafe extern "C" fn yuv_to_bgr_row_sse2(
             yuv420_to_rgb_sse2(y.add(24), u.add(12), v.add(12), &mut r3, &mut g3, &mut b3);
 
             // Cast to 8b and store as BBBBGGGGRRRR.
-            let mut bgr0 = _mm_packus_epi16(b0, b1);
-            let mut bgr1 = _mm_packus_epi16(b2, b3);
-            let mut bgr2 = _mm_packus_epi16(g0, g1);
-            let mut bgr3 = _mm_packus_epi16(g2, g3);
-            let mut bgr4 = _mm_packus_epi16(r0, r1);
-            let mut bgr5 = _mm_packus_epi16(r2, r3);
+            let bgr0 = _mm_packus_epi16(b0, b1);
+            let bgr1 = _mm_packus_epi16(b2, b3);
+            let bgr2 = _mm_packus_epi16(g0, g1);
+            let bgr3 = _mm_packus_epi16(g2, g3);
+            let bgr4 = _mm_packus_epi16(r0, r1);
+            let bgr5 = _mm_packus_epi16(r2, r3);
 
             // Pack as BGRBGRBGRBGR.
-            planar_to_24b_sse2(
-                &mut bgr0, &mut bgr1, &mut bgr2, &mut bgr3, &mut bgr4, &mut bgr5, dst,
-            );
+            planar_to_24b_sse2([bgr0, bgr1, bgr2, bgr3, bgr4, bgr5], dst);
 
             y = y.add(32);
             u = u.add(16);
@@ -731,19 +719,19 @@ unsafe fn rgba_packed_to_rgb_planar_sse2(
     rgb: &mut [__m128i; 6],
 ) {
     unsafe {
-        let mut a0 = _mm_loadu_si128(rgba.add(0) as *const __m128i);
-        let mut a1 = _mm_loadu_si128(rgba.add(16) as *const __m128i);
-        let mut a2 = _mm_loadu_si128(rgba.add(32) as *const __m128i);
-        let mut a3 = _mm_loadu_si128(rgba.add(48) as *const __m128i);
-        let mut a4 = _mm_loadu_si128(rgba.add(64) as *const __m128i);
-        let mut a5 = _mm_loadu_si128(rgba.add(80) as *const __m128i);
-        let mut a6 = _mm_loadu_si128(rgba.add(96) as *const __m128i);
-        let mut a7 = _mm_loadu_si128(rgba.add(112) as *const __m128i);
-        vp8l_32b_to_planar_sse2(&mut a0, &mut a1, &mut a2, &mut a3);
+        let a0 = _mm_loadu_si128(rgba.add(0) as *const __m128i);
+        let a1 = _mm_loadu_si128(rgba.add(16) as *const __m128i);
+        let a2 = _mm_loadu_si128(rgba.add(32) as *const __m128i);
+        let a3 = _mm_loadu_si128(rgba.add(48) as *const __m128i);
+        let a4 = _mm_loadu_si128(rgba.add(64) as *const __m128i);
+        let a5 = _mm_loadu_si128(rgba.add(80) as *const __m128i);
+        let a6 = _mm_loadu_si128(rgba.add(96) as *const __m128i);
+        let a7 = _mm_loadu_si128(rgba.add(112) as *const __m128i);
+        let [_, a1, a2, a3] = vp8l_32b_to_planar_sse2([a0, a1, a2, a3]);
         rgb[0] = a3;
         rgb[2] = a2;
         rgb[4] = a1;
-        vp8l_32b_to_planar_sse2(&mut a4, &mut a5, &mut a6, &mut a7);
+        let [_, a5, a6, a7] = vp8l_32b_to_planar_sse2([a4, a5, a6, a7]);
         rgb[1] = a7;
         rgb[3] = a6;
         rgb[5] = a5;
@@ -760,11 +748,11 @@ unsafe fn rgb32_packed_to_planar16_sse2(
 ) {
     unsafe {
         let zero = _mm_setzero_si128();
-        let mut a0 = load_16(argb as *const u8);
-        let mut a1 = load_16(argb.add(4) as *const u8);
-        let mut a2 = load_16(argb.add(8) as *const u8);
-        let mut a3 = load_16(argb.add(12) as *const u8);
-        vp8l_32b_to_planar_sse2(&mut a0, &mut a1, &mut a2, &mut a3);
+        let a0 = load_16(argb as *const u8);
+        let a1 = load_16(argb.add(4) as *const u8);
+        let a2 = load_16(argb.add(8) as *const u8);
+        let a3 = load_16(argb.add(12) as *const u8);
+        let [_, a1, a2, a3] = vp8l_32b_to_planar_sse2([a0, a1, a2, a3]);
         rgb[0] = _mm_unpacklo_epi8(a1, zero);
         rgb[1] = _mm_unpackhi_epi8(a1, zero);
         rgb[2] = _mm_unpacklo_epi8(a2, zero);
@@ -883,7 +871,7 @@ unsafe fn convert_rgb_to_y_helper_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn convert_rgb_to_y_sse2(
+unsafe fn convert_rgb_to_y_sse2(
     mut rgb: *const u8, /* WEBP_RESTRICT */
     mut y: *mut u8,     /* WEBP_RESTRICT */
     width: c_int,
@@ -922,7 +910,7 @@ unsafe extern "C" fn convert_rgb_to_y_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn convert_bgr_to_y_sse2(
+unsafe fn convert_bgr_to_y_sse2(
     mut bgr: *const u8, /* WEBP_RESTRICT */
     mut y: *mut u8,     /* WEBP_RESTRICT */
     width: c_int,
@@ -961,7 +949,7 @@ unsafe extern "C" fn convert_bgr_to_y_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn convert_argb_to_y_sse2(
+unsafe fn convert_argb_to_y_sse2(
     argb: *const u32, /* WEBP_RESTRICT */
     y: *mut u8,       /* WEBP_RESTRICT */
     width: c_int,
@@ -1006,7 +994,7 @@ unsafe fn horizontal_add_pack_sse2(a: __m128i, b: __m128i, out: &mut __m128i) {
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn convert_argb_to_uv_sse2(
+unsafe fn convert_argb_to_uv_sse2(
     argb: *const u32, /* WEBP_RESTRICT */
     mut u: *mut u8,   /* WEBP_RESTRICT */
     mut v: *mut u8,   /* WEBP_RESTRICT */
@@ -1087,7 +1075,7 @@ unsafe fn rgba_32_packed_to_planar_16b_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
-unsafe extern "C" fn convert_rgba32_to_uv_sse2(
+unsafe fn convert_rgba32_to_uv_sse2(
     mut rgb: *const u16, /* WEBP_RESTRICT */
     mut u: *mut u8,      /* WEBP_RESTRICT */
     mut v: *mut u8,      /* WEBP_RESTRICT */
@@ -1138,10 +1126,10 @@ pub unsafe fn WebPInitConvertARGBToYUVSSE2() {
 }
 
 #[cfg(not(target_feature = "sse2"))]
-pub extern "C" fn WebPInitSamplersSSE2() {}
+pub fn WebPInitSamplersSSE2() {}
 
 #[cfg(not(target_feature = "sse2"))]
-pub extern "C" fn WebPInitConvertARGBToYUVSSE2() {}
+pub fn WebPInitConvertARGBToYUVSSE2() {}
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]

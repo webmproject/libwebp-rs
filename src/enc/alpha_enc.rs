@@ -54,6 +54,7 @@ use std::{mem, ptr};
 ///         false if either:
 ///           invalid quality or method, or
 ///           memory allocation for the compressed data fails.
+#[must_use]
 unsafe fn encode_lossless(
     data: *const u8,
     width: c_int,
@@ -68,10 +69,14 @@ unsafe fn encode_lossless(
         let mut config = MaybeUninit::<WebPConfig>::uninit();
         let mut picture = MaybeUninit::<WebPPicture>::uninit();
 
-        if webp_picture_init(picture.as_mut_ptr()) == 0 {
+        // Both are ABI version checks: do them before allocating.
+        if webp_picture_init(picture.as_mut_ptr()) == 0
+            || webp_config_init(config.as_mut_ptr()) == 0
+        {
             return false;
         }
         let mut picture = picture.assume_init();
+        let mut config = config.assume_init();
         picture.width = width;
         picture.height = height;
         picture.use_argb = 1;
@@ -90,10 +95,6 @@ unsafe fn encode_lossless(
             picture.argb_stride,
         );
 
-        if webp_config_init(config.as_mut_ptr()) == 0 {
-            return false;
-        }
-        let mut config = config.assume_init();
         config.lossless = 1;
         // Enable exact, or it would alter RGB values of transparent alpha, which is
         // normally OK but not here since we are not encoding the input image but  an
@@ -125,6 +126,7 @@ unsafe fn encode_lossless(
 // -----------------------------------------------------------------------------
 
 /// Small struct to hold the result of a filter mode compression attempt.
+#[derive(Default)]
 struct FilterTrial {
     score: size_t,
     bw: VP8BitWriter,
@@ -132,6 +134,7 @@ struct FilterTrial {
 }
 
 /// This function always returns an initialized 'bw' object, even upon error.
+#[must_use]
 unsafe fn encode_alpha_internal(
     data: *const u8,
     width: c_int,
@@ -294,13 +297,15 @@ fn get_filter_map(
     bit_map
 }
 
-unsafe fn init_filter_trial(score: *mut FilterTrial) {
+fn init_filter_trial(score: &mut FilterTrial) {
+    score.score = !0u32 as size_t;
+    // SAFETY: `score.bw` is a valid, exclusively borrowed `VP8BitWriter`.
     unsafe {
-        (*score).score = !0u32 as size_t;
-        vp8_bit_writer_init(&mut (*score).bw, 0);
+        let _ = vp8_bit_writer_init(&mut score.bw, 0);
     }
 }
 
+#[must_use]
 unsafe fn apply_filters_and_encode(
     alpha: *const u8,
     width: c_int,
@@ -316,10 +321,9 @@ unsafe fn apply_filters_and_encode(
 ) -> bool {
     unsafe {
         let mut ok = true;
-        let mut best = MaybeUninit::<FilterTrial>::uninit();
+        let mut best = FilterTrial::default();
         let mut try_map = get_filter_map(alpha, width, height, filter, effort_level);
-        init_filter_trial(best.as_mut_ptr());
-        let mut best = best.assume_init();
+        init_filter_trial(&mut best);
 
         if try_map != FILTER_TRY_NONE {
             let Some(mut filtered_alpha) = try_vec_filled(data_size, 0) else {
@@ -329,7 +333,7 @@ unsafe fn apply_filters_and_encode(
             let mut filter = WebPFilterType::None;
             while ok && try_map != 0 {
                 if (try_map & 1) != 0 {
-                    let mut trial: FilterTrial = mem::zeroed();
+                    let mut trial = FilterTrial::default();
                     ok = encode_alpha_internal(
                         alpha,
                         width,
@@ -388,6 +392,7 @@ unsafe fn apply_filters_and_encode(
     }
 }
 
+#[must_use]
 unsafe fn encode_alpha(
     enc: *mut VP8Encoder,
     quality: c_int,
@@ -467,17 +472,16 @@ unsafe fn encode_alpha(
                 output_size,
                 (*pic).stats,
             );
-            if !ok {
-                webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
-                // imprecise
-            }
             if cfg!(not(feature = "webp_disable_stats")) {
                 if !(*pic).stats.is_null() {
                     // need stats?
-                    (*(*pic).stats).coded_size += (*output_size) as c_int;
                     (*enc).sse[3] = sse;
                 }
             }
+        }
+        if !ok {
+            webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
+            // imprecise
         }
 
         ok
@@ -487,6 +491,7 @@ unsafe fn encode_alpha(
 //------------------------------------------------------------------------------
 // Main calls
 
+#[must_use]
 unsafe extern "C" fn compress_alpha_job(arg1: *mut c_void, unused: *mut c_void) -> c_int {
     unsafe {
         let mut enc = arg1 as *mut VP8Encoder;
@@ -515,7 +520,7 @@ unsafe extern "C" fn compress_alpha_job(arg1: *mut c_void, unused: *mut c_void) 
         if alpha_size != alpha_size as u32 as size_t {
             // Soundness check.
             webp_safe_free(alpha_data as *mut c_void);
-            return 0;
+            return webp_encoding_set_error((*enc).pic, WebPEncodingError::Vp8EncErrorFileTooBig);
         }
         (*enc).alpha_data_size = alpha_size as u32;
         (*enc).alpha_data = alpha_data;
@@ -541,6 +546,7 @@ pub unsafe fn vp8_enc_init_alpha(enc: *mut VP8Encoder) {
 }
 
 /// start alpha coding process
+#[must_use]
 pub unsafe fn vp8_enc_start_alpha(enc: *mut VP8Encoder) -> c_int {
     unsafe {
         if (*enc).has_alpha != 0 {
@@ -565,6 +571,7 @@ pub unsafe fn vp8_enc_start_alpha(enc: *mut VP8Encoder) -> c_int {
 }
 
 /// finalize compressed data
+#[must_use]
 pub unsafe fn vp8_enc_finish_alpha(enc: *mut VP8Encoder) -> c_int {
     unsafe {
         if (*enc).has_alpha != 0 {
@@ -580,6 +587,7 @@ pub unsafe fn vp8_enc_finish_alpha(enc: *mut VP8Encoder) -> c_int {
 }
 
 /// delete compressed data
+#[must_use]
 pub unsafe fn vp8_enc_delete_alpha(enc: *mut VP8Encoder) -> c_int {
     unsafe {
         let mut ok = 1;

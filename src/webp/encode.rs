@@ -291,6 +291,7 @@ impl WebPEncCSP {
 /// Encoding error conditions.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+#[must_use]
 pub enum WebPEncodingError {
     #[default]
     Vp8EncOk,

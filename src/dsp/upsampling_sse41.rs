@@ -168,7 +168,7 @@ unsafe fn upsample_last_block(tb: *const u8, bb: *const u8, num_pixels: usize, o
     not(feature = "webp_reduce_csp")
 ))]
 unsafe fn convert2rgb_32(
-    func_32_sse41: unsafe extern "C" fn(*const u8, *const u8, *const u8, *mut u8),
+    func_32_sse41: unsafe fn(*const u8, *const u8, *const u8, *mut u8),
     xstep: usize,
     top_y: *const u8,
     bottom_y: *const u8,
@@ -198,7 +198,7 @@ unsafe fn convert2rgb_32(
 ))]
 macro_rules! sse4_upsample_func {
     ($func_name:ident, $func:expr, $func_32_sse41:expr, $xstep:expr) => {
-        unsafe extern "C" fn $func_name(
+        unsafe fn $func_name(
             top_y: *const u8,    /* WEBP_RESTRICT */
             bottom_y: *const u8, /* WEBP_RESTRICT */
             top_u: *const u8,    /* WEBP_RESTRICT */
@@ -332,7 +332,7 @@ pub unsafe fn WebPInitUpsamplersSSE41() {}
 #[cfg(all(target_feature = "sse4.1", not(feature = "webp_reduce_csp")))]
 macro_rules! yuv444_func {
     ($func_name:ident, $func:expr, $func_c:expr, $xstep:expr) => {
-        unsafe extern "C" fn $func_name(
+        unsafe fn $func_name(
             y: *const u8,
             u: *const u8,
             v: *const u8,
@@ -362,7 +362,7 @@ yuv444_func!(Yuv444ToRgb_SSE41, VP8YuvToRgb32_SSE41, WebPYuv444ToRgb_C, 3);
 yuv444_func!(Yuv444ToBgr_SSE41, VP8YuvToBgr32_SSE41, WebPYuv444ToBgr_C, 3);
 
 #[cfg(all(target_feature = "sse4.1", not(feature = "webp_reduce_csp")))]
-pub unsafe extern "C" fn WebPInitYUV444ConvertersSSE41() {
+pub unsafe fn WebPInitYUV444ConvertersSSE41() {
     unsafe {
         WebPYUV444Converters[WebpCspMode::MODE_RGB as usize] = Some(Yuv444ToRgb_SSE41);
         WebPYUV444Converters[WebpCspMode::MODE_BGR as usize] = Some(Yuv444ToBgr_SSE41);
@@ -370,7 +370,7 @@ pub unsafe extern "C" fn WebPInitYUV444ConvertersSSE41() {
 }
 
 #[cfg(not(all(target_feature = "sse4.1", not(feature = "webp_reduce_csp"))))]
-pub unsafe extern "C" fn WebPInitYUV444ConvertersSSE41() {}
+pub unsafe fn WebPInitYUV444ConvertersSSE41() {}
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]

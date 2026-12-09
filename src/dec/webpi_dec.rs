@@ -38,6 +38,9 @@ pub struct WebPDecParams {
     /// if not NULL, use alt decoding features
     pub options: *const WebPDecoderOptions,
 
+    /// Precise reason for a setup() failure, VP8_STATUS_OK otherwise.
+    pub status: VP8StatusCode,
+
     /// rescalers
     pub scaler_y: *mut WebPRescaler,
     pub scaler_u: *mut WebPRescaler,

@@ -7,9 +7,9 @@
 //
 //! SSE4 version of some decoding functions.
 
-// We only use SSE4.1 on x86_64.
+/// No-op SSE4.1 DSP initializer on non-x86_64 architectures.
 #[cfg(not(target_arch = "x86_64"))]
-pub fn VP8DspInitSSE41() {}
+pub(crate) fn VP8DspInitSSE41(_dsp: &mut crate::dsp::Vp8DecDsp) {}
 
 // When the target arch is x86_64, we provide the SSE4.1 implementation.
 #[cfg(target_arch = "x86_64")]
@@ -43,12 +43,10 @@ mod sse41 {
 
 //------------------------------------------------------------------------------
 // Entry point
+/// Installs SSE4.1 VP8 decoder DSP kernels into `dsp`.
 #[cfg(target_arch = "x86_64")]
-pub fn VP8DspInitSSE41() {
-    // This function is called to initialize the function pointers for prediction.
-    unsafe {
-        crate::dsp::VP8PredLuma16[3] = Some(sse41::HE16_SSE41);
-    }
+pub(crate) fn VP8DspInitSSE41(dsp: &mut crate::dsp::Vp8DecDsp) {
+    dsp.pred_luma16[3] = Some(sse41::HE16_SSE41);
 }
 
 #[cfg(test)]

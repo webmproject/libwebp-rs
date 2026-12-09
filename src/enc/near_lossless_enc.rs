@@ -152,6 +152,7 @@ fn near_lossless(
 
 /// Near lossless preprocessing in RGB color-space.
 #[cfg(feature = "webp_near_lossless")]
+#[must_use]
 pub fn vp8_apply_near_lossless(
     picture: *const WebPPicture,
     quality: c_int,
@@ -170,8 +171,8 @@ pub fn vp8_apply_near_lossless(
         for i in 0..ysize {
             unsafe {
                 memcpy(
-                    argb_dst.offset((i * xsize) as isize) as *mut c_void,
-                    (*picture).argb.offset((i * stride) as isize) as *const c_void,
+                    argb_dst.offset(i as isize * xsize as isize) as *mut c_void,
+                    (*picture).argb.offset(i as isize * stride as isize) as *const c_void,
                     (xsize as usize) * size_of::<u32>(),
                 );
             }

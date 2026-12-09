@@ -261,13 +261,13 @@ fn premultiply(x: u8, m: u32) -> u8 {
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
 unsafe fn apply_alpha<const SHUFFLE: c_int>(
-    rgbx: *mut u32,
+    rgba: *mut u8,
     zero: &__m128i,
     mask: &__m128i,
     mult: &__m128i,
 ) {
     unsafe {
-        let argb0 = _mm_loadu_si128(rgbx.cast());
+        let argb0 = _mm_loadu_si128(rgba.cast());
         let argb1_lo = _mm_unpacklo_epi8(argb0, *zero);
         let argb1_hi = _mm_unpackhi_epi8(argb0, *zero);
         let alpha0_lo = _mm_or_si128(argb1_lo, *mask);
@@ -284,7 +284,7 @@ unsafe fn apply_alpha<const SHUFFLE: c_int>(
         let a2_lo = _mm_srli_epi16(a1_lo, 7);
         let a2_hi = _mm_srli_epi16(a1_hi, 7);
         let a3 = _mm_packus_epi16(a2_lo, a2_hi);
-        _mm_storeu_si128(rgbx.cast(), a3);
+        _mm_storeu_si128(rgba.cast(), a3);
     }
 }
 
@@ -303,12 +303,11 @@ unsafe fn apply_alpha_multiply_sse2(
         const SPAN: c_int = 4;
         while h > 0 {
             h -= 1;
-            let rgbx = rgba as *mut u32;
             let mut i = 0;
             if alpha_first == 0 {
                 while i + SPAN <= w {
                     apply_alpha::<{ _MM_SHUFFLE(2, 3, 3, 3) }>(
-                        rgbx.add(i as usize),
+                        rgba.add(4 * i as usize),
                         &zero,
                         &mask,
                         &mult,
@@ -318,7 +317,7 @@ unsafe fn apply_alpha_multiply_sse2(
             } else {
                 while i + SPAN <= w {
                     apply_alpha::<{ _MM_SHUFFLE(0, 0, 0, 1) }>(
-                        rgbx.add(i as usize),
+                        rgba.add(4 * i as usize),
                         &zero,
                         &mask,
                         &mult,

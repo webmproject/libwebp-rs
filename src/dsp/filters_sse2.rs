@@ -433,16 +433,26 @@ unsafe fn gradient_unfilter_sse2(prev: *const u8, input: *const u8, output: *mut
 //------------------------------------------------------------------------------
 // Entry point
 
+/// Initializes the global `WebPUnfilters` and `WebPFilters` dispatch tables with SSE2
+/// implementations when compiled with SSE2 support.
+///
+/// # Safety
+///
+/// For the duration of this call, no other thread may concurrently read or write
+/// `WebPUnfilters` or `WebPFilters`, and no references to them may be live. Callers should
+/// invoke this through `crate::dsp::VP8FiltersInit`, which serializes initialization via its
+/// `LAST_CPU_INFO_USED` mutex.
 pub unsafe fn VP8FiltersInitSSE2() {
+    // SAFETY: The `# Safety` precondition guarantees no other thread concurrently reads or
+    // writes `WebPUnfilters` or `WebPFilters` and no references to them are live, so mutating
+    // these `static mut` arrays is free of data races and aliasing violations. The indices
+    // `WebPFilterType::{Horizontal, Vertical, Gradient} as usize` (`1`, `2`, `3`) are in bounds
+    // of `[_; WebPFilterType::Last as usize]` (length `4`).
     unsafe {
         #[cfg(target_feature = "sse2")]
         {
             WebPUnfilters[WebPFilterType::Horizontal as usize] = Some(horizontal_unfilter_sse2);
-            // TODO(b/492460837): Clean up the cfg because the bug is fixed.
-            // TODO(crbug.com/654974)
-            if cfg!(not(feature = "chrome")) {
-                WebPUnfilters[WebPFilterType::Vertical as usize] = Some(vertical_unfilter_sse2);
-            }
+            WebPUnfilters[WebPFilterType::Vertical as usize] = Some(vertical_unfilter_sse2);
             WebPUnfilters[WebPFilterType::Gradient as usize] = Some(gradient_unfilter_sse2);
 
             WebPFilters[WebPFilterType::Horizontal as usize] = Some(horizontal_filter_sse2);
@@ -459,25 +469,32 @@ mod tests {
 
     #[gtest]
     fn test_vp8_filters_init_sse2() -> Result<()> {
-        unsafe {
-            VP8FiltersInitSSE2();
-            verify_true!(WebPUnfilters[WebPFilterType::Horizontal as usize].is_some())?;
-            if cfg!(not(feature = "chrome")) {
-                verify_eq!(
-                    WebPUnfilters[WebPFilterType::Vertical as usize].map(|f| f as *const ()),
-                    Some(vertical_unfilter_sse2 as *const ())
-                )?;
-            } else {
-                verify_ne!(
-                    WebPUnfilters[WebPFilterType::Vertical as usize].map(|f| f as *const ()),
-                    Some(vertical_unfilter_sse2 as *const ())
-                )?;
-            }
-            verify_true!(WebPUnfilters[WebPFilterType::Gradient as usize].is_some())?;
-            verify_true!(WebPFilters[WebPFilterType::Horizontal as usize].is_some())?;
-            verify_true!(WebPFilters[WebPFilterType::Vertical as usize].is_some())?;
-            verify_true!(WebPFilters[WebPFilterType::Gradient as usize].is_some())?;
-        }
+        // Some tests temporarily replace `VP8GetCPUInfo` while holding `CPU_TEST_LOCK`, which would
+        // make `VP8FiltersInit` select the non-SIMD functions.
+        let _lock = crate::CPU_TEST_LOCK.lock().expect("CPU_TEST_LOCK poisoned");
+        // SAFETY: `VP8FiltersInit` serializes table initialization via its `LAST_CPU_INFO_USED`
+        // mutex and `CPU_TEST_LOCK` keeps `VP8GetCPUInfo` unchanged, so reading the initialized
+        // function pointers from `WebPUnfilters` and `WebPFilters` afterwards is race-free.
+        let (h_unfilter, v_unfilter, g_unfilter, h_filter, v_filter, g_filter) = unsafe {
+            crate::dsp::VP8FiltersInit();
+            (
+                WebPUnfilters[WebPFilterType::Horizontal as usize],
+                WebPUnfilters[WebPFilterType::Vertical as usize],
+                WebPUnfilters[WebPFilterType::Gradient as usize],
+                WebPFilters[WebPFilterType::Horizontal as usize],
+                WebPFilters[WebPFilterType::Vertical as usize],
+                WebPFilters[WebPFilterType::Gradient as usize],
+            )
+        };
+        verify_eq!(
+            h_unfilter.map(|f| f as *const ()),
+            Some(horizontal_unfilter_sse2 as *const ())
+        )?;
+        verify_eq!(v_unfilter.map(|f| f as *const ()), Some(vertical_unfilter_sse2 as *const ()))?;
+        verify_eq!(g_unfilter.map(|f| f as *const ()), Some(gradient_unfilter_sse2 as *const ()))?;
+        verify_eq!(h_filter.map(|f| f as *const ()), Some(horizontal_filter_sse2 as *const ()))?;
+        verify_eq!(v_filter.map(|f| f as *const ()), Some(vertical_filter_sse2 as *const ()))?;
+        verify_eq!(g_filter.map(|f| f as *const ()), Some(gradient_filter_sse2 as *const ()))?;
         Ok(())
     }
 
@@ -489,12 +506,22 @@ mod tests {
 
     #[gtest]
     fn test_horizontal_filter_sse2() -> Result<()> {
+        // Some tests temporarily replace `VP8GetCPUInfo` while holding `CPU_TEST_LOCK`, which would
+        // make `VP8FiltersInit` select the non-SIMD functions.
+        let _lock = crate::CPU_TEST_LOCK.lock().expect("CPU_TEST_LOCK poisoned");
+        // SAFETY: `VP8FiltersInit` serializes table initialization via its `LAST_CPU_INFO_USED`
+        // mutex and `CPU_TEST_LOCK` keeps `VP8GetCPUInfo` unchanged, so reading the initialized
+        // function pointer from `WebPFilters` afterwards is race-free.
+        let filter = unsafe {
+            crate::dsp::VP8FiltersInit();
+            WebPFilters[WebPFilterType::Horizontal as usize]
+        };
+        verify_eq!(filter.map(|f| f as *const ()), Some(horizontal_filter_sse2 as *const ()))?;
+        let mut output: [u8; 18] = [0; 18];
+        let expected: [u8; 18] = [10, 1, 1, 1, 1, 1, 1, 1, 1, 10, 1, 1, 1, 1, 1, 1, 1, 1];
+        // SAFETY: `TEST_INPUT` and `output` are disjoint 18-byte arrays matching
+        // `TEST_HEIGHT * TEST_STRIDE = 2 * 9 = 18` with `TEST_STRIDE == TEST_WIDTH == 9`.
         unsafe {
-            VP8FiltersInitSSE2();
-            let filter = WebPFilters[WebPFilterType::Horizontal as usize];
-            verify_true!(filter.is_some())?;
-            let mut output: [u8; 18] = [0; 18];
-            let expected: [u8; 18] = [10, 1, 1, 1, 1, 1, 1, 1, 1, 10, 1, 1, 1, 1, 1, 1, 1, 1];
             filter.unwrap()(
                 TEST_INPUT.as_ptr(),
                 TEST_WIDTH,
@@ -502,20 +529,30 @@ mod tests {
                 TEST_STRIDE,
                 output.as_mut_ptr(),
             );
-            verify_eq!(output, expected)?;
         }
+        verify_eq!(output, expected)?;
         Ok(())
     }
 
     #[gtest]
     fn test_vertical_filter_sse2() -> Result<()> {
+        // Some tests temporarily replace `VP8GetCPUInfo` while holding `CPU_TEST_LOCK`, which would
+        // make `VP8FiltersInit` select the non-SIMD functions.
+        let _lock = crate::CPU_TEST_LOCK.lock().expect("CPU_TEST_LOCK poisoned");
+        // SAFETY: `VP8FiltersInit` serializes table initialization via its `LAST_CPU_INFO_USED`
+        // mutex and `CPU_TEST_LOCK` keeps `VP8GetCPUInfo` unchanged, so reading the initialized
+        // function pointer from `WebPFilters` afterwards is race-free.
+        let filter = unsafe {
+            crate::dsp::VP8FiltersInit();
+            WebPFilters[WebPFilterType::Vertical as usize]
+        };
+        verify_eq!(filter.map(|f| f as *const ()), Some(vertical_filter_sse2 as *const ()))?;
+        let mut output: [u8; 18] = [0; 18];
+        let expected: [u8; 18] =
+            [10, 1, 1, 1, 1, 1, 1, 1, 1, 10, 10, 10, 10, 10, 10, 10, 10, 10];
+        // SAFETY: `TEST_INPUT` and `output` are disjoint 18-byte arrays matching
+        // `TEST_HEIGHT * TEST_STRIDE = 2 * 9 = 18` with `TEST_STRIDE == TEST_WIDTH == 9`.
         unsafe {
-            VP8FiltersInitSSE2();
-            let filter = WebPFilters[WebPFilterType::Vertical as usize];
-            verify_true!(filter.is_some())?;
-            let mut output: [u8; 18] = [0; 18];
-            let expected: [u8; 18] =
-                [10, 1, 1, 1, 1, 1, 1, 1, 1, 10, 10, 10, 10, 10, 10, 10, 10, 10];
             filter.unwrap()(
                 TEST_INPUT.as_ptr(),
                 TEST_WIDTH,
@@ -523,19 +560,29 @@ mod tests {
                 TEST_STRIDE,
                 output.as_mut_ptr(),
             );
-            verify_eq!(output, expected)?;
         }
+        verify_eq!(output, expected)?;
         Ok(())
     }
 
     #[gtest]
     fn test_gradient_filter_sse2() -> Result<()> {
+        // Some tests temporarily replace `VP8GetCPUInfo` while holding `CPU_TEST_LOCK`, which would
+        // make `VP8FiltersInit` select the non-SIMD functions.
+        let _lock = crate::CPU_TEST_LOCK.lock().expect("CPU_TEST_LOCK poisoned");
+        // SAFETY: `VP8FiltersInit` serializes table initialization via its `LAST_CPU_INFO_USED`
+        // mutex and `CPU_TEST_LOCK` keeps `VP8GetCPUInfo` unchanged, so reading the initialized
+        // function pointer from `WebPFilters` afterwards is race-free.
+        let filter = unsafe {
+            crate::dsp::VP8FiltersInit();
+            WebPFilters[WebPFilterType::Gradient as usize]
+        };
+        verify_eq!(filter.map(|f| f as *const ()), Some(gradient_filter_sse2 as *const ()))?;
+        let mut output: [u8; 18] = [0; 18];
+        let expected: [u8; 18] = [10, 1, 1, 1, 1, 1, 1, 1, 1, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+        // SAFETY: `TEST_INPUT` and `output` are disjoint 18-byte arrays matching
+        // `TEST_HEIGHT * TEST_STRIDE = 2 * 9 = 18` with `TEST_STRIDE == TEST_WIDTH == 9`.
         unsafe {
-            VP8FiltersInitSSE2();
-            let filter = WebPFilters[WebPFilterType::Gradient as usize];
-            verify_true!(filter.is_some())?;
-            let mut output: [u8; 18] = [0; 18];
-            let expected: [u8; 18] = [10, 1, 1, 1, 1, 1, 1, 1, 1, 10, 0, 0, 0, 0, 0, 0, 0, 0];
             filter.unwrap()(
                 TEST_INPUT.as_ptr(),
                 TEST_WIDTH,
@@ -543,8 +590,8 @@ mod tests {
                 TEST_STRIDE,
                 output.as_mut_ptr(),
             );
-            verify_eq!(output, expected)?;
         }
+        verify_eq!(output, expected)?;
         Ok(())
     }
 }

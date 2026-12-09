@@ -8,11 +8,11 @@
 //! distortion calculation
 
 use crate::dsp::{
-    CPUFeature, VP8AccumulateSSEFunc, VP8DistoStats, VP8GetCPUInfo, VP8SSIMDspInitSSE2,
+    get_vp8_cpu_info, CPUFeature, VP8AccumulateSSEFunc, VP8DistoStats, VP8SSIMDspInitSSE2,
     VP8SSIMGetClippedFunc, VP8SSIMGetFunc, VP8_SSIM_KERNEL,
 };
 use crate::webp_dsp_init_func;
-use libc::{c_double, c_int, c_void};
+use libc::{c_double, c_int, c_void, ptrdiff_t};
 
 //------------------------------------------------------------------------------
 
@@ -53,22 +53,22 @@ fn ssim_calculation(stats: &VP8DistoStats, n: u32 /* num samples */) -> c_double
 /// Compute the final SSIM value
 /// The non-clipped version assumes stats->w = (2 * VP8_SSIM_KERNEL + 1)^2.
 #[cfg(not(feature = "webp_reduce_size"))]
-pub fn VP8SSIMFromStats(stats: *const VP8DistoStats) -> c_double {
-    unsafe { ssim_calculation(&*stats, WEIGHT_SUM) }
+pub fn VP8SSIMFromStats(stats: &VP8DistoStats) -> c_double {
+    ssim_calculation(stats, WEIGHT_SUM)
 }
 
 /// Compute the final SSIM value
 #[cfg(not(feature = "webp_reduce_size"))]
-pub fn VP8SSIMFromStatsClipped(stats: *const VP8DistoStats) -> c_double {
-    unsafe { ssim_calculation(&*stats, (*stats).w) }
+pub fn VP8SSIMFromStatsClipped(stats: &VP8DistoStats) -> c_double {
+    ssim_calculation(stats, stats.w)
 }
 
 #[cfg(not(feature = "webp_reduce_size"))]
 unsafe fn ssim_get_clipped_rust(
     mut src1: *const u8,
-    stride1: c_int,
+    stride1: ptrdiff_t,
     mut src2: *const u8,
-    stride2: c_int,
+    stride2: ptrdiff_t,
     xo: c_int,
     yo: c_int,
     w: c_int,
@@ -80,8 +80,8 @@ unsafe fn ssim_get_clipped_rust(
         let ymax = (yo + VP8_SSIM_KERNEL).min(h - 1);
         let xmin = (xo - VP8_SSIM_KERNEL).max(0);
         let xmax = (xo + VP8_SSIM_KERNEL).min(w - 1);
-        src1 = src1.offset((ymin * stride1) as isize);
-        src2 = src2.offset((ymin * stride2) as isize);
+        src1 = src1.offset(ymin as isize * stride1);
+        src2 = src2.offset(ymin as isize * stride2);
         for y in ymin..=ymax {
             for x in xmin..=xmax {
                 let w = WEIGHT[(VP8_SSIM_KERNEL + x - xo) as usize]
@@ -95,8 +95,8 @@ unsafe fn ssim_get_clipped_rust(
                 stats.xym += w * s1 * s2;
                 stats.yym += w * s2 * s2;
             }
-            src1 = src1.offset(stride1 as isize);
-            src2 = src2.offset(stride2 as isize);
+            src1 = src1.wrapping_offset(stride1);
+            src2 = src2.wrapping_offset(stride2);
         }
         VP8SSIMFromStatsClipped(&stats)
     }
@@ -105,9 +105,9 @@ unsafe fn ssim_get_clipped_rust(
 #[cfg(not(feature = "webp_reduce_size"))]
 unsafe fn ssim_get_rust(
     mut src1: *const u8,
-    stride1: c_int,
+    stride1: ptrdiff_t,
     mut src2: *const u8,
-    stride2: c_int,
+    stride2: ptrdiff_t,
 ) -> c_double {
     unsafe {
         let mut stats = VP8DistoStats { w: 0, xm: 0, ym: 0, xxm: 0, xym: 0, yym: 0 };
@@ -122,8 +122,8 @@ unsafe fn ssim_get_rust(
                 stats.xym += w * s1 * s2;
                 stats.yym += w * s2 * s2;
             }
-            src1 = src1.offset(stride1 as isize);
-            src2 = src2.offset(stride2 as isize);
+            src1 = src1.wrapping_offset(stride1);
+            src2 = src2.wrapping_offset(stride2);
         }
         VP8SSIMFromStats(&stats)
     }
@@ -175,7 +175,7 @@ webp_dsp_init_func!(vp8_ssim_dsp_init, {
             std::ptr::write(&raw mut VP8AccumulateSSE, Some(accumulate_sse_rust));
         }
 
-        if let Some(get_cpu_info) = (&raw const VP8GetCPUInfo).read() {
+        if let Some(get_cpu_info) = get_vp8_cpu_info() {
             if get_cpu_info(CPUFeature::Sse2) != 0 {
                 VP8SSIMDspInitSSE2();
             }
@@ -244,9 +244,9 @@ mod tests {
     fn test_ssim_get_clipped_c() -> Result<()> {
         let width = 8;
         let height = 8;
-        let stride = 8;
-        let src1 = vec![128u8; (stride * height) as usize];
-        let src2 = vec![128u8; (stride * height) as usize];
+        let stride: ptrdiff_t = 8;
+        let src1 = vec![128u8; (stride as usize) * (height as usize)];
+        let src2 = vec![128u8; (stride as usize) * (height as usize)];
 
         unsafe {
             // Test center
@@ -285,9 +285,9 @@ mod tests {
         // We need at least 7x7 buffer.
         let width = 8;
         let height = 8;
-        let stride = 8;
-        let src1 = vec![10u8; (stride * height) as usize];
-        let mut src2 = vec![10u8; (stride * height) as usize];
+        let stride: ptrdiff_t = 8;
+        let src1 = vec![10u8; (stride as usize) * (height as usize)];
+        let mut src2 = vec![10u8; (stride as usize) * (height as usize)];
         // Introduce some difference
         src2[0] = 20;
 

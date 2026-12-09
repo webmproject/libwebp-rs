@@ -60,15 +60,12 @@ unsafe fn itransform_one_sse2(
         //
         // To be able to use signed 16-bit integers, we use the following trick to
         // have constants within range:
-        // - Associated constants are obtained by subtracting the 16-bit fixed point
-        //   version of one:
-        //      k = K - (1 << 16)  =>  K = k + (1 << 16)
-        //      K1 = 85267  =>  k1 =  20091
-        //      K2 = 35468  =>  k2 = -30068
-        // - The multiplication of a variable by a constant become the sum of the
-        //   variable and the multiplication of that variable by the associated
-        //   constant:
-        //      (x * K) >> 16 = (x * (k + (1 << 16))) >> 16 = ((x * k ) >> 16) + x
+        // - Associated constants are obtained by subtracting the 16-bit fixed point version of one:
+        //   k = K - (1 << 16)  =>  K = k + (1 << 16) K1 = 85627  =>  k1 =  20091 K2 = 35468  =>  k2
+        //   = -30068
+        // - The multiplication of a variable by a constant become the sum of the variable and the
+        //   multiplication of that variable by the associated constant: (x * K) >> 16 = (x * (k +
+        //   (1 << 16))) >> 16 = ((x * k ) >> 16) + x
         let k1k2 = _mm_set_epi16(-30068, -30068, -30068, -30068, 20091, 20091, 20091, 20091);
         let k2k1 = _mm_set_epi16(20091, 20091, 20091, 20091, -30068, -30068, -30068, -30068);
         let zero = _mm_setzero_si128();
@@ -216,21 +213,14 @@ unsafe fn itransform_two_sse2(
         //
         // To be able to use signed 16-bit integers, we use the following trick to
         // have constants within range:
-        // - Associated constants are obtained by subtracting the 16-bit fixed point
-        //   version of one:
-        //      k = K - (1 << 16)  =>  K = k + (1 << 16)
-        //      K1 = 85267  =>  k1 =  20091
-        //      K2 = 35468  =>  k2 = -30068
-        // - The multiplication of a variable by a constant become the sum of the
-        //   variable and the multiplication of that variable by the associated
-        //   constant:
-        //      (x * K) >> 16 = (x * (k + (1 << 16))) >> 16 = ((x * k ) >> 16) + x
+        // - Associated constants are obtained by subtracting the 16-bit fixed point version of one:
+        //   k = K - (1 << 16)  =>  K = k + (1 << 16) K1 = 85627  =>  k1 =  20091 K2 = 35468  =>  k2
+        //   = -30068
+        // - The multiplication of a variable by a constant become the sum of the variable and the
+        //   multiplication of that variable by the associated constant: (x * K) >> 16 = (x * (k +
+        //   (1 << 16))) >> 16 = ((x * k ) >> 16) + x
         let k1 = _mm_set1_epi16(20091);
         let k2 = _mm_set1_epi16(-30068);
-        let mut t0 = _mm_setzero_si128();
-        let mut t1 = _mm_setzero_si128();
-        let mut t2 = _mm_setzero_si128();
-        let mut t3 = _mm_setzero_si128();
 
         // Load and concatenate the transform coefficients (we'll do two inverse
         // transforms in parallel).
@@ -252,7 +242,7 @@ unsafe fn itransform_two_sse2(
         };
 
         // Vertical pass and subsequent transpose.
-        {
+        let [t0, t1, t2, t3] = {
             // First pass, c and d calculations are longer because of the "trick"
             // multiplications.
             let a = _mm_add_epi16(in0, in2);
@@ -277,11 +267,11 @@ unsafe fn itransform_two_sse2(
             let tmp3 = _mm_sub_epi16(a, d);
 
             // Transpose the two 4x4.
-            vp8_transpose_2_4x4_16b(&tmp0, &tmp1, &tmp2, &tmp3, &mut t0, &mut t1, &mut t2, &mut t3);
-        }
+            vp8_transpose_2_4x4_16b([tmp0, tmp1, tmp2, tmp3])
+        };
 
         // Horizontal pass and subsequent transpose.
-        {
+        let [t0, t1, t2, t3] = {
             // First pass, c and d calculations are longer because of the "trick"
             // multiplications.
             let four = _mm_set1_epi16(4);
@@ -312,10 +302,8 @@ unsafe fn itransform_two_sse2(
             let shifted3 = _mm_srai_epi16(tmp3, 3);
 
             // Transpose the two 4x4.
-            vp8_transpose_2_4x4_16b(
-                &shifted0, &shifted1, &shifted2, &shifted3, &mut t0, &mut t1, &mut t2, &mut t3,
-            );
-        }
+            vp8_transpose_2_4x4_16b([shifted0, shifted1, shifted2, shifted3])
+        };
 
         // Add inverse transform to 'ref' and store.
         {
@@ -646,7 +634,7 @@ unsafe fn collect_histogram_sse2(
     pred: *const u8, // WEBP_RESTRICT
     start_block: c_int,
     end_block: c_int,
-    histo: *mut VP8Histogram, // WEBP_RESTRICT
+    histo: &mut VP8Histogram, // WEBP_RESTRICT
 ) {
     unsafe {
         let zero = _mm_setzero_si128();
@@ -910,7 +898,7 @@ unsafe fn dc8uv_sse2(
         let top_values = _mm_loadl_epi64(top as *const __m128i);
         let left_values = _mm_loadl_epi64(left as *const __m128i);
         let combined = _mm_unpacklo_epi64(top_values, left_values);
-        let dc = vp8_horizontal_add8b(&combined) + 8;
+        let dc = vp8_horizontal_add8b(combined) + 8;
         put8x8uv_sse2((dc >> 4) as u8, dst);
     }
 }
@@ -986,7 +974,7 @@ unsafe fn dc16_sse2(
     unsafe {
         let top_row = _mm_loadu_si128(top as *const __m128i);
         let left_row = _mm_loadu_si128(left as *const __m128i);
-        let dc = vp8_horizontal_add8b(&top_row) + vp8_horizontal_add8b(&left_row) + 16;
+        let dc = vp8_horizontal_add8b(top_row) + vp8_horizontal_add8b(left_row) + 16;
         put16_sse2((dc >> 5) as u8, dst);
     }
 }
@@ -999,7 +987,7 @@ unsafe fn dc16_no_left_sse2(
 ) {
     unsafe {
         let top_row = _mm_loadu_si128(top as *const __m128i);
-        let dc = vp8_horizontal_add8b(&top_row) + 8;
+        let dc = vp8_horizontal_add8b(top_row) + 8;
         put16_sse2((dc >> 4) as u8, dst);
     }
 }
@@ -1053,9 +1041,21 @@ unsafe fn dc16_mode_sse2(
 //------------------------------------------------------------------------------
 // 4x4 predictions
 
+/// # Safety
+///
+/// The caller must ensure that for the duration of this call:
+/// - Evaluating `x + y * BPS as usize` does not overflow `usize`, and the
+///   resulting offset does not exceed `isize::MAX as usize`.
+/// - `dst` points into a live allocation with at least `x + y * BPS as usize`
+///   bytes remaining (without `usize` address wraparound), so the resulting
+///   pointer stays within or one byte past the end of that allocation.
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
-fn dst_func(dst: *mut u8, x: usize, y: usize) -> *mut u8 {
+unsafe fn dst_func(dst: *mut u8, x: usize, y: usize) -> *mut u8 {
+    // SAFETY: By `# Safety`, evaluating `x + y * BPS as usize` does not
+    // overflow `usize` or exceed `isize::MAX as usize`, and offsetting `dst`
+    // by that byte count does not wrap `usize` and stays within (or one byte
+    // past the end of) `dst`'s live allocation, satisfying `core::ptr::add`.
     unsafe { dst.add(x + y * BPS as usize) }
 }
 
@@ -1616,7 +1616,7 @@ unsafe fn t_transform_sse2(
         let zero = _mm_setzero_si128();
 
         // Load and combine inputs.
-        let (mut tmp_0, mut tmp_1, mut tmp_2, mut tmp_3) = {
+        let (tmp_0, tmp_1, tmp_2, tmp_3) = {
             let in_a_0 = _mm_loadl_epi64(in_a.add(BPS as usize * 0) as *const __m128i);
             let in_a_1 = _mm_loadl_epi64(in_a.add(BPS as usize * 1) as *const __m128i);
             let in_a_2 = _mm_loadl_epi64(in_a.add(BPS as usize * 2) as *const __m128i);
@@ -1645,7 +1645,7 @@ unsafe fn t_transform_sse2(
 
         // Vertical pass first to avoid a transpose (vertical and horizontal passes
         // are commutative because w/kWeightY is symmetric) and subsequent transpose.
-        {
+        let [tmp_0, tmp_1, tmp_2, tmp_3] = {
             // Calculate a and b (two 4x4 at once).
             let a0 = _mm_add_epi16(tmp_0, tmp_2);
             let a1 = _mm_add_epi16(tmp_1, tmp_3);
@@ -1661,10 +1661,8 @@ unsafe fn t_transform_sse2(
             // a30 a31 a32 a33   b30 b31 b32 b33
 
             // Transpose the two 4x4.
-            vp8_transpose_2_4x4_16b(
-                &b0, &b1, &b2, &b3, &mut tmp_0, &mut tmp_1, &mut tmp_2, &mut tmp_3,
-            );
-        }
+            vp8_transpose_2_4x4_16b([b0, b1, b2, b3])
+        };
 
         // Horizontal pass and difference of weighted sums.
         {

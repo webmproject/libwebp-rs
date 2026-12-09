@@ -13,7 +13,6 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 use libc::{c_char, c_double, c_int, c_void, size_t};
-use std::mem;
 
 pub type LocalPngAllocSize = size_t;
 
@@ -89,6 +88,7 @@ unsafe extern "C" {
 #[cfg(feature = "have_png")]
 #[link(name = "png")]
 unsafe extern "C" {
+    pub fn png_sig_cmp(sig: png_bytep, start: size_t, num_to_check: size_t) -> c_int;
     pub fn png_longjmp(png_ptr: png_const_structp, val: c_int) -> !;
     pub fn png_get_header_ver(png_ptr: png_const_structp) -> *const c_char;
     pub fn png_create_read_struct_2(
@@ -215,8 +215,39 @@ unsafe extern "C" {
     pub fn png_write_end(png_ptr: png_structp, info_ptr: png_infop);
 }
 
+// C forwarders defined in imageio/png_cfi_shims.c. Pass these to libpng
+// instead of the Rust callbacks: libpng's Universal CFI checks trap on a Rust
+// callee, because rustc does not emit the type hash they look for.
+// TODO(b/586036867): Remove once rustc emits the type hashes.
+//
+// SAFETY: imageio/png_cfi_shims.c defines each of these symbols with C linkage
+// and the signature declared here. `LocalPngAllocSize` and `size_t` stand for
+// libpng's `png_alloc_size_t` and `png_size_t`, which are both `size_t`, and
+// `*mut c_void` stands for `void*`.
+#[cfg(feature = "have_png")]
+unsafe extern "C" {
+    pub fn ImgIoPngDecErrorShim(png: png_structp, error: png_const_charp);
+    pub fn ImgIoPngDecErrorSilentShim(png: png_structp, error: png_const_charp);
+    pub fn ImgIoPngDecWarningSilentShim(png: png_structp, warning: png_const_charp);
+    pub fn ImgIoPngDecMallocShim(png: png_structp, size: LocalPngAllocSize) -> png_voidp;
+    pub fn ImgIoPngDecFreeShim(png: png_structp, ptr: png_voidp);
+    pub fn ImgIoPngDecReadShim(png: png_structp, data: png_bytep, length: size_t);
+    pub fn ImgIoPngEncErrorShim(png: png_structp, error: png_const_charp);
+    pub fn ImgIoPngJmpBuf(png: png_structp) -> *mut c_void;
+}
+
+/// Returns the `jmp_buf` of `png`, like libpng's `png_jmpbuf()` macro.
+///
+/// # Safety
+///
+/// The caller must ensure that `png` is non-null and points to a `png_struct`
+/// that libpng created and has not yet destroyed. The returned pointer is only
+/// valid until that `png_struct` is destroyed.
 #[cfg(feature = "have_png")]
 #[inline(always)]
 pub unsafe fn png_jmpbuf(png: png_structp) -> *mut c_void {
-    unsafe { png_set_longjmp_fn(png, Some(longjmp), mem::size_of::<[libc::c_long; 64]>()) }
+    // SAFETY: `ImgIoPngJmpBuf` expands libpng's `png_jmpbuf()` macro on `png`,
+    // which requires a live `png_struct`. The caller guarantees one, per this
+    // function's `# Safety` section.
+    unsafe { ImgIoPngJmpBuf(png) }
 }

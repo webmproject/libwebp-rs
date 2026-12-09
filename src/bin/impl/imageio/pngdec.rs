@@ -10,6 +10,9 @@
 use libc::{c_int, size_t};
 
 use crate::example_format_decode::metadata::Metadata;
+#[cfg(feature = "have_png")]
+#[doc(hidden)]
+pub use crate::example_format_decode::pngdec_impl::process_raw_profile;
 use webp_rs::webp::encode::WebPPicture;
 
 pub use super::pngdec_impl::*;

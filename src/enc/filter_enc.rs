@@ -8,15 +8,12 @@
 //! Selecting filter level
 
 use crate::dec::NUM_MB_SEGMENTS;
-use crate::dsp::{
-    VP8HFilter16i, VP8HFilter8i, VP8SSIMDspInit, VP8SSIMGetClipped, VP8SimpleHFilter16i,
-    VP8SimpleVFilter16i, VP8VFilter16i, VP8VFilter8i, BPS, VP8_SSIM_KERNEL,
-};
+use crate::dsp::{vp8_dec_dsp, VP8SSIMDspInit, VP8SSIMGetClipped, BPS, VP8_SSIM_KERNEL};
 use crate::enc::{
     VP8EncIterator, VP8SegmentInfo, MAX_LF_LEVELS, U_OFF_ENC, V_OFF_ENC, YUV_SIZE_ENC, Y_OFF_ENC,
 };
 
-use libc::{c_double, c_int, memcpy};
+use libc::{c_double, c_int, memcpy, ptrdiff_t};
 
 const MAX_DELTA_SIZE: usize = 64;
 
@@ -104,14 +101,15 @@ fn do_filter(it: *mut VP8EncIterator, level: c_int) {
         // copy current block to yuv_out2
         memcpy(y_dst.cast(), (*it).yuv_out.cast(), YUV_SIZE_ENC * size_of::<u8>());
 
+        let dsp = vp8_dec_dsp();
         if (*enc).filter_hdr.simple == 1 {
             // simple
-            VP8SimpleHFilter16i.expect("VP8SimpleHFilter16i must be set")(
+            dsp.simple_hfilter16i.expect("VP8SimpleHFilter16i must be set")(
                 y_dst,
                 BPS as c_int,
                 limit,
             );
-            VP8SimpleVFilter16i.expect("VP8SimpleVFilter16i must be set")(
+            dsp.simple_vfilter16i.expect("VP8SimpleVFilter16i must be set")(
                 y_dst,
                 BPS as c_int,
                 limit,
@@ -123,14 +121,14 @@ fn do_filter(it: *mut VP8EncIterator, level: c_int) {
                 15..40 => 1,
                 40.. => 2,
             };
-            VP8HFilter16i.expect("VP8HFilter16i must be set")(
+            dsp.hfilter16i.expect("VP8HFilter16i must be set")(
                 y_dst,
                 BPS as c_int,
                 limit,
                 ilevel,
                 hev_thresh,
             );
-            VP8HFilter8i.expect("VP8HFilter8i must be set")(
+            dsp.hfilter8i.expect("VP8HFilter8i must be set")(
                 u_dst,
                 v_dst,
                 BPS as c_int,
@@ -138,14 +136,14 @@ fn do_filter(it: *mut VP8EncIterator, level: c_int) {
                 ilevel,
                 hev_thresh,
             );
-            VP8VFilter16i.expect("VP8VFilter16i must be set")(
+            dsp.vfilter16i.expect("VP8VFilter16i must be set")(
                 y_dst,
                 BPS as c_int,
                 limit,
                 ilevel,
                 hev_thresh,
             );
-            VP8VFilter8i.expect("VP8VFilter8i must be set")(
+            dsp.vfilter8i.expect("VP8VFilter8i must be set")(
                 u_dst,
                 v_dst,
                 BPS as c_int,
@@ -160,19 +158,26 @@ fn do_filter(it: *mut VP8EncIterator, level: c_int) {
 //------------------------------------------------------------------------------
 // SSIM metric for one macroblock
 
+/// # Safety
+/// - `VP8SSIMDspInit()` must have been called before invoking this function, with no concurrent
+///   writes to `VP8SSIMGetClipped`.
 #[cfg(not(feature = "webp_reduce_size"))]
-fn get_mbssim(yuv1: *const u8, yuv2: *const u8) -> c_double {
+unsafe fn get_mbssim(yuv1: &[u8; YUV_SIZE_ENC], yuv2: &[u8; YUV_SIZE_ENC]) -> c_double {
     let mut sum: c_double = 0.;
 
     // compute SSIM in a 10 x 10 window
     for y in VP8_SSIM_KERNEL..(16 - VP8_SSIM_KERNEL) {
         for x in VP8_SSIM_KERNEL..(16 - VP8_SSIM_KERNEL) {
+            // SAFETY: By `# Safety`, reading `VP8SSIMGetClipped` copies the `Copy` function
+            // pointer by value after one-time `VP8SSIMDspInit()` initialization with no concurrent
+            // writes. With `Y_OFF_ENC == 0`, stride `BPS` (32), and dimensions `(16, 16)`, all
+            // clipped kernel reads stay within `YUV_SIZE_ENC` (512) bytes (max offset `495 < 512`).
             unsafe {
                 sum += VP8SSIMGetClipped.expect("VP8SSIMGetClipped must be set")(
-                    yuv1.wrapping_add(Y_OFF_ENC),
-                    BPS as c_int,
-                    yuv2.wrapping_add(Y_OFF_ENC),
-                    BPS as c_int,
+                    yuv1[Y_OFF_ENC..].as_ptr(),
+                    BPS as ptrdiff_t,
+                    yuv2[Y_OFF_ENC..].as_ptr(),
+                    BPS as ptrdiff_t,
                     x,
                     y,
                     16,
@@ -183,22 +188,27 @@ fn get_mbssim(yuv1: *const u8, yuv2: *const u8) -> c_double {
     }
     for x in 1..7 {
         for y in 1..7 {
+            // SAFETY: By `# Safety`, reading `VP8SSIMGetClipped` copies the `Copy` function
+            // pointer by value after one-time `VP8SSIMDspInit()` initialization with no concurrent
+            // writes. With `U_OFF_ENC == 16`, `V_OFF_ENC == 24`, stride `BPS` (32), and dimensions
+            // `(8, 8)`, all clipped kernel reads stay within `YUV_SIZE_ENC` (512) bytes (max
+            // offsets `247` and `255`, both `< 512`).
             unsafe {
                 sum += VP8SSIMGetClipped.expect("VP8SSIMGetClipped must be set")(
-                    yuv1.wrapping_add(U_OFF_ENC),
-                    BPS as c_int,
-                    yuv2.wrapping_add(U_OFF_ENC),
-                    BPS as c_int,
+                    yuv1[U_OFF_ENC..].as_ptr(),
+                    BPS as ptrdiff_t,
+                    yuv2[U_OFF_ENC..].as_ptr(),
+                    BPS as ptrdiff_t,
                     x,
                     y,
                     8,
                     8,
                 );
                 sum += VP8SSIMGetClipped.expect("VP8SSIMGetClipped must be set")(
-                    yuv1.wrapping_add(V_OFF_ENC),
-                    BPS as c_int,
-                    yuv2.wrapping_add(V_OFF_ENC),
-                    BPS as c_int,
+                    yuv1[V_OFF_ENC..].as_ptr(),
+                    BPS as ptrdiff_t,
+                    yuv2[V_OFF_ENC..].as_ptr(),
+                    BPS as ptrdiff_t,
                     x,
                     y,
                     8,
@@ -230,7 +240,17 @@ pub fn vp8_init_filter(it: *mut VP8EncIterator) {
     }
 }
 
-pub fn vp8_store_filter_stats(it: *mut VP8EncIterator) {
+/// # Safety
+/// - `it` must be non-null, aligned for `VP8EncIterator`, and point to a live `VP8EncIterator`
+///   initialized via `vp8_iterator_init`.
+/// - `(*it).enc` and `(*it).mb` must be non-null, aligned, and valid for reads (with
+///   `(*(*it).mb).segment() < NUM_MB_SEGMENTS`).
+/// - If `(*it).lf_stats` is non-null, it must be aligned and exclusively writable for the call,
+///   `(*it).yuv_in`, `(*it).yuv_out`, and `(*it).yuv_out2` must be non-null, disjoint, and point
+///   to live, fully initialized `YUV_SIZE_ENC`-byte (512-byte) regions within `it.yuv_mem` (with
+///   `yuv_out2` exclusively writable for `do_filter`), and `VP8SSIMDspInit()` must have been
+///   called with no concurrent writes to `VP8SSIMGetClipped`.
+pub unsafe fn vp8_store_filter_stats(it: *mut VP8EncIterator) {
     if cfg!(not(feature = "webp_reduce_size")) {
         unsafe {
             let enc = (*it).enc;
@@ -257,7 +277,15 @@ pub fn vp8_store_filter_stats(it: *mut VP8EncIterator) {
             }
 
             // Always try filter level  zero
-            (*(*it).lf_stats)[s as usize][0] += get_mbssim((*it).yuv_in, (*it).yuv_out);
+            // SAFETY: By `# Safety`, `(*it).yuv_in` and `(*it).yuv_out` are non-null, align-1,
+            // disjoint, and point to live, fully initialized `YUV_SIZE_ENC`-byte (512-byte)
+            // regions within `it.yuv_mem`; the shared references are read-only and expire before
+            // `do_filter` mutates `yuv_out2`; and `VP8SSIMDspInit()` has run with no concurrent
+            // writes to `VP8SSIMGetClipped`.
+            (*(*it).lf_stats)[s as usize][0] += get_mbssim(
+                &*(*it).yuv_in.cast::<[u8; YUV_SIZE_ENC]>(),
+                &*(*it).yuv_out.cast::<[u8; YUV_SIZE_ENC]>(),
+            );
 
             for d in (delta_min..=delta_max).step_by(step_size) {
                 let level = level0 + d;
@@ -265,8 +293,15 @@ pub fn vp8_store_filter_stats(it: *mut VP8EncIterator) {
                     continue;
                 }
                 do_filter(it, level);
-                (*(*it).lf_stats)[s as usize][level as usize] +=
-                    get_mbssim((*it).yuv_in, (*it).yuv_out2);
+                // SAFETY: By `# Safety`, `(*it).yuv_in` and `(*it).yuv_out2` are non-null,
+                // align-1, disjoint, and point to live, fully initialized `YUV_SIZE_ENC`-byte
+                // (512-byte) regions within `it.yuv_mem` (`do_filter` copies all `YUV_SIZE_ENC`
+                // bytes into `yuv_out2` before filtering); the shared references expire before the
+                // next `do_filter` call; and `VP8SSIMDspInit()` has run with no concurrent writes.
+                (*(*it).lf_stats)[s as usize][level as usize] += get_mbssim(
+                    &*(*it).yuv_in.cast::<[u8; YUV_SIZE_ENC]>(),
+                    &*(*it).yuv_out2.cast::<[u8; YUV_SIZE_ENC]>(),
+                );
             }
         }
     }

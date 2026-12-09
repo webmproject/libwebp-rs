@@ -146,7 +146,7 @@ unsafe fn upsample_last_block(tb: *const u8, bb: *const u8, num_pixels: usize, o
 #[inline]
 #[cfg(all(target_feature = "sse2", feature = "fancy_upsampling"))]
 unsafe fn convert2rgb_32(
-    func_32_sse2: unsafe extern "C" fn(*const u8, *const u8, *const u8, *mut u8),
+    func_32_sse2: unsafe fn(*const u8, *const u8, *const u8, *mut u8),
     xstep: usize,
     top_y: *const u8,
     bottom_y: *const u8,
@@ -172,7 +172,7 @@ unsafe fn convert2rgb_32(
 #[cfg(all(target_feature = "sse2", feature = "fancy_upsampling"))]
 macro_rules! sse2_upsample_func {
     ($func_name:ident, $func:expr, $func_32_sse2:expr, $xstep:expr, $func_type:ty) => {
-        unsafe extern "C" fn $func_name(
+        unsafe fn $func_name(
             top_y: *const u8,    /* WEBP_RESTRICT */
             bottom_y: *const u8, /* WEBP_RESTRICT */
             top_u: *const u8,    /* WEBP_RESTRICT */
@@ -355,7 +355,7 @@ pub unsafe fn WebPInitUpsamplersSSE2() {
 #[cfg(target_feature = "sse2")]
 macro_rules! yuv444_func {
     ($func_name:ident, $func:expr, $func_c:expr, $xstep:expr) => {
-        unsafe extern "C" fn $func_name(
+        unsafe fn $func_name(
             y: *const u8, // WEBP_RESTRICT
             u: *const u8, // WEBP_RESTRICT
             v: *const u8, // WEBP_RESTRICT

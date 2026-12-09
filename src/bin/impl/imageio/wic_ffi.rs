@@ -12,11 +12,11 @@ use webp_rs::webp::encode::WebPPicture;
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
-pub const E_FAIL: HRESULT = -2147467259; // 0x80004005
-pub const E_OUTOFMEMORY: HRESULT = -2147024882; // 0x8007000E
-pub const E_INVALIDARG: HRESULT = -2147024809; // 0x80070057
-pub const REGDB_E_CLASSNOTREG: HRESULT = -2147221164; // 0x80040154
-pub const WINCODEC_ERR_UNSUPPORTEDOPERATION: HRESULT = -2144362489; // 0x88982F87
+pub const E_FAIL: HRESULT = 0x8000_4005_u32 as HRESULT;
+pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as HRESULT;
+pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as HRESULT;
+pub const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154_u32 as HRESULT;
+pub const WINCODEC_ERR_UNSUPPORTEDOPERATION: HRESULT = 0x8898_2F81_u32 as HRESULT;
 
 pub const CLSCTX_INPROC_SERVER: u32 = 1;
 pub const STGM_READ: u32 = 0;
@@ -90,13 +90,14 @@ pub const GUID_NULL_: GUID = make_guid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 pub const GUID_ContainerFormatWebp_: GUID =
     make_guid(0xe094b0e2, 0x67f2, 0x45b3, 0xb0, 0xea, 0x11, 0x53, 0x37, 0xca, 0x7c, 0xf3);
 pub const GUID_ContainerFormatBmp: GUID =
-    make_guid(0x0e12904b, 0xfbe4, 0x4788, 0xa4, 0xfa, 0x46, 0x1d, 0x98, 0xdf, 0xb8, 0x8d);
+    make_guid(0x0af1d87e, 0xfcfe, 0x4188, 0xbd, 0xeb, 0xa7, 0x90, 0x64, 0x71, 0xcb, 0xe3);
 pub const GUID_ContainerFormatPng: GUID =
-    make_guid(0x1b7eafaa, 0x897f, 0x4704, 0xbd, 0x81, 0x0f, 0x00, 0x57, 0x41, 0xbf, 0xee);
+    make_guid(0x1b7cfaf4, 0x713f, 0x473c, 0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf);
 pub const GUID_ContainerFormatTiff: GUID =
-    make_guid(0x163bcc30, 0xe2e9, 0x4f0b, 0x96, 0x1d, 0xa3, 0xe9, 0xfb, 0xb7, 0x88, 0xa3);
+    make_guid(0x163bcc30, 0xe2e9, 0x4f0b, 0x96, 0x1d, 0xa3, 0xe9, 0xfd, 0xb7, 0x88, 0xa3);
 
-pub const GUID_WICPixelFormatUndefined: GUID = make_guid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+pub const GUID_WICPixelFormatUndefined: GUID =
+    make_guid(0x6fddc324, 0x4e03, 0x4bfe, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x00);
 pub const GUID_WICPixelFormat1bppIndexed: GUID =
     make_guid(0x6fddc324, 0x4e03, 0x4bfe, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x01);
 pub const GUID_WICPixelFormat2bppIndexed: GUID =
@@ -106,10 +107,11 @@ pub const GUID_WICPixelFormat4bppIndexed: GUID =
 pub const GUID_WICPixelFormat8bppIndexed: GUID =
     make_guid(0x6fddc324, 0x4e03, 0x4bfe, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x04);
 
+// Matches CLSID_WICImagingFactory2 under _WIN32_WINNT >= _WIN32_WINNT_WIN8 in wincodec.h.
 pub const CLSID_WICImagingFactory: GUID =
-    make_guid(0xec5ec888, 0xc395, 0x4314, 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0x47, 0x77);
+    make_guid(0x317d06e8, 0x5f24, 0x433d, 0xbd, 0xf7, 0x79, 0xce, 0x68, 0xd8, 0xab, 0xc2);
 pub const IID_IWICImagingFactory: GUID =
-    make_guid(0xec5ec888, 0xc395, 0x4314, 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0x47, 0x77);
+    make_guid(0xec5ec8a9, 0xc395, 0x4314, 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70);
 
 #[repr(C)]
 pub struct IUnknownVtbl {
@@ -383,9 +385,15 @@ pub struct IWICImagingFactoryVtbl {
     pub CreateBitmapScaler: *const c_void,
     pub CreateBitmapClipper: *const c_void,
     pub CreateBitmapFlipRotator: *const c_void,
+    pub CreateStream: *const c_void,
+    pub CreateColorContext: unsafe extern "system" fn(
+        this: *mut IWICImagingFactory,
+        ppIColorContext: *mut *mut IWICColorContext,
+    ) -> HRESULT,
+    pub CreateColorTransformer: *const c_void,
+    pub CreateBitmap: *const c_void,
     pub CreateBitmapFromSource: *const c_void,
     pub CreateBitmapFromSourceRect: *const c_void,
-    pub CreateBitmap: *const c_void,
     pub CreateBitmapFromMemory: *const c_void,
     pub CreateBitmapFromHBITMAP: *const c_void,
     pub CreateBitmapFromHICON: *const c_void,
@@ -394,10 +402,6 @@ pub struct IWICImagingFactoryVtbl {
     pub CreateFastMetadataEncoderFromFrameDecode: *const c_void,
     pub CreateQueryWriter: *const c_void,
     pub CreateQueryWriterFromReader: *const c_void,
-    pub CreateColorContext: unsafe extern "system" fn(
-        this: *mut IWICImagingFactory,
-        ppIColorContext: *mut *mut IWICColorContext,
-    ) -> HRESULT,
 }
 
 #[repr(C)]
@@ -405,6 +409,8 @@ pub struct IWICImagingFactory {
     pub lpVtbl: *const IWICImagingFactoryVtbl,
 }
 
+// SAFETY: Each declaration matches the ole32 prototype in <objbase.h> / <combaseapi.h>
+// (parameter types, return type, and the "system" calling convention).
 #[cfg_attr(target_os = "windows", link(name = "ole32"))]
 unsafe extern "system" {
     pub fn CoInitialize(pvReserved: *mut c_void) -> HRESULT;
@@ -423,6 +429,8 @@ unsafe extern "system" {
     pub fn GetHGlobalFromStream(pstm: *mut IStream, phglobal: *mut *mut c_void) -> HRESULT;
 }
 
+// SAFETY: Each declaration matches the shlwapi prototype in <shlwapi.h>
+// (parameter types, return type, and the "system" calling convention).
 #[cfg_attr(target_os = "windows", link(name = "shlwapi"))]
 unsafe extern "system" {
     pub fn SHCreateStreamOnFileA(
@@ -432,9 +440,13 @@ unsafe extern "system" {
     ) -> HRESULT;
 }
 
+// SAFETY: Each declaration matches the kernel32 prototype in Windows SDK headers
+// (memory, GetStdHandle, console, and WriteFile APIs; parameter types, return type, and
+// the "system" calling convention).
 #[cfg_attr(target_os = "windows", link(name = "kernel32"))]
 unsafe extern "system" {
     pub fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
+    pub fn GlobalFree(hMem: *mut c_void) -> *mut c_void;
     pub fn GlobalLock(hMem: *mut c_void) -> *mut c_void;
     pub fn GlobalUnlock(hMem: *mut c_void) -> BOOL;
     pub fn GlobalSize(hMem: *mut c_void) -> usize;
@@ -448,4 +460,70 @@ unsafe extern "system" {
         lpNumberOfBytesWritten: *mut DWORD,
         lpOverlapped: *mut c_void,
     ) -> BOOL;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use std::mem::{offset_of, size_of};
+
+    // Expected HRESULT and GUID values come from Windows SDK 10.0.26100.0
+    // (`um/winerror.h` and `um/wincodec.h` under
+    // `//third_party/windows_sdk/windows_sdk_11/files/include/10.0.26100.0/`).
+    #[gtest]
+    fn test_hresult_constants() {
+        expect_eq!(S_OK, 0);
+        expect_eq!(E_FAIL as u32, 0x8000_4005);
+        expect_eq!(E_OUTOFMEMORY as u32, 0x8007_000E);
+        expect_eq!(E_INVALIDARG as u32, 0x8007_0057);
+        expect_eq!(REGDB_E_CLASSNOTREG as u32, 0x8004_0154);
+        expect_eq!(WINCODEC_ERR_UNSUPPORTEDOPERATION as u32, 0x8898_2F81);
+    }
+
+    #[gtest]
+    fn test_windows_sdk_guids() {
+        expect_ne!(CLSID_WICImagingFactory, IID_IWICImagingFactory);
+        expect_eq!(
+            GUID_ContainerFormatBmp,
+            make_guid(0x0af1_d87e, 0xfcfe, 0x4188, 0xbd, 0xeb, 0xa7, 0x90, 0x64, 0x71, 0xcb, 0xe3)
+        );
+        expect_eq!(
+            GUID_ContainerFormatPng,
+            make_guid(0x1b7c_faf4, 0x713f, 0x473c, 0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf)
+        );
+        expect_eq!(
+            GUID_ContainerFormatTiff,
+            make_guid(0x163b_cc30, 0xe2e9, 0x4f0b, 0x96, 0x1d, 0xa3, 0xe9, 0xfd, 0xb7, 0x88, 0xa3)
+        );
+        expect_eq!(
+            GUID_WICPixelFormatUndefined,
+            make_guid(0x6fdd_c324, 0x4e03, 0x4bfe, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x00)
+        );
+        expect_eq!(
+            CLSID_WICImagingFactory,
+            make_guid(0x317d_06e8, 0x5f24, 0x433d, 0xbd, 0xf7, 0x79, 0xce, 0x68, 0xd8, 0xab, 0xc2)
+        );
+        expect_eq!(
+            IID_IWICImagingFactory,
+            make_guid(0xec5e_c8a9, 0xc395, 0x4314, 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70)
+        );
+    }
+
+    #[gtest]
+    fn test_iwic_imaging_factory_vtbl_slots() {
+        let ptr_size = size_of::<*const c_void>();
+        expect_eq!(size_of::<IWICImagingFactoryVtbl>(), 28 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateDecoderFromFilename), 3 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateDecoderFromStream), 4 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateEncoder), 8 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreatePalette), 9 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateFormatConverter), 10 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateStream), 14 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateColorContext), 15 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateColorTransformer), 16 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateBitmap), 17 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateBitmapFromSource), 18 * ptr_size);
+        expect_eq!(offset_of!(IWICImagingFactoryVtbl, CreateQueryWriterFromReader), 27 * ptr_size);
+    }
 }

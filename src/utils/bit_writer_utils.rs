@@ -90,15 +90,15 @@ pub struct VP8BitWriter {
 #[derive(Debug, Default)]
 pub struct VP8LBitWriter {
     /// bit accumulator
-    bits: Vp8lAtype,
+    pub bits: Vp8lAtype,
     /// number of bits used in accumulator
-    used: c_int,
+    pub used: c_int,
     /// start of buffer
-    buf: *mut u8,
+    pub buf: *mut u8,
     /// current write position
-    cur: *mut u8,
+    pub cur: *mut u8,
     /// end of buffer
-    end: *mut u8,
+    pub end: *mut u8,
     /// After all bits are written (vp8l_bit_writer_finish()), the caller must observe
     /// the state of 'error'. A value of 1 indicates that a memory allocation
     /// failure has happened during bit writing. A value of 0 indicates successful
@@ -109,20 +109,30 @@ pub struct VP8LBitWriter {
 //------------------------------------------------------------------------------
 // VP8BitWriter
 
-fn bit_writer_resize(bw: *mut VP8BitWriter, extra_size: size_t) -> bool {
-    let needed_size_64b = unsafe { (*bw).pos as u64 } + extra_size as u64;
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `bw.buf` is either null (in which case `bw.pos == 0` and `bw.max_pos == 0`)
+///   or points to an unaliased live buffer previously allocated by
+///   `webp_safe_malloc` with at least `bw.pos` readable bytes and at least
+///   `bw.max_pos` allocated bytes.
+/// - `(bw.pos as u64).checked_add(extra_size as u64)` does not overflow `u64`.
+///
+/// On returning `true`, `bw.max_pos >= bw.pos + extra_size` and any previous
+/// `bw.buf` may have been freed via `webp_safe_free` and replaced.
+#[must_use]
+unsafe fn bit_writer_resize(bw: &mut VP8BitWriter, extra_size: size_t) -> bool {
+    let needed_size_64b = (bw.pos as u64).wrapping_add(extra_size as u64);
     let needed_size = needed_size_64b as size_t;
     if needed_size_64b != needed_size as u64 {
-        unsafe {
-            (*bw).error = 1;
-        }
+        bw.error = 1;
         return false;
     }
-    if needed_size <= unsafe { (*bw).max_pos } {
+    if needed_size <= bw.max_pos {
         return true;
     }
     // If the following line wraps over 32bit, the test just after will catch it.
-    let mut new_size: size_t = 2 * unsafe { (*bw).max_pos };
+    let mut new_size: size_t = bw.max_pos.wrapping_mul(2);
     if new_size < needed_size {
         new_size = needed_size;
     }
@@ -131,24 +141,38 @@ fn bit_writer_resize(bw: *mut VP8BitWriter, extra_size: size_t) -> bool {
     }
     let new_buf = webp_safe_malloc(1u64, new_size);
     if new_buf.is_null() {
-        unsafe {
-            (*bw).error = 1;
-        }
+        bw.error = 1;
         return false;
     }
-    unsafe {
-        if (*bw).pos > 0 {
-            debug_assert!(!(*bw).buf.is_null());
-            ptr::copy_nonoverlapping((*bw).buf, new_buf as *mut u8, (*bw).pos);
+    if bw.pos > 0 {
+        debug_assert!(!bw.buf.is_null());
+        // SAFETY: By `bit_writer_resize`'s `# Safety` contract, `bw.buf` is valid for reading
+        // `bw.pos` bytes when `bw.pos > 0`, and `bw.pos as u64 + extra_size as u64` does not
+        // overflow `u64`. Combined with the cast-back check above, `needed_size == bw.pos +
+        // extra_size >= bw.pos`, so `new_buf` is a fresh non-overlapping allocation of
+        // `new_size >= needed_size >= bw.pos` writable bytes returned by `webp_safe_malloc`.
+        unsafe {
+            ptr::copy_nonoverlapping(bw.buf, new_buf as *mut u8, bw.pos);
         }
-        webp_safe_free((*bw).buf as *mut c_void);
-        (*bw).buf = new_buf as *mut u8;
-        (*bw).max_pos = new_size;
     }
+    webp_safe_free(bw.buf as *mut c_void);
+    bw.buf = new_buf as *mut u8;
+    bw.max_pos = new_size;
     true
 }
 
-fn flush(bw: *mut VP8BitWriter) {
+/// # Safety
+///
+/// The caller must ensure that `bw` is non-null, properly aligned for
+/// [`VP8BitWriter`], points to an initialized [`VP8BitWriter`] within a single
+/// live allocation (dereferenceable for `size_of::<VP8BitWriter>()` bytes), and
+/// is not concurrently accessed through any alias for the duration of this call.
+/// Additionally, `bw.buf` must either be null (with `bw.pos == 0` and
+/// `bw.max_pos == 0`) or point to an unaliased live allocation from
+/// `webp_safe_malloc` with at least `bw.pos` readable bytes and at least
+/// `bw.max_pos` allocated bytes, and `(bw.pos as u64) + (bw.run as u64 + 1)`
+/// must not overflow `u64`.
+unsafe fn flush(bw: *mut VP8BitWriter) {
     let s: c_int = 8 + unsafe { (*bw).nb_bits };
     let bits: i32 = unsafe { (*bw).value } >> s;
     debug_assert!(unsafe { (*bw).nb_bits } >= 0);
@@ -158,13 +182,18 @@ fn flush(bw: *mut VP8BitWriter) {
     }
     if (bits & 0xff) != 0xff {
         let mut pos: size_t = unsafe { (*bw).pos };
-        if !bit_writer_resize(
-            bw,
-            /* extra_size= */
-            (unsafe { (*bw).run } + 1)
-                .try_into()
-                .expect("number of outstanding bits + 1 should be representable as a usize"),
-        ) {
+        // SAFETY: By `flush`'s `# Safety` contract, `bw` is non-null, aligned, and points to an
+        // initialized `VP8BitWriter` within a single live allocation.
+        let extra_size: size_t = (unsafe { (*bw).run } + 1)
+            .try_into()
+            .expect("number of outstanding bits + 1 should be representable as a usize");
+        // SAFETY: By `flush`'s `# Safety` contract, `bw` is non-null, properly aligned,
+        // dereferenceable for `size_of::<VP8BitWriter>()` bytes within a single live allocation,
+        // initialized, and exclusively accessed for this call; `bw.buf` is either null with
+        // `bw.pos == 0` and `bw.max_pos == 0` or an unaliased live `webp_safe_malloc` buffer with
+        // at least `bw.pos` readable bytes and `bw.max_pos` allocated bytes; and
+        // `bw.pos as u64 + extra_size as u64` does not overflow `u64`.
+        if !unsafe { bit_writer_resize(&mut *bw, extra_size) } {
             return;
         }
         if (bits & 0x100) != 0 {
@@ -225,6 +254,16 @@ const K_NEW_RANGE: [u8; 128] = [
     229, 231, 233, 235, 237, 239, 241, 243, 245, 247, 249, 251, 253, 127,
 ];
 
+/// # Safety
+///
+/// The caller must ensure that `bw` is non-null, properly aligned for
+/// [`VP8BitWriter`], points to an initialized [`VP8BitWriter`] within a single
+/// live allocation, and is not concurrently accessed through any alias for the
+/// duration of this call. Additionally, `bw.buf` must either be null (with
+/// `bw.pos == 0` and `bw.max_pos == 0`) or point to an unaliased live
+/// allocation from `webp_safe_malloc` with at least `bw.pos` readable bytes and
+/// at least `bw.max_pos` allocated bytes, and `(bw.pos as u64) + (bw.run as u64 + 1)`
+/// must not overflow `u64`.
 pub unsafe fn vp8_put_bit(bw: *mut VP8BitWriter, bit: c_int, prob: c_int) -> c_int {
     let split: c_int = unsafe { ((*bw).range * prob) >> 8 };
     if bit != 0 {
@@ -246,7 +285,8 @@ pub unsafe fn vp8_put_bit(bw: *mut VP8BitWriter, bit: c_int, prob: c_int) -> c_i
             (*bw).nb_bits += shift as c_int;
         }
         if unsafe { (*bw).nb_bits } > 0 {
-            flush(bw);
+            // SAFETY: Upheld by `vp8_put_bit`'s `# Safety` contract.
+            unsafe { flush(bw) };
         }
     }
     bit
@@ -257,7 +297,11 @@ pub unsafe fn vp8_put_bit(bw: *mut VP8BitWriter, bit: c_int, prob: c_int) -> c_i
 /// The caller must ensure that `bw` is non-null, properly aligned for
 /// [`VP8BitWriter`], points to an initialized [`VP8BitWriter`] within a single
 /// live allocation, and is not concurrently accessed through any alias for the
-/// duration of this call.
+/// duration of this call. Additionally, `bw.buf` must either be null (with
+/// `bw.pos == 0` and `bw.max_pos == 0`) or point to an unaliased live
+/// allocation from `webp_safe_malloc` with at least `bw.pos` readable bytes and
+/// at least `bw.max_pos` allocated bytes, and `(bw.pos as u64) + (bw.run as u64 + 1)`
+/// must not overflow `u64`.
 pub unsafe fn vp8_put_bit_uniform(bw: *mut VP8BitWriter, bit: c_int) -> c_int {
     let split: i32 = unsafe { (*bw).range >> 1 };
     if bit != 0 {
@@ -277,7 +321,8 @@ pub unsafe fn vp8_put_bit_uniform(bw: *mut VP8BitWriter, bit: c_int) -> c_int {
             (*bw).nb_bits += 1;
         }
         if unsafe { (*bw).nb_bits } > 0 {
-            flush(bw);
+            // SAFETY: Upheld by `vp8_put_bit_uniform`'s `# Safety` contract.
+            unsafe { flush(bw) };
         }
     }
     bit
@@ -326,6 +371,14 @@ pub unsafe fn vp8_put_signed_bits(bw: *mut VP8BitWriter, value: c_int, nb_bits: 
 //------------------------------------------------------------------------------
 
 /// Initialize the object. Allocates some initial memory based on expected_size.
+///
+/// # Safety
+///
+/// The caller must ensure that `bw` is non-null, properly aligned for
+/// [`VP8BitWriter`], valid for writes of `size_of::<VP8BitWriter>()` bytes
+/// within a single live allocation, and not concurrently accessed through any
+/// alias for the duration of this call.
+#[must_use]
 pub unsafe fn vp8_bit_writer_init(bw: *mut VP8BitWriter, expected_size: size_t) -> c_int {
     unsafe {
         (*bw).range = 255 - 1;
@@ -338,36 +391,76 @@ pub unsafe fn vp8_bit_writer_init(bw: *mut VP8BitWriter, expected_size: size_t) 
         (*bw).buf = ptr::null_mut();
     }
     if expected_size > 0 {
-        c_int::from(bit_writer_resize(bw, expected_size))
+        // SAFETY: By `vp8_bit_writer_init`'s `# Safety` contract, `bw` is non-null, aligned,
+        // valid for writes of `size_of::<VP8BitWriter>()` bytes within a single live allocation,
+        // and exclusively accessed. All fields of `*bw` were initialized above with `buf = null`,
+        // `pos = 0`, and `max_pos = 0`, and `0u64 + expected_size as u64` cannot overflow `u64`.
+        c_int::from(unsafe { bit_writer_resize(&mut *bw, expected_size) })
     } else {
         1
     }
 }
 
 /// Finalize the bitstream coding. Returns a pointer to the internal buffer.
+///
+/// # Safety
+///
+/// The caller must ensure that `bw` is non-null, properly aligned for
+/// [`VP8BitWriter`], points to an initialized [`VP8BitWriter`] within a single
+/// live allocation, and is not concurrently accessed through any alias for the
+/// duration of this call. Additionally, `bw.buf` must either be null (with
+/// `bw.pos == 0` and `bw.max_pos == 0`) or point to an unaliased live
+/// allocation from `webp_safe_malloc` with at least `bw.pos` readable bytes and
+/// at least `bw.max_pos` allocated bytes, and `(bw.pos as u64) + (bw.run as u64 + 1)`
+/// must not overflow `u64`.
 pub unsafe fn vp8_bit_writer_finish(bw: *mut VP8BitWriter) -> *mut u8 {
     unsafe {
         vp8_put_bits(bw, 0, 9 - (*bw).nb_bits);
         (*bw).nb_bits = 0; // pad with zeroes
     }
-    flush(bw);
+    // SAFETY: Upheld by `vp8_bit_writer_finish`'s `# Safety` contract.
+    unsafe { flush(bw) };
     unsafe { (*bw).buf }
 }
 
 /// Appends some bytes to the internal buffer. Data is copied.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `bw` is non-null, properly aligned for [`VP8BitWriter`], points to an
+///   initialized [`VP8BitWriter`] within a single live allocation
+///   (dereferenceable for `size_of::<VP8BitWriter>()` bytes), and is not
+///   concurrently accessed through any alias for the duration of this call.
+/// - `bw.buf` is either null (with `bw.pos == 0` and `bw.max_pos == 0`) or
+///   points to an unaliased live allocation from `webp_safe_malloc` with at
+///   least `bw.pos` readable bytes and at least `bw.max_pos` allocated bytes.
+/// - `(bw.pos as u64).checked_add(size as u64)` does not overflow `u64`.
+/// - If `size > 0`, `data` is non-null and valid for reading `size` bytes that
+///   do not overlap with `bw` or `bw.buf`.
+#[must_use]
 pub unsafe fn vp8_bit_writer_append(bw: *mut VP8BitWriter, data: *const u8, size: size_t) -> c_int {
     debug_assert!(!data.is_null());
     if unsafe { (*bw).nb_bits } != -8 {
         return 0; // flush() must have been called
     }
-    if !bit_writer_resize(bw, size) {
+    // SAFETY: By `vp8_bit_writer_append`'s `# Safety` contract, `bw` is non-null, aligned,
+    // dereferenceable for `size_of::<VP8BitWriter>()` bytes within a single live allocation,
+    // initialized, and exclusively accessed; `bw.buf` is either null with `bw.pos == 0` and
+    // `bw.max_pos == 0` or an unaliased live `webp_safe_malloc` allocation with at least `bw.pos`
+    // readable bytes and `bw.max_pos` allocated bytes; and `bw.pos as u64 + size as u64` does not
+    // overflow `u64`.
+    if !unsafe { bit_writer_resize(&mut *bw, size) } {
         return 0;
     }
-    unsafe {
-        ptr::copy_nonoverlapping(data, (*bw).buf.add((*bw).pos), size);
-    }
-    unsafe {
-        (*bw).pos += size;
+    if size > 0 {
+        // SAFETY: `bit_writer_resize` succeeded with `size > 0`, so `bw.buf` is non-null with
+        // `bw.max_pos >= bw.pos + size`, and by `vp8_bit_writer_append`'s `# Safety` contract
+        // `data` is valid for reading `size` non-overlapping bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(data, (*bw).buf.add((*bw).pos), size);
+            (*bw).pos += size;
+        }
     }
     1
 }
@@ -423,6 +516,7 @@ pub unsafe fn vp8l_bit_writer_num_bytes(bw: *const VP8LBitWriter) -> size_t {
 }
 
 /// Returns true on success.
+#[must_use]
 fn vp8l_bit_writer_resize(bw: &mut VP8LBitWriter, extra_size: size_t) -> bool {
     let max_bytes = unsafe { bw.end.offset_from(bw.buf) } as size_t;
     let current_size = unsafe { bw.cur.offset_from(bw.buf) } as size_t;
@@ -457,6 +551,7 @@ fn vp8l_bit_writer_resize(bw: &mut VP8LBitWriter, extra_size: size_t) -> bool {
 }
 
 /// Returns false in case of memory allocation error.
+#[must_use]
 pub unsafe fn vp8l_bit_writer_init(bw: *mut VP8LBitWriter, expected_size: size_t) -> c_int {
     // SAFETY: `bw` is a valid, writable `*mut VP8LBitWriter`.
     unsafe {
@@ -476,12 +571,14 @@ pub unsafe fn vp8l_bit_writer_init(bw: *mut VP8LBitWriter, expected_size: size_t
 /// - `dst` is non-null, properly aligned for [`VP8LBitWriter`], points to an initialized
 ///   [`VP8LBitWriter`] within a single live allocation, does not alias `src`, and is not
 ///   concurrently accessed through any other pointer or reference for the duration of this call.
+#[must_use]
 pub unsafe fn vp8l_bit_writer_clone(src: *const VP8LBitWriter, dst: *mut VP8LBitWriter) -> c_int {
     let src = unsafe { &(*src) };
     let dst = unsafe { &mut (*dst) };
 
     debug_assert!(src.cur >= src.buf && src.cur <= src.end);
     let current_size = unsafe { src.cur.offset_from(src.buf) } as usize;
+    dst.cur = dst.buf;
     if !vp8l_bit_writer_resize(dst, current_size) {
         return 0;
     }
@@ -939,7 +1036,7 @@ mod tests {
             let mut bw: VP8BitWriter = mem::zeroed();
 
             // Case 1: Simple flush
-            bit_writer_resize(&mut bw, 10);
+            expect_true!(bit_writer_resize(&mut bw, 10));
             bw.nb_bits = 8;
             bw.value = 0x12 << 16;
             bw.run = 0;
@@ -1026,7 +1123,7 @@ mod tests {
     fn test_vp8_bit_writer_wipeout() {
         unsafe {
             let mut bw: VP8BitWriter = mem::zeroed();
-            vp8_bit_writer_init(&mut bw, 100);
+            expect_eq!(vp8_bit_writer_init(&mut bw, 100), 1);
             expect_false!(bw.buf.is_null());
             expect_ne!(bw.max_pos, 0);
 
@@ -1047,7 +1144,7 @@ mod tests {
     fn test_vp8_put_bit_uniform() {
         unsafe {
             let mut bw: VP8BitWriter = mem::zeroed();
-            vp8_bit_writer_init(&mut bw, 10);
+            expect_eq!(vp8_bit_writer_init(&mut bw, 10), 1);
             vp8_put_bit_uniform(&mut bw, 1);
             vp8_put_bit_uniform(&mut bw, 0);
             vp8_put_bit_uniform(&mut bw, 1);
@@ -1063,7 +1160,7 @@ mod tests {
     fn test_vp8_put_bit() {
         unsafe {
             let mut bw: VP8BitWriter = mem::zeroed();
-            vp8_bit_writer_init(&mut bw, 10);
+            expect_eq!(vp8_bit_writer_init(&mut bw, 10), 1);
             vp8_put_bit(&mut bw, 1, 128);
             vp8_put_bit(&mut bw, 0, 128);
             vp8_put_bit(&mut bw, 1, 10);

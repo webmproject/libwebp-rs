@@ -36,6 +36,7 @@ const ERROR_THRESHOLD: c_double = 1e-4;
 ///   must not be accessed concurrently during the call.
 /// - If `sse` is non-null, it must be properly aligned and valid for writes of a `u64` without
 ///   concurrent access.
+#[must_use]
 pub unsafe fn quantize_levels(
     data: *mut u8,
     width: c_int,

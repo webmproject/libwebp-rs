@@ -6,7 +6,7 @@
 // -----------------------------------------------------------------------------
 
 use crate::dsp::{
-    CPUFeature, VP8EncDspCostInitNEON, VP8EncDspCostInitSSE2, VP8GetCPUInfo,
+    get_vp8_cpu_info, CPUFeature, VP8EncDspCostInitNEON, VP8EncDspCostInitSSE2,
     VP8GetResidualCostFunc, VP8SetResidualCoeffsFunc, WEBP_USE_NEON, WEBP_USE_SSE2,
 };
 use crate::enc::{vp8_bit_cost, vp8_level_cost, VP8Residual, MAX_LEVEL};
@@ -252,7 +252,7 @@ webp_dsp_init_func!(vp8_enc_dsp_cost_init, {
         VP8SetResidualCoeffs = Some(set_residual_coeffs_rust);
 
         // If defined, use CPUInfo() to overwrite some pointers with faster versions.
-        if let Some(get_cpu_info) = VP8GetCPUInfo {
+        if let Some(get_cpu_info) = get_vp8_cpu_info() {
             if WEBP_USE_SSE2 {
                 if get_cpu_info(CPUFeature::Sse2) != 0 {
                     VP8EncDspCostInitSSE2();

@@ -7,22 +7,26 @@
 //
 //! WebPPicture utils for colorspace conversion
 
-use libc::{c_double, c_float, c_int, c_void, memcpy};
+use libc::{c_double, c_float, c_int, c_void, memcpy, ptrdiff_t};
 use std::ptr;
 
 #[cfg(target_endian = "big")]
 use crate::dsp::WebPPackARGB;
 use crate::dsp::{
-    vp8_rgb_to_u, vp8_rgb_to_v, vp8_rgb_to_y, VP8CPUInfo, VP8GetCPUInfo, VP8LConvertBGRAToRGBA,
+    get_vp8_cpu_info, vp8_rgb_to_u, vp8_rgb_to_v, vp8_rgb_to_y, VP8CPUInfo, VP8LConvertBGRAToRGBA,
     VP8LDspInit, WebPAccumulateRGB, WebPAccumulateRGBA, WebPConvertBGRToY, WebPConvertRGBToY,
     WebPExtractAlpha, WebPGetLinePairConverter, WebPHasAlpha32b, WebPHasAlpha8b,
     WebPImportYUVAFromRGBA, WebPImportYUVAFromRGBALastLine, WebPInitAlphaProcessing,
     WebPInitConvertARGBToYUV, WebPInitGammaTables, WebPPackRGB, WEBP_MSAN, YUV_FIX, YUV_HALF,
 };
 use crate::enc::{
-    webp_encoding_set_error, webp_picture_alloc_argb, webp_picture_alloc_yuva, WebPPictureAlloc,
+    webp_encoding_set_error, webp_picture_alloc_argb, webp_picture_alloc_yuva,
+    webp_validate_allocated_picture, webp_validate_picture, WebPPictureAlloc, WebPPictureFree,
 };
-use crate::utils::{try_vec_filled, vp8_init_random, vp8_random_bits, VP8Random};
+use crate::utils::{
+    check_stride, try_vec_filled, vp8_init_random, vp8_random_bits, webp_is_aligned,
+    webp_safe_free, VP8Random,
+};
 use crate::webp::encode::{WebPEncCSP, WebPEncodingError, WebPPicture};
 use crate::webp_dsp_init_func;
 
@@ -58,7 +62,7 @@ fn check_non_opaque(
     width: c_int,
     mut height: c_int,
     x_step: c_int,
-    y_step: c_int,
+    y_step: ptrdiff_t,
 ) -> bool {
     if alpha.is_null() {
         return false;
@@ -98,7 +102,7 @@ pub extern "C" fn WebPPictureHasTransparency(picture: *const WebPPicture) -> c_i
                 unsafe { (*picture).width },
                 unsafe { (*picture).height },
                 4,
-                unsafe { (*picture).argb_stride } * size_of::<u32>() as c_int,
+                unsafe { (*picture).argb_stride as ptrdiff_t } * size_of::<u32>() as ptrdiff_t,
             ) as c_int;
         }
         return 0;
@@ -108,7 +112,7 @@ pub extern "C" fn WebPPictureHasTransparency(picture: *const WebPPicture) -> c_i
         unsafe { (*picture).width },
         unsafe { (*picture).height },
         1,
-        unsafe { (*picture).a_stride },
+        unsafe { (*picture).a_stride as ptrdiff_t },
     ) as c_int;
 }
 
@@ -120,6 +124,7 @@ const MIN_DIMENSION_ITERATIVE_CONVERSION: c_int = 4;
 //------------------------------------------------------------------------------
 // Main function
 
+#[must_use]
 unsafe fn preprocess_argb(
     r_ptr: *const u8,
     g_ptr: *const u8,
@@ -198,6 +203,7 @@ fn convert_rows_to_uv(
     }
 }
 
+#[must_use]
 fn import_yuva_from_rgba(
     mut r_ptr: *const u8,
     mut g_ptr: *const u8,
@@ -211,7 +217,9 @@ fn import_yuva_from_rgba(
 ) -> c_int {
     let width = unsafe { (*picture).width };
     let height = unsafe { (*picture).height };
-    let has_alpha = check_non_opaque(a_ptr, width, height, step, rgb_stride);
+    let has_alpha = check_non_opaque(a_ptr, width, height, step, rgb_stride as ptrdiff_t);
+    let orig_colorspace = unsafe { (*picture).colorspace };
+    let orig_use_argb = unsafe { (*picture).use_argb };
 
     unsafe {
         (*picture).colorspace =
@@ -227,6 +235,10 @@ fn import_yuva_from_rgba(
     }
 
     if unsafe { webp_picture_alloc_yuva(picture) } == 0 {
+        unsafe {
+            (*picture).colorspace = orig_colorspace;
+            (*picture).use_argb = orig_use_argb;
+        }
         return 0;
     }
     if has_alpha {
@@ -234,8 +246,21 @@ fn import_yuva_from_rgba(
     }
 
     if use_iterative_conversion != 0 {
-        unsafe { SharpYuvInit(std::mem::transmute(VP8GetCPUInfo)) };
+        unsafe { SharpYuvInit(std::mem::transmute(get_vp8_cpu_info())) };
         if unsafe { preprocess_argb(r_ptr, g_ptr, b_ptr, step, rgb_stride, picture) } == 0 {
+            unsafe {
+                webp_safe_free((*picture).memory_);
+                (*picture).memory_ = ptr::null_mut();
+                (*picture).y = ptr::null_mut();
+                (*picture).u = ptr::null_mut();
+                (*picture).v = ptr::null_mut();
+                (*picture).a = ptr::null_mut();
+                (*picture).y_stride = 0;
+                (*picture).uv_stride = 0;
+                (*picture).a_stride = 0;
+                (*picture).colorspace = orig_colorspace;
+                (*picture).use_argb = orig_use_argb;
+            }
             return 0;
         }
         if has_alpha {
@@ -270,6 +295,17 @@ fn import_yuva_from_rgba(
 
         let Some(mut tmp_rgb) = try_vec_filled(tmp_rgb_size, 0) else {
             return unsafe {
+                webp_safe_free((*picture).memory_);
+                (*picture).memory_ = ptr::null_mut();
+                (*picture).y = ptr::null_mut();
+                (*picture).u = ptr::null_mut();
+                (*picture).v = ptr::null_mut();
+                (*picture).a = ptr::null_mut();
+                (*picture).y_stride = 0;
+                (*picture).uv_stride = 0;
+                (*picture).a_stride = 0;
+                (*picture).colorspace = orig_colorspace;
+                (*picture).use_argb = orig_use_argb;
                 webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorOutOfMemory)
             };
         };
@@ -292,6 +328,7 @@ fn import_yuva_from_rgba(
                     height,
                     tmp_rgb.as_mut_ptr(),
                     (*picture).y_stride,
+                    (*picture).uv_stride,
                     (*picture).uv_stride,
                     (*picture).a_stride,
                     dst_y,
@@ -353,7 +390,7 @@ fn import_yuva_from_rgba(
                     width,
                     rg,
                 );
-                dst_y = unsafe { dst_y.offset((2 * (*picture).y_stride) as isize) };
+                dst_y = unsafe { dst_y.offset(2 * (*picture).y_stride as isize) };
                 if has_alpha {
                     rows_have_alpha = rows_have_alpha
                         && unsafe {
@@ -366,7 +403,7 @@ fn import_yuva_from_rgba(
                                 (*picture).a_stride,
                             ) == 0
                         };
-                    dst_a = unsafe { dst_a.offset((2 * (*picture).a_stride) as isize) };
+                    dst_a = unsafe { dst_a.offset(2 * (*picture).a_stride as isize) };
                 }
                 // Collect averaged R/G/B(/A)
                 if !rows_have_alpha {
@@ -405,11 +442,11 @@ fn import_yuva_from_rgba(
                 convert_rows_to_uv(tmp_rgb.as_ptr(), dst_u, dst_v, uv_width, rg);
                 dst_u = unsafe { dst_u.offset((*picture).uv_stride as isize) };
                 dst_v = unsafe { dst_v.offset((*picture).uv_stride as isize) };
-                r_ptr = unsafe { r_ptr.offset((2 * rgb_stride) as isize) };
-                b_ptr = unsafe { b_ptr.offset((2 * rgb_stride) as isize) };
-                g_ptr = unsafe { g_ptr.offset((2 * rgb_stride) as isize) };
+                r_ptr = unsafe { r_ptr.wrapping_offset(2 * rgb_stride as isize) };
+                b_ptr = unsafe { b_ptr.wrapping_offset(2 * rgb_stride as isize) };
+                g_ptr = unsafe { g_ptr.wrapping_offset(2 * rgb_stride as isize) };
                 if has_alpha {
-                    a_ptr = unsafe { a_ptr.offset((2 * rgb_stride) as isize) };
+                    a_ptr = unsafe { a_ptr.wrapping_offset(2 * rgb_stride as isize) };
                 }
             }
             if height & 1 != 0 {
@@ -467,7 +504,34 @@ fn import_yuva_from_rgba(
 //------------------------------------------------------------------------------
 // call for ARGB->YUVA conversion
 
-fn picture_argb_to_yuva(
+/// Validates that the source buffer of 'picture' (ARGB if 'use_argb' is true,
+/// YUVA otherwise) is allocated and within bounds, regardless of the current
+/// value of 'picture->use_argb', while preserving 'picture->use_argb'.
+#[must_use]
+fn validate_allocated_picture(picture: &mut WebPPicture, use_argb: bool) -> c_int {
+    let orig_use_argb = picture.use_argb;
+    picture.use_argb = c_int::from(use_argb);
+    // SAFETY: `picture` is an exclusively borrowed, initialized `WebPPicture`. Converting via
+    // `ptr::from_mut` preserves mutable provenance because `webp_validate_allocated_picture`
+    // may update `picture.error_code` on failure through its `*const WebPPicture` parameter.
+    let ok = unsafe { webp_validate_allocated_picture(ptr::from_mut(picture).cast_const()) };
+    picture.use_argb = orig_use_argb;
+    ok
+}
+
+/// # Safety
+///
+/// `picture` may be null (in which case this returns `0`). Otherwise, `picture`
+/// must be properly aligned for `WebPPicture`, valid for reads and writes of
+/// `size_of::<WebPPicture>()` bytes within a single live allocation,
+/// initialized, and exclusively accessible for the duration of this call;
+/// `(*picture).memory_` must be either null or a live allocation owned by
+/// `picture` that was allocated via `webp_safe_malloc` (for example, by
+/// `WebPPictureAlloc` or `webp_picture_alloc_yuva`); and when dimensions and
+/// strides are valid and `(*picture).argb` is non-null, it must be valid for
+/// reads of the configured `width`, `height`, and `argb_stride`.
+#[must_use]
+unsafe fn picture_argb_to_yuva(
     picture: *mut WebPPicture,
     colorspace: WebPEncCSP,
     dithering: c_float,
@@ -476,9 +540,13 @@ fn picture_argb_to_yuva(
     if picture.is_null() {
         return 0;
     }
-    if unsafe { (*picture).argb.is_null() } {
-        unsafe { webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorNullParameter) }
-    } else if (colorspace as c_int) & (WebPEncCSP::WebpCspUvMask as c_int)
+    // SAFETY: `picture` is non-null, and by the `# Safety` contract it is properly aligned for
+    // `WebPPicture`, valid for reads and writes of `size_of::<WebPPicture>()` bytes within a
+    // single live allocation, initialized, and exclusively accessible for this call.
+    if validate_allocated_picture(unsafe { &mut *picture }, /* use_argb= */ true) == 0 {
+        return 0;
+    }
+    if (colorspace as c_int) & (WebPEncCSP::WebpCspUvMask as c_int)
         != (WebPEncCSP::WebpYuv420 as c_int)
     {
         unsafe {
@@ -490,7 +558,7 @@ fn picture_argb_to_yuva(
         let r = unsafe { argb.offset(channel_offset(1)) };
         let g = unsafe { argb.offset(channel_offset(2)) };
         let b = unsafe { argb.offset(channel_offset(3)) };
-        unsafe { (*picture).colorspace = WebPEncCSP::WebpYuv420 };
+
         import_yuva_from_rgba(
             r,
             g,
@@ -509,15 +577,28 @@ fn picture_argb_to_yuva(
 /// pseudo-random dithering with a strength 'dithering' between
 /// 0.0 (no dithering) and 1.0 (maximum dithering). This is useful
 /// for photographic picture.
+///
+/// # Safety
+///
+/// `picture` may be null (returns `0`). Otherwise, `picture` must be properly
+/// aligned for `WebPPicture`, valid for reads and writes of
+/// `size_of::<WebPPicture>()` bytes within a single live allocation,
+/// initialized, and exclusively accessible for the duration of this call;
+/// `(*picture).memory_` must be either null or a live allocation owned by
+/// `picture` that was allocated via `webp_safe_malloc` (for example, by
+/// `WebPPictureAlloc` or `webp_picture_alloc_yuva`); and when dimensions and
+/// strides are valid and `(*picture).argb` is non-null, it must be valid for
+/// reads of the configured `width`, `height`, and `argb_stride`.
 #[allow(non_snake_case)]
 #[unsafe(export_name = prefix!(WebPPictureARGBToYUVADithered))]
 #[must_use]
-pub extern "C" fn WebPPictureARGBToYUVADithered(
+pub unsafe extern "C" fn WebPPictureARGBToYUVADithered(
     picture: *mut WebPPicture,
     colorspace: WebPEncCSP,
     dithering: c_float,
 ) -> c_int {
-    picture_argb_to_yuva(picture, colorspace, dithering, 0)
+    // SAFETY: Caller upholds the `# Safety` contract for `picture`.
+    unsafe { picture_argb_to_yuva(picture, colorspace, dithering, 0) }
 }
 
 /// Converts picture->argb data to the YUV420A format. The 'colorspace'
@@ -526,14 +607,27 @@ pub extern "C" fn WebPPictureARGBToYUVADithered(
 /// non-opaque transparent values is detected, and 'colorspace' will be
 /// adjusted accordingly. Note that this method is lossy.
 /// Returns false in case of error.
+///
+/// # Safety
+///
+/// `picture` may be null (returns `0`). Otherwise, `picture` must be properly
+/// aligned for `WebPPicture`, valid for reads and writes of
+/// `size_of::<WebPPicture>()` bytes within a single live allocation,
+/// initialized, and exclusively accessible for the duration of this call;
+/// `(*picture).memory_` must be either null or a live allocation owned by
+/// `picture` that was allocated via `webp_safe_malloc` (for example, by
+/// `WebPPictureAlloc` or `webp_picture_alloc_yuva`); and when dimensions and
+/// strides are valid and `(*picture).argb` is non-null, it must be valid for
+/// reads of the configured `width`, `height`, and `argb_stride`.
 #[allow(non_snake_case)]
 #[unsafe(export_name = prefix!(WebPPictureARGBToYUVA))]
 #[must_use]
-pub extern "C" fn WebPPictureARGBToYUVA(
+pub unsafe extern "C" fn WebPPictureARGBToYUVA(
     picture: *mut WebPPicture,
     colorspace: WebPEncCSP, /* colorspace = WEBP_YUV420 */
 ) -> c_int {
-    picture_argb_to_yuva(picture, colorspace, 0., 0)
+    // SAFETY: Caller upholds the `# Safety` contract for `picture`.
+    unsafe { picture_argb_to_yuva(picture, colorspace, 0., 0) }
 }
 
 /// Performs 'sharp' RGBA->YUVA420 downsampling and colorspace conversion
@@ -541,19 +635,37 @@ pub extern "C" fn WebPPictureARGBToYUVA(
 /// method is roughly 2x slower than WebPPictureARGBToYUVA() but produces better
 /// and sharper YUV representation.
 /// Returns false in case of error.
+///
+/// # Safety
+///
+/// `picture` may be null (returns `0`). Otherwise, `picture` must be properly
+/// aligned for `WebPPicture`, valid for reads and writes of
+/// `size_of::<WebPPicture>()` bytes within a single live allocation,
+/// initialized, and exclusively accessible for the duration of this call;
+/// `(*picture).memory_` must be either null or a live allocation owned by
+/// `picture` that was allocated via `webp_safe_malloc` (for example, by
+/// `WebPPictureAlloc` or `webp_picture_alloc_yuva`); and when dimensions and
+/// strides are valid and `(*picture).argb` is non-null, it must be valid for
+/// reads of the configured `width`, `height`, and `argb_stride`.
 #[allow(non_snake_case)]
 #[unsafe(export_name = prefix!(WebPPictureSharpARGBToYUVA))]
 #[must_use]
-pub extern "C" fn WebPPictureSharpARGBToYUVA(picture: *mut WebPPicture) -> c_int {
-    picture_argb_to_yuva(picture, WebPEncCSP::WebpYuv420, 0., 1)
+pub unsafe extern "C" fn WebPPictureSharpARGBToYUVA(picture: *mut WebPPicture) -> c_int {
+    // SAFETY: Caller upholds the `# Safety` contract for `picture`.
+    unsafe { picture_argb_to_yuva(picture, WebPEncCSP::WebpYuv420, 0., 1) }
 }
 
 /// kept for backward compatibility
+///
+/// # Safety
+///
+/// Same as [`WebPPictureSharpARGBToYUVA`].
 #[allow(non_snake_case)]
 #[unsafe(export_name = prefix!(WebPPictureSmartARGBToYUVA))]
 #[must_use]
-pub extern "C" fn WebPPictureSmartARGBToYUVA(picture: *mut WebPPicture) -> c_int {
-    WebPPictureSharpARGBToYUVA(picture)
+pub unsafe extern "C" fn WebPPictureSmartARGBToYUVA(picture: *mut WebPPicture) -> c_int {
+    // SAFETY: Caller upholds the `# Safety` contract for `picture`.
+    unsafe { WebPPictureSharpARGBToYUVA(picture) }
 }
 
 //------------------------------------------------------------------------------
@@ -565,32 +677,33 @@ pub extern "C" fn WebPPictureSmartARGBToYUVA(picture: *mut WebPPicture) -> c_int
 /// Note that the use of this colorspace is discouraged if one has access to the
 /// raw ARGB samples, since using YUV420 is comparatively lossy.
 /// Returns false in case of error.
+///
+/// # Safety
+///
+/// `picture` may be null (returns `0`). Otherwise, `picture` must be properly
+/// aligned for `WebPPicture`, valid for reads and writes of
+/// `size_of::<WebPPicture>()` bytes within a single live allocation,
+/// initialized, and exclusively accessible for the duration of this call;
+/// `(*picture).memory_argb_` must be either null or a live allocation owned by
+/// `picture` that was allocated via `webp_safe_malloc` (for example, by
+/// `WebPPictureAlloc` or `webp_picture_alloc_argb`); and when dimensions and
+/// strides are valid and the Y/U/V (and A when alpha is present) planes are
+/// non-null, they must be valid for reads of the configured dimensions and
+/// strides.
 #[allow(non_snake_case)]
 #[unsafe(export_name = prefix!(WebPPictureYUVAToARGB))]
 #[must_use]
-pub extern "C" fn WebPPictureYUVAToARGB(picture: *mut WebPPicture) -> c_int {
+pub unsafe extern "C" fn WebPPictureYUVAToARGB(picture: *mut WebPPicture) -> c_int {
     if picture.is_null() {
         return 0;
     }
-    if unsafe { (*picture).y.is_null() || (*picture).u.is_null() || (*picture).v.is_null() } {
-        return unsafe {
-            webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorNullParameter)
-        };
+    // SAFETY: `picture` is non-null, and by the `# Safety` contract it is properly aligned for
+    // `WebPPicture`, valid for reads and writes of `size_of::<WebPPicture>()` bytes within a
+    // single live allocation, initialized, and exclusively accessible for this call.
+    if validate_allocated_picture(unsafe { &mut *picture }, /* use_argb= */ false) == 0 {
+        return 0;
     }
-    if (unsafe { (*picture).colorspace } as c_int) & (WebPEncCSP::WEBP_CSP_ALPHA_BIT as c_int) != 0
-        && unsafe { (*picture).a.is_null() }
-    {
-        return unsafe {
-            webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorNullParameter)
-        };
-    }
-    if (unsafe { (*picture).colorspace } as c_int) & (WebPEncCSP::WebpCspUvMask as c_int)
-        != (WebPEncCSP::WebpYuv420 as c_int)
-    {
-        return unsafe {
-            webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorInvalidConfiguration)
-        };
-    }
+    // Allocate a new argb buffer (discarding the previous one).
     if unsafe { webp_picture_alloc_argb(picture) } == 0 {
         return 0;
     }
@@ -602,7 +715,7 @@ pub extern "C" fn WebPPictureYUVAToARGB(picture: *mut WebPPicture) -> c_int {
     {
         let width = unsafe { (*picture).width };
         let height = unsafe { (*picture).height };
-        let argb_stride = 4 * unsafe { (*picture).argb_stride };
+        let argb_stride = 4 * unsafe { (*picture).argb_stride as ptrdiff_t };
         let mut dst = unsafe { (*picture).argb } as *mut u8;
         let (mut cur_u, mut cur_v, mut cur_y) =
             (unsafe { (*picture).u }, unsafe { (*picture).v }, unsafe { (*picture).y });
@@ -668,8 +781,8 @@ pub extern "C" fn WebPPictureYUVAToARGB(picture: *mut WebPPicture) -> c_int {
         {
             for y in 0..height {
                 let argb_dst =
-                    unsafe { (*picture).argb.offset((y * (*picture).argb_stride) as isize) };
-                let src = unsafe { (*picture).a.offset((y * (*picture).a_stride) as isize) };
+                    unsafe { (*picture).argb.offset(y as isize * (*picture).argb_stride as isize) };
+                let src = unsafe { (*picture).a.offset(y as isize * (*picture).a_stride as isize) };
                 for x in 0..width {
                     unsafe {
                         *(argb_dst.offset(x as isize)) = *(argb_dst.offset(x as isize))
@@ -686,6 +799,7 @@ pub extern "C" fn WebPPictureYUVAToARGB(picture: *mut WebPPicture) -> c_int {
 //------------------------------------------------------------------------------
 // automatic import / conversion
 
+#[must_use]
 fn import(
     picture: *mut WebPPicture,
     mut rgb: *const u8,
@@ -694,15 +808,30 @@ fn import(
     swap_rb: c_int,
     import_alpha: c_int,
 ) -> c_int {
-    // swap_rb -> b,g,r,a , !swap_rb -> r,g,b,a
-    let mut r_ptr = unsafe { rgb.add(if swap_rb != 0 { 2 } else { 0 }) };
-    let mut g_ptr = unsafe { rgb.add(1) };
-    let mut b_ptr = unsafe { rgb.add(if swap_rb != 0 { 0 } else { 2 }) };
+    if picture.is_null() {
+        return 0;
+    }
+    if rgb.is_null() {
+        return unsafe {
+            webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorNullParameter)
+        };
+    }
+    let mut r_ptr = rgb.wrapping_add(if swap_rb != 0 { 2 } else { 0 });
+    let mut g_ptr = rgb.wrapping_add(1);
+    let mut b_ptr = rgb.wrapping_add(if swap_rb != 0 { 0 } else { 2 });
+
+    unsafe { WebPPictureFree(picture) };
+
+    if unsafe { webp_validate_picture(picture) } == 0 {
+        return 0;
+    }
+
     let width = unsafe { (*picture).width };
     let height = unsafe { (*picture).height };
-
-    if rgb_stride.abs() < (if import_alpha != 0 { 4 } else { 3 }) * width {
-        return 0;
+    if !check_stride(rgb_stride, step, width) {
+        return unsafe {
+            webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorBadDimension)
+        };
     }
 
     if unsafe { (*picture).use_argb == 0 } {
@@ -726,7 +855,7 @@ fn import(
         if do_copy {
             for y in 0..height {
                 unsafe { memcpy(dst as *mut c_void, rgb as *const c_void, (width * 4) as usize) };
-                rgb = unsafe { rgb.offset(rgb_stride as isize) };
+                rgb = rgb.wrapping_offset(rgb_stride as isize);
                 dst = unsafe { dst.offset((*picture).argb_stride as isize) };
             }
         } else {
@@ -751,24 +880,38 @@ fn import(
                             width as usize,
                             dst,
                         );
-                        r_ptr = r_ptr.offset(rgb_stride as isize);
-                        g_ptr = g_ptr.offset(rgb_stride as isize);
-                        b_ptr = b_ptr.offset(rgb_stride as isize);
+                        r_ptr = r_ptr.wrapping_offset(rgb_stride as isize);
+                        g_ptr = g_ptr.wrapping_offset(rgb_stride as isize);
+                        b_ptr = b_ptr.wrapping_offset(rgb_stride as isize);
                     }
                 }
                 #[cfg(not(target_endian = "big"))]
                 {
                     // RGBA input order. Need to swap R and B.
-                    unsafe {
-                        VP8LConvertBGRAToRGBA.expect("VP8LConvertBGRAToRGBA is set")(
-                            rgb as *const u32,
-                            width,
-                            dst as *mut u8,
-                        )
-                    };
+                    if webp_is_aligned::<u32>(rgb) {
+                        unsafe {
+                            VP8LConvertBGRAToRGBA.expect("VP8LConvertBGRAToRGBA is set")(
+                                rgb as *const u32,
+                                width,
+                                dst as *mut u8,
+                            )
+                        };
+                    } else {
+                        // 'rgb' (or 'rgb_stride') is not 4-byte aligned: reading it through
+                        // a uint32_t* would be undefined behavior, so go through bytes.
+                        for x in 0..width {
+                            unsafe {
+                                let p = rgb.add(4 * x as usize);
+                                *dst.add(x as usize) = ((*p.add(3) as u32) << 24)
+                                    | ((*p.add(0) as u32) << 16)
+                                    | ((*p.add(1) as u32) << 8)
+                                    | (*p.add(2) as u32);
+                            }
+                        }
+                    }
                 }
 
-                rgb = unsafe { rgb.offset(rgb_stride as isize) };
+                rgb = rgb.wrapping_offset(rgb_stride as isize);
                 dst = unsafe { dst.offset((*picture).argb_stride as isize) };
             }
         }
@@ -779,9 +922,9 @@ fn import(
             unsafe {
                 WebPPackRGB.expect("WebPPackRGB is set")(r_ptr, g_ptr, b_ptr, width, step, dst)
             };
-            r_ptr = unsafe { r_ptr.offset(rgb_stride as isize) };
-            g_ptr = unsafe { g_ptr.offset(rgb_stride as isize) };
-            b_ptr = unsafe { b_ptr.offset(rgb_stride as isize) };
+            r_ptr = r_ptr.wrapping_offset(rgb_stride as isize);
+            g_ptr = g_ptr.wrapping_offset(rgb_stride as isize);
+            b_ptr = b_ptr.wrapping_offset(rgb_stride as isize);
             dst = unsafe { dst.offset((*picture).argb_stride as isize) };
         }
     }
@@ -800,11 +943,7 @@ pub extern "C" fn WebPPictureImportBGR(
     bgr: *const u8,
     bgr_stride: c_int,
 ) -> c_int {
-    if !picture.is_null() && !bgr.is_null() {
-        import(picture, bgr, bgr_stride, 3, 1, 0)
-    } else {
-        0
-    }
+    import(picture, bgr, bgr_stride, 3, 1, 0)
 }
 
 #[allow(non_snake_case)]
@@ -816,11 +955,7 @@ pub extern "C" fn WebPPictureImportBGRA(
     bgra: *const u8,
     bgra_stride: c_int,
 ) -> c_int {
-    if !picture.is_null() && !bgra.is_null() {
-        import(picture, bgra, bgra_stride, 4, 1, 1)
-    } else {
-        0
-    }
+    import(picture, bgra, bgra_stride, 4, 1, 1)
 }
 
 #[allow(non_snake_case)]
@@ -832,11 +967,7 @@ pub extern "C" fn WebPPictureImportBGRX(
     bgrx: *const u8,
     bgrx_stride: c_int,
 ) -> c_int {
-    if !picture.is_null() && !bgrx.is_null() {
-        import(picture, bgrx, bgrx_stride, 4, 1, 0)
-    } else {
-        0
-    }
+    import(picture, bgrx, bgrx_stride, 4, 1, 0)
 }
 
 /// Colorspace conversion function to import RGB samples.
@@ -851,11 +982,7 @@ pub extern "C" fn WebPPictureImportRGB(
     rgb: *const u8,
     rgb_stride: c_int,
 ) -> c_int {
-    if !picture.is_null() && !rgb.is_null() {
-        import(picture, rgb, rgb_stride, 3, 0, 0)
-    } else {
-        0
-    }
+    import(picture, rgb, rgb_stride, 3, 0, 0)
 }
 
 /// Same, but for RGBA buffer.
@@ -867,11 +994,7 @@ pub extern "C" fn WebPPictureImportRGBA(
     rgba: *const u8,
     rgba_stride: c_int,
 ) -> c_int {
-    if !picture.is_null() && !rgba.is_null() {
-        import(picture, rgba, rgba_stride, 4, 0, 1)
-    } else {
-        0
-    }
+    import(picture, rgba, rgba_stride, 4, 0, 1)
 }
 
 /// Same, but for RGBA buffer. Imports the RGB direct from the 32-bit format
@@ -885,11 +1008,7 @@ pub extern "C" fn WebPPictureImportRGBX(
     rgbx: *const u8,
     rgbx_stride: c_int,
 ) -> c_int {
-    if !picture.is_null() && !rgbx.is_null() {
-        import(picture, rgbx, rgbx_stride, 4, 0, 0)
-    } else {
-        0
-    }
+    import(picture, rgbx, rgbx_stride, 4, 0, 0)
 }
 
 //------------------------------------------------------------------------------

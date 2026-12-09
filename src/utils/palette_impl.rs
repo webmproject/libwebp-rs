@@ -31,12 +31,20 @@ unsafe extern "C" {
 
 // Palette reordering for smaller sum of deltas (and for smaller storage).
 
+/// # Safety
+///
+/// The caller must ensure that `p1` and `p2` each point to at least 4
+/// initialized bytes within a single live allocation.
 unsafe extern "C" fn palette_compare_colors_for_qsort(
     p1: *const c_void,
     p2: *const c_void,
 ) -> c_int {
-    let a = webp_mem_to_u32(p1 as *const u8);
-    let b = webp_mem_to_u32(p2 as *const u8);
+    // SAFETY: Caller guarantees `p1` points to at least 4 initialized bytes
+    // within a single live allocation.
+    let a = unsafe { webp_mem_to_u32(p1 as *const u8) };
+    // SAFETY: Caller guarantees `p2` points to at least 4 initialized bytes
+    // within a single live allocation.
+    let b = unsafe { webp_mem_to_u32(p2 as *const u8) };
     debug_assert!(a != b);
     if a < b {
         -1
@@ -67,14 +75,6 @@ fn palette_color_distance(col1: u32, col2: u32) -> u32 {
     score *= MORE_WEIGHT_FOR_RGB_THAN_FOR_ALPHA;
     score += palette_component_distance((diff >> 24) & 0xff);
     return score;
-}
-
-unsafe fn swap_color(col1: *mut u32, col2: *mut u32) {
-    unsafe {
-        let tmp = *col1;
-        *col1 = *col2;
-        *col2 = tmp;
-    }
 }
 
 /// Returns the index of 'color' in the sorted palette 'sorted' of size
@@ -216,11 +216,11 @@ pub fn get_color_palette(pic: *const WebPPicture, palette: *mut u32) -> c_int {
 /// no benefit to re-organize them greedily. A monotonic development
 /// would be spotted in green-only situations (like lossy alpha) or gray-scale
 /// images.
-fn palette_has_non_monotonous_deltas(palette: *const u32, num_colors: u32) -> bool {
+fn palette_has_non_monotonous_deltas(palette: &[u32]) -> bool {
     let mut predict = 0x000000u32;
     let mut sign_found = 0x00u8;
-    for i in 0..num_colors {
-        let diff = vp8l_sub_pixels(unsafe { *palette.wrapping_add(i as usize) }, predict) as u32;
+    for &color in palette {
+        let diff = vp8l_sub_pixels(color, predict) as u32;
         let rd = ((diff >> 16) & 0xff) as u8;
         let gd = ((diff >> 8) & 0xff) as u8;
         let bd = ((diff >> 0) & 0xff) as u8;
@@ -233,51 +233,37 @@ fn palette_has_non_monotonous_deltas(palette: *const u32, num_colors: u32) -> bo
         if bd != 0x00 {
             sign_found |= if bd < 0x80 { 64 } else { 128 };
         }
-        predict = unsafe { *palette.wrapping_add(i as usize) };
+        predict = color;
     }
-    return (sign_found & (sign_found << 1)) != 0; // two consequent signs.
+    (sign_found & (sign_found << 1)) != 0 // two consequent signs.
 }
 
-fn palette_sort_minimize_deltas(
-    palette_sorted: *const u32,
-    mut num_colors: u32,
-    palette: *mut u32,
-) {
+fn palette_sort_minimize_deltas(palette_sorted: &[u32], palette: &mut [u32]) {
     let mut predict = 0x00000000;
-    unsafe {
-        memcpy(
-            palette as *mut c_void,
-            palette_sorted as *const c_void,
-            num_colors as usize * size_of::<u32>(),
-        )
-    };
-    if !palette_has_non_monotonous_deltas(palette_sorted, num_colors) {
+    palette.copy_from_slice(palette_sorted);
+    if !palette_has_non_monotonous_deltas(palette_sorted) {
         return;
-    };
+    }
     // Find greedily always the closest color of the predicted color to minimize
     // deltas in the palette. This reduces storage needs since the
     // palette is stored with delta encoding.
-    if num_colors > 17 {
-        if unsafe { *palette } == 0 {
-            num_colors -= 1;
-            unsafe { swap_color(palette.wrapping_add(num_colors as usize), palette) };
-        }
+    let mut num_colors = palette.len();
+    if num_colors > 17 && palette[0] == 0 {
+        num_colors -= 1;
+        palette.swap(num_colors, 0);
     }
     for i in 0..num_colors {
         let mut best_ix = i;
         let mut best_score = !0u32;
         for k in i..num_colors {
-            let cur_score =
-                palette_color_distance(unsafe { *palette.wrapping_add(k as usize) }, predict);
+            let cur_score = palette_color_distance(palette[k], predict);
             if best_score > cur_score {
                 best_score = cur_score;
                 best_ix = k;
             }
         }
-        unsafe {
-            swap_color(palette.wrapping_add(best_ix as usize), palette.wrapping_add(i as usize))
-        };
-        predict = unsafe { *palette.wrapping_add(i as usize) };
+        palette.swap(best_ix, i);
+        predict = palette[i];
     }
 }
 
@@ -287,109 +273,73 @@ fn palette_sort_minimize_deltas(
 // Pinho and Antonio J. R. Neves.
 
 /// Finds the biggest cooccurrence in the matrix.
-fn co_occurrence_find_max(cooccurrence: *const u32, num_colors: u32, c1: *mut u8, c2: *mut u8) {
+fn co_occurrence_find_max(cooccurrence: &[u32], num_colors: u32, c1: &mut u8, c2: &mut u8) {
     // Find the index that is most frequently located adjacent to other
     // (different) indexes.
     let mut best_sum = 0u32;
-    unsafe {
-        *c1 = 0u8;
-    }
+    *c1 = 0u8;
     for i in 0..num_colors {
         let mut sum = 0u32;
         for j in 0..num_colors {
-            sum += unsafe {
-                *cooccurrence.wrapping_add(i as usize * num_colors as usize + j as usize)
-            };
+            sum += cooccurrence[i as usize * num_colors as usize + j as usize];
         }
         if sum > best_sum {
             best_sum = sum;
-            unsafe {
-                *c1 = i as u8;
-            }
+            *c1 = i as u8;
         }
     }
     // Find the index that is most frequently found adjacent to *c1.
-    unsafe {
-        *c2 = 0u8;
-    }
+    *c2 = 0u8;
     let mut best_cooccurrence = 0u32;
     for i in 0..num_colors {
-        let cooc =
-            unsafe { *cooccurrence.wrapping_add(*c1 as usize * num_colors as usize + i as usize) };
+        let cooc = cooccurrence[*c1 as usize * num_colors as usize + i as usize];
         if cooc > best_cooccurrence {
             best_cooccurrence = cooc;
-            unsafe {
-                *c2 = i as u8;
-            }
+            *c2 = i as u8;
         }
     }
-    debug_assert!(unsafe { *c1 != *c2 });
+    debug_assert!(*c1 != *c2);
 }
 
 /// Builds the cooccurrence matrix.
+#[must_use]
 fn co_occurrence_build(
     pic: *const WebPPicture,
-    palette: *const u32,
+    palette_sorted: *const u32,
     num_colors: u32,
-    cooccurrence: *mut u32,
+    cooccurrence: &mut [u32],
 ) -> c_int {
     let width = unsafe { (*pic).width } as usize;
     let height = unsafe { (*pic).height } as usize;
     let mut src = unsafe { (*pic).argb };
     let mut prev_pix = unsafe { !*src };
     let mut prev_idx = 0u32;
-    let mut idx_map = [0u32; MAX_PALETTE_SIZE];
-    let mut palette_sorted = [0u32; MAX_PALETTE_SIZE];
     let Some(mut lines) = try_vec_filled(2 * width, 0) else {
         return 0;
     };
-    // `lines` must outlive `line_top` and `line_current`; do not move/reallocate `lines` until
-    // the loop finishes.
-    let mut line_top = lines.as_mut_ptr();
-    // SAFETY: `lines` has length `2 * width`, so `add(width)` is in-bounds and points to the
-    // second row of `width` `u32` elements.
-    let mut line_current = unsafe { lines.as_mut_ptr().add(width) };
-    prepare_map_to_palette(palette, num_colors, palette_sorted.as_mut_ptr(), idx_map.as_mut_ptr());
+    let (mut line_top, mut line_current) = lines.split_at_mut(width);
     for y in 0..height {
         for x in 0..width {
             let pix = unsafe { *src.add(x) };
             if pix != prev_pix {
-                prev_idx =
-                    idx_map[search_color_no_idx(palette_sorted.as_ptr(), pix, num_colors as c_int)
-                        as usize];
+                prev_idx = search_color_no_idx(palette_sorted, pix, num_colors as c_int) as u32;
                 prev_pix = pix;
             }
-            unsafe {
-                *line_current.add(x) = prev_idx;
-            }
+            line_current[x] = prev_idx;
             // 4-connectivity is what works best as mentioned in "On the relation
             // between Memon's and the modified Zeng's palette reordering methods".
-            if x > 0 && prev_idx != unsafe { *line_current.add(x - 1) } {
-                let left_idx = unsafe { *line_current.add(x - 1) };
-                unsafe {
-                    *cooccurrence
-                        .add(prev_idx as usize * num_colors as usize + left_idx as usize) += 1;
-                }
-                unsafe {
-                    *cooccurrence
-                        .add(left_idx as usize * num_colors as usize + prev_idx as usize) += 1;
-                }
+            if x > 0 && prev_idx != line_current[x - 1] {
+                let left_idx = line_current[x - 1];
+                cooccurrence[prev_idx as usize * num_colors as usize + left_idx as usize] += 1;
+                cooccurrence[left_idx as usize * num_colors as usize + prev_idx as usize] += 1;
             }
-            if y > 0 && prev_idx != unsafe { *line_top.add(x) } {
-                let top_idx = unsafe { *line_top.add(x) };
-                unsafe {
-                    *cooccurrence
-                        .add(prev_idx as usize * num_colors as usize + top_idx as usize) += 1;
-                }
-                unsafe {
-                    *cooccurrence
-                        .add(top_idx as usize * num_colors as usize + prev_idx as usize) += 1;
-                }
+            if y > 0 && prev_idx != line_top[x] {
+                let top_idx = line_top[x];
+                cooccurrence[prev_idx as usize * num_colors as usize + top_idx as usize] += 1;
+                cooccurrence[top_idx as usize * num_colors as usize + prev_idx as usize] += 1;
             }
         }
-        let line_tmp = line_top;
-        line_top = line_current;
-        line_current = line_tmp;
+        std::mem::swap(&mut line_top, &mut line_current);
         src = unsafe { src.offset((*pic).argb_stride as isize) };
     }
     1
@@ -401,13 +351,206 @@ struct Sum {
     sum: u32,
 }
 
-fn palette_sort_modified_zeng(
+// Minimizes the co-occurrence linear arrangement cost
+//   sum cooccurrence(i, j) * |pos(i) - pos(j)|
+// left after a constructive sort.
+//
+// Moving a color shifts every color between its old and new slot, so an
+// edge between two *untouched* colors that straddles the insertion point
+// also changes its |pos(i) - pos(j)| length by one. Omitting that "cut"
+// term makes the search sub-optimal and even uphill.
+//
+// The local search below re-evaluates every candidate slot for a color in
+// a single O(n) sweep. We don't recompute the reinsertion cost each time:
+// the cost is split into a part that only depends on the moved color's own
+// edges (updated incrementally as the sweep advances) and a part coming from
+// the untouched colors straddling the slot (looked up from 'cut[]', held
+// fixed for the current color's sweep). Summing the two at each slot keeps
+// the full pass O(n^2) instead of O(n^3).
+
+/// cut[k] = signed weight difference (to_after - to_before) between the first
+/// k entries of 'order' and the rest. This function's loop is O(n^2).
+fn min_la_cut_profile(
+    cooccurrence: &[u32],
+    num_colors: u32,
+    order: &[u8; MAX_PALETTE_SIZE],
+    cut: &mut [i64; MAX_PALETTE_SIZE + 1],
+) {
+    let mut running = 0i64;
+    cut[0] = 0;
+    for k in 0..num_colors {
+        let row = &cooccurrence[order[k as usize] as usize * num_colors as usize..];
+        let mut to_before = 0i64;
+        let mut to_after = 0i64;
+        for m in 0..k {
+            to_before += row[order[m as usize] as usize] as i64;
+        }
+        for m in (k + 1)..num_colors {
+            to_after += row[order[m as usize] as usize] as i64;
+        }
+        running += to_after - to_before;
+        cut[k as usize + 1] = running;
+    }
+}
+
+/// Returns order[j] as if the segment order[at + 1, m] had been shifted left
+/// by one, and order[at] inserted as the new order[m]. Lets MinLABestSlot()
+/// work in-place without actually shifting order[].
+#[inline(always)]
+fn actual_color_idx(order: &[u8; MAX_PALETTE_SIZE], at: u32, m: u32, j: u32) -> u32 {
+    if j == m {
+        order[at as usize] as u32
+    } else if j < at {
+        order[j as usize] as u32
+    } else {
+        order[j as usize + 1] as u32
+    }
+}
+
+/// Returns the slot with the lowest reinsertion cost for order[at] (may be
+/// 'at' itself). 'at' wins ties against the true minimum, so a color that
+/// isn't worth moving never gets shuffled sideways for no gain.
+fn min_la_best_slot(
+    cooccurrence: &[u32],
+    num_colors: u32,
+    at: u32,
+    cut: &[i64; MAX_PALETTE_SIZE + 1],
+    order: &[u8; MAX_PALETTE_SIZE],
+    row_sum: &[u64; MAX_PALETTE_SIZE],
+) -> u32 {
+    let color = order[at as usize] as u32;
+    let row = &cooccurrence[color as usize * num_colors as usize..];
+    let m = num_colors - 1;
+    // The self-cooccurrence term is always 0, so summing over all colors but
+    // 'color' (as own(j) needs) equals summing over all of them, i.e. row_sum.
+    let total_w = row_sum[color as usize] as i64;
+    let mut left_w = 0i64;
+    let mut left_wr = 0i64;
+    let mut pre_v = 0i64;
+    let mut best_j = 0u32;
+    let mut best = i64::MAX;
+    let mut at_cost = 0i64;
+    for j in 0..num_colors {
+        let r = actual_color_idx(order, at, m, j);
+        // color's own edges: sum_u w(u) * |j - (r_u + (r_u >= j))|,
+        // up to a constant
+        let own = j as i64 * (2 * left_w - total_w) - left_w - 2 * left_wr;
+        // edges between the untouched colors that straddle slot j
+        let straddle = if j <= at {
+            cut[j as usize] - pre_v
+        } else {
+            cut[j as usize + 1] - (total_w - pre_v - row[order[j as usize] as usize] as i64)
+        };
+        let cost = own + straddle;
+        if cost < best {
+            best = cost;
+            best_j = j;
+        }
+        if j == at {
+            at_cost = cost;
+        }
+        pre_v += row[order[j as usize] as usize] as i64;
+        left_w += row[r as usize] as i64;
+        left_wr += row[r as usize] as i64 * j as i64;
+    }
+    if at_cost == best {
+        at
+    } else {
+        best_j
+    } // at_cost >= best always holds
+}
+
+const MINLA_MAX_SWEEPS: c_int = 40;
+
+/// Improves order[] in-place greedily with local search: relocates one color at
+/// a time to its best slot until no relocation improves.
+fn palette_min_la_refine(
+    cooccurrence: &[u32],
+    num_colors: u32,
+    order: &mut [u8; MAX_PALETTE_SIZE],
+) {
+    let mut cut = [0i64; MAX_PALETTE_SIZE + 1];
+    let mut row_sum = [0u64; MAX_PALETTE_SIZE];
+    // Per-color full row sum, independent of order[]/at: computed once here
+    // instead of re-summed on every MinLABestSlot() call.
+    for c in 0..num_colors {
+        let row = &cooccurrence[c as usize * num_colors as usize..];
+        let mut sum = 0u64;
+        for u in 0..num_colors {
+            sum += row[u as usize] as u64;
+        }
+        row_sum[c as usize] = sum;
+    }
+    // Computed once for the initial order[]. Kept up-to-date afterward in the
+    // loop.
+    min_la_cut_profile(cooccurrence, num_colors, order, &mut cut);
+    for _sweep in 0..MINLA_MAX_SWEEPS {
+        let mut moved = 0;
+        for at in 0..num_colors {
+            let best_j = min_la_best_slot(cooccurrence, num_colors, at, &cut, order, &row_sum);
+            if best_j != at {
+                // insert: shift only the affected sub-range
+                // read before the shift clobbers it
+                let color = order[at as usize];
+                if best_j > at {
+                    order.copy_within(at as usize + 1..=best_j as usize, at as usize);
+                } else {
+                    order.copy_within(best_j as usize..at as usize, best_j as usize + 1);
+                }
+                order[best_j as usize] = color;
+                min_la_cut_profile(cooccurrence, num_colors, order, &mut cut);
+                moved += 1;
+            }
+        }
+        if moved == 0 {
+            break;
+        }
+    }
+}
+
+/// Refines the color order already in 'palette' and writes it back.
+#[must_use]
+fn palette_min_la_refine_colors(
     pic: *const WebPPicture,
     palette_in: *const u32,
     num_colors: u32,
     palette: *mut u32,
 ) -> c_int {
+    let mut order = [0u8; MAX_PALETTE_SIZE];
+    let total_elements = (num_colors as usize) * (num_colors as usize);
+    let Some(mut cooccurrence_vec) = try_vec_filled(total_elements, 0) else {
+        return 0;
+    };
+    if co_occurrence_build(pic, palette_in, num_colors, &mut cooccurrence_vec) == 0 {
+        return 0;
+    }
+    for i in 0..num_colors {
+        order[i as usize] = search_color_no_idx(
+            palette_in,
+            unsafe { *palette.wrapping_add(i as usize) },
+            num_colors as c_int,
+        ) as u8;
+    }
+    palette_min_la_refine(&cooccurrence_vec, num_colors, &mut order);
+    for i in 0..num_colors {
+        unsafe {
+            *palette.wrapping_add(i as usize) =
+                *palette_in.wrapping_add(order[i as usize] as usize);
+        }
+    }
+    1
+}
+
+#[must_use]
+fn palette_sort_modified_zeng(
+    pic: *const WebPPicture,
+    palette_in: *const u32,
+    num_colors: u32,
+    do_min_la: c_int,
+    palette: *mut u32,
+) -> c_int {
     let mut remapping = [0u8; MAX_PALETTE_SIZE];
+    let mut order = [0u8; MAX_PALETTE_SIZE];
     let mut sums = [Sum::default(); MAX_PALETTE_SIZE];
     // TODO(vrabaud) check whether one color images should use palette or not.
     if num_colors <= 1 {
@@ -418,20 +561,13 @@ fn palette_sort_modified_zeng(
     let Some(mut cooccurrence_vec) = try_vec_filled(total_elements, 0) else {
         return 0;
     };
-    // `cooccurrence_vec` must outlive `cooccurrence`; do not move/reallocate `cooccurrence_vec`
-    // while `cooccurrence` is in use.
-    let cooccurrence = cooccurrence_vec.as_mut_ptr();
-    if co_occurrence_build(pic, palette_in, num_colors, cooccurrence) == 0 {
+    if co_occurrence_build(pic, palette_in, num_colors, &mut cooccurrence_vec) == 0 {
         return 0;
     }
 
     // Initialize the mapping list with the two best indices.
-    co_occurrence_find_max(
-        cooccurrence,
-        num_colors,
-        &mut remapping[0] as *mut u8,
-        &mut remapping[1] as *mut u8,
-    );
+    let [c1, c2, ..] = &mut remapping;
+    co_occurrence_find_max(&cooccurrence_vec, num_colors, c1, c2);
 
     // We need to append and prepend to the list of remapping. To this end, we
     // actually define the next start/end of the list as indices in a vector (with
@@ -450,11 +586,9 @@ fn palette_sort_modified_zeng(
                 continue;
             }
             sums[j].index = i as u8;
-            sums[j].sum = unsafe {
-                *cooccurrence.wrapping_add(i as usize * num_colors as usize + remapping[0] as usize)
-                    + *cooccurrence
-                        .wrapping_add(i as usize * num_colors as usize + remapping[1] as usize)
-            };
+            sums[j].sum = cooccurrence_vec
+                [i as usize * num_colors as usize + remapping[0] as usize]
+                + cooccurrence_vec[i as usize * num_colors as usize + remapping[1] as usize];
             if sums[j].sum > sums[best_sum_idx].sum {
                 best_sum_idx = j;
             };
@@ -465,18 +599,13 @@ fn palette_sort_modified_zeng(
             let best_index = sums[best_sum_idx].index;
             // Compute delta to know if we need to prepend or append the best index.
             let mut delta = 0;
-            let n = num_colors - num_sums;
+            let n = (num_colors - num_sums) as i32;
             let ind = first;
-            j = 0;
-            while (ind + j) % num_colors as usize != last + 1 {
-                let l_j = remapping[(ind + j) % num_colors as usize] as u16;
-                delta += (n as i32 - 1 - 2 * j as i32)
-                    * unsafe {
-                        *cooccurrence
-                            .wrapping_add(best_index as usize * num_colors as usize + l_j as usize)
-                            as i32
-                    };
-                j += 1;
+            for j in 0..n {
+                let l_j = remapping[(ind + j as usize) % num_colors as usize] as u16;
+                delta += (n - 1 - 2 * j)
+                    * cooccurrence_vec[best_index as usize * num_colors as usize + l_j as usize]
+                        as i32;
             }
             if delta > 0 {
                 first = if first == 0 { num_colors as usize - 1 } else { first - 1 };
@@ -491,11 +620,8 @@ fn palette_sort_modified_zeng(
             // Update all the sums and find the best one.
             best_sum_idx = 0;
             for i in 0..num_sums {
-                sums[i as usize].sum += unsafe {
-                    *cooccurrence.wrapping_add(
-                        best_index as usize * num_colors as usize + sums[i as usize].index as usize,
-                    )
-                };
+                sums[i as usize].sum += cooccurrence_vec
+                    [best_index as usize * num_colors as usize + sums[i as usize].index as usize];
                 if sums[i as usize].sum > sums[best_sum_idx].sum {
                     best_sum_idx = i as usize;
                 };
@@ -503,12 +629,18 @@ fn palette_sort_modified_zeng(
         }
     }
     debug_assert!((last + 1) % num_colors as usize == first);
+    for i in 0..num_colors as usize {
+        order[i] = remapping[(first + i) % num_colors as usize];
+    }
+    if do_min_la != 0 {
+        palette_min_la_refine(&cooccurrence_vec, num_colors, &mut order);
+    }
 
     // Re-map the palette.
     for i in 0..num_colors {
         unsafe {
-            *palette.wrapping_add(i as usize) = *palette_in
-                .wrapping_add(remapping[(first + i as usize) % num_colors as usize] as usize);
+            *palette.wrapping_add(i as usize) =
+                *palette_in.wrapping_add(order[i as usize] as usize);
         }
     }
     1
@@ -521,13 +653,45 @@ fn palette_sort_modified_zeng(
 /// prepare_map_to_palette. Returns 0 on memory allocation error.
 /// For kSortedDefault and kMinimizeDelta methods, 0 (if present) is set as the
 /// last element to optimize later storage.
-pub fn palette_sort(
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `num_colors > 0` and `(num_colors as usize) * size_of::<u32>() <= isize::MAX as usize`.
+/// - `palette_sorted` is non-null, aligned for `u32`, valid for reads of `num_colors` initialized
+///   `u32` elements within a single live allocation, and not mutated through any alias.
+/// - `palette` is non-null, aligned for `u32`, valid for reads and writes of `num_colors`
+///   initialized `u32` elements within a single live allocation, disjoint from `palette_sorted`,
+///   and not read or written through any other pointer.
+/// - When `num_colors > 1` and `method` is `ModifiedZeng`, `MinLAFromZeng`, or `MinLAFromDelta`,
+///   `pic` is a valid pointer to a `WebPPicture` (it is not dereferenced otherwise).
+#[must_use]
+pub unsafe fn palette_sort(
     method: PaletteSorting,
     pic: *const WebPPicture,
     palette_sorted: *const u32,
     num_colors: u32,
     palette: *mut u32,
 ) -> c_int {
+    debug_assert!(num_colors > 0);
+    if num_colors == 1 {
+        unsafe { *palette = *palette_sorted };
+        return 1;
+    }
+    let minimize_deltas = || {
+        // SAFETY: By `# Safety`, `num_colors > 0` with byte length `<= isize::MAX`;
+        // `palette_sorted` is non-null, `u32`-aligned, initialized, readable within a single live
+        // allocation, and unmutated; `palette` is non-null, `u32`-aligned, initialized, readable
+        // and writable within a single live allocation, disjoint from `palette_sorted`, and
+        // exclusively accessed here. Both `from_raw_parts` and `from_raw_parts_mut` borrows end
+        // when `palette_sort_minimize_deltas` returns.
+        unsafe {
+            palette_sort_minimize_deltas(
+                std::slice::from_raw_parts(palette_sorted, num_colors as usize),
+                std::slice::from_raw_parts_mut(palette, num_colors as usize),
+            );
+        }
+    };
     match method {
         PaletteSorting::SortedDefault => {
             if unsafe { *palette_sorted } == 0 && num_colors > 17 {
@@ -551,11 +715,19 @@ pub fn palette_sort(
             1
         }
         PaletteSorting::MinimizeDelta => {
-            palette_sort_minimize_deltas(palette_sorted, num_colors, palette);
+            minimize_deltas();
             1
         }
-        PaletteSorting::ModifiedZeng => {
-            palette_sort_modified_zeng(pic, palette_sorted, num_colors, palette)
+        PaletteSorting::ModifiedZeng | PaletteSorting::MinLAFromZeng => palette_sort_modified_zeng(
+            pic,
+            palette_sorted,
+            num_colors,
+            /* do_min_la= */ (method == PaletteSorting::MinLAFromZeng) as c_int,
+            palette,
+        ),
+        PaletteSorting::MinLAFromDelta => {
+            minimize_deltas();
+            palette_min_la_refine_colors(pic, palette_sorted, num_colors, palette)
         }
         PaletteSorting::UnusedPalette | PaletteSorting::PaletteSortingNum => unreachable!(),
     }
@@ -711,13 +883,15 @@ mod tests {
         let palette_sorted = [1, 2, 3, 4, 5];
         let num_colors = palette_sorted.len() as u32;
         let mut palette = [0u32; 5];
-        let result = palette_sort(
-            PaletteSorting::SortedDefault,
-            ptr::null(),
-            palette_sorted.as_ptr(),
-            num_colors,
-            palette.as_mut_ptr(),
-        );
+        let result = unsafe {
+            palette_sort(
+                PaletteSorting::SortedDefault,
+                ptr::null(),
+                palette_sorted.as_ptr(),
+                num_colors,
+                palette.as_mut_ptr(),
+            )
+        };
         verify_that!(result, eq(1))?;
         verify_that!(palette, eq(palette_sorted))?;
         Ok(())
@@ -728,13 +902,15 @@ mod tests {
         let palette_sorted_zero: Vec<u32> = (0..20).collect();
         let num_colors_zero = palette_sorted_zero.len() as u32;
         let mut palette_zero = vec![0u32; 20];
-        let result = palette_sort(
-            PaletteSorting::SortedDefault,
-            ptr::null(),
-            palette_sorted_zero.as_ptr(),
-            num_colors_zero,
-            palette_zero.as_mut_ptr(),
-        );
+        let result = unsafe {
+            palette_sort(
+                PaletteSorting::SortedDefault,
+                ptr::null(),
+                palette_sorted_zero.as_ptr(),
+                num_colors_zero,
+                palette_zero.as_mut_ptr(),
+            )
+        };
         verify_that!(result, eq(1))?;
         let mut expected_palette_zero: Vec<u32> = (1..20).collect();
         expected_palette_zero.push(0);
@@ -747,13 +923,15 @@ mod tests {
         let palette_sorted_zero: Vec<u32> = (0..10).collect();
         let num_colors_zero = palette_sorted_zero.len() as u32;
         let mut palette_zero = vec![0u32; 10];
-        let result = palette_sort(
-            PaletteSorting::SortedDefault,
-            ptr::null(),
-            palette_sorted_zero.as_ptr(),
-            num_colors_zero,
-            palette_zero.as_mut_ptr(),
-        );
+        let result = unsafe {
+            palette_sort(
+                PaletteSorting::SortedDefault,
+                ptr::null(),
+                palette_sorted_zero.as_ptr(),
+                num_colors_zero,
+                palette_zero.as_mut_ptr(),
+            )
+        };
         verify_that!(result, eq(1))?;
         verify_that!(&palette_zero, eq(&palette_sorted_zero))?;
         Ok(())
@@ -764,13 +942,15 @@ mod tests {
         let palette_sorted = [0xff102030, 0xff203040, 0xff304050];
         let num_colors = palette_sorted.len() as u32;
         let mut palette = [0u32; 3];
-        let result = palette_sort(
-            PaletteSorting::MinimizeDelta,
-            ptr::null(),
-            palette_sorted.as_ptr(),
-            num_colors,
-            palette.as_mut_ptr(),
-        );
+        let result = unsafe {
+            palette_sort(
+                PaletteSorting::MinimizeDelta,
+                ptr::null(),
+                palette_sorted.as_ptr(),
+                num_colors,
+                palette.as_mut_ptr(),
+            )
+        };
         verify_that!(result, eq(1))?;
         verify_that!(palette, eq(palette_sorted))?;
         Ok(())
@@ -781,13 +961,15 @@ mod tests {
         let palette_sorted = [0xff101010, 0xff808080, 0xff202020];
         let num_colors = palette_sorted.len() as u32;
         let mut palette = [0u32; 3];
-        let result = palette_sort(
-            PaletteSorting::MinimizeDelta,
-            ptr::null(),
-            palette_sorted.as_ptr(),
-            num_colors,
-            palette.as_mut_ptr(),
-        );
+        let result = unsafe {
+            palette_sort(
+                PaletteSorting::MinimizeDelta,
+                ptr::null(),
+                palette_sorted.as_ptr(),
+                num_colors,
+                palette.as_mut_ptr(),
+            )
+        };
         verify_that!(result, eq(1))?;
         // Greedy should pick 0xff101010, then 0xff202020, then 0xff808080
         let expected_palette = [0xff101010, 0xff202020, 0xff808080];
@@ -810,13 +992,15 @@ mod tests {
         let palette_sorted = &palette_sorted_buf[..num_colors as usize];
 
         let mut palette = [0u32; 4];
-        let result = palette_sort(
-            PaletteSorting::ModifiedZeng,
-            &picture.pic,
-            palette_sorted.as_ptr(),
-            num_colors as u32,
-            palette.as_mut_ptr(),
-        );
+        let result = unsafe {
+            palette_sort(
+                PaletteSorting::ModifiedZeng,
+                &picture.pic,
+                palette_sorted.as_ptr(),
+                num_colors as u32,
+                palette.as_mut_ptr(),
+            )
+        };
         verify_that!(result, eq(1))?;
         let mut sorted_result = palette;
         sorted_result.sort();

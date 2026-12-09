@@ -11,10 +11,11 @@ pub use crate::utils::{WebPFree, WebPMalloc};
 
 // Mapping of attributes/defines:
 //
-//  WEBP_INLINE       -->   `#[inline(always)]` (it's not always inlined, just a hint!)
-//  WEBP_NODISCARD    -->   `#[must_use]`
-//  WEBP_FALLTHROUGH  -->   N/A: Rust match arms do not fall through
-//  WEBP_EXTERN       -->   `extern` (usually, since it can mean many things in C++)
+//  WEBP_INLINE        -->  `#[inline(always)]` (it's not always inlined, just a hint!)
+//  WEBP_ALWAYS_INLINE -->  `#[inline(always)]`
+//  WEBP_NODISCARD     -->  `#[must_use]`
+//  WEBP_FALLTHROUGH   -->  N/A: Rust match arms do not fall through
+//  WEBP_EXTERN        -->  `extern` (usually, since it can mean many things in C++)
 
 /// Const function to check ABI compatibility (same major revision number).
 #[must_use]

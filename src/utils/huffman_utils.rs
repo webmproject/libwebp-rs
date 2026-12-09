@@ -77,7 +77,7 @@ pub struct HuffmanTables {
 /// Includes special handling for the following cases:
 ///  - is_trivial_literal: one common literal base for RED/BLUE/ALPHA (not GREEN)
 ///  - is_trivial_code: only 1 code (no bit is read from bitstream)
-///  - use_packed_table: few enough literal symbols, so all the bit codes can fit into a small
+///  - packed_table != NULL: few enough literal symbols, so all the bit codes can fit into a small
 ///    look-up table packed_table[]
 /// The common literal base, if applicable, is stored in 'literal_arb'.
 #[repr(C)]
@@ -89,14 +89,15 @@ pub struct HTreeGroup {
     pub is_trivial_literal: c_int,
     /// If is_trivial_literal is true, this is the
     /// ARGB value of the pixel, with Green channel
-    /// being set to zero.
+    /// being set to zero. Otherwise, if is_trivial_alpha
+    /// is true, holds only the Alpha value.
     pub literal_arb: u32,
     /// true if is_trivial_literal with only one code
     pub is_trivial_code: c_int,
-    /// use packed table below for short literal code
-    pub use_packed_table: c_int,
+    /// true if huffman tree for Alpha is trivial
+    pub is_trivial_alpha: c_int,
     /// table mapping input bits to a packed values, or escape case to literal code
-    pub packed_table: [HuffmanCode32; HUFFMAN_PACKED_TABLE_SIZE],
+    pub packed_table: *mut HuffmanCode32,
 }
 
 /// Creates the instance of HTreeGroup with specified number of tree-groups.
@@ -152,10 +153,14 @@ fn replicate_value(table: *mut HuffmanCode, step: c_int, mut end: c_int, code: H
 /// of bit lengths for the remaining symbols, len is the code length of the next
 /// processed symbol
 #[inline(always)]
-fn next_table_bit_size(count: *const c_int, mut len: c_int, root_bits: c_int) -> c_int {
+fn next_table_bit_size(
+    count: &[c_int; MAX_ALLOWED_CODE_LENGTH + 1],
+    mut len: c_int,
+    root_bits: c_int,
+) -> c_int {
     let mut left = 1 << (len - root_bits);
     while len < MAX_ALLOWED_CODE_LENGTH as c_int {
-        left -= unsafe { *count.add(len as usize) };
+        left -= count[len as usize];
         if left <= 0 {
             break;
         }
@@ -295,7 +300,7 @@ pub fn build_huffman_table(
                     if !root_table.is_null() {
                         table = unsafe { table.add(table_size as usize) }
                     }
-                    table_bits = next_table_bit_size(count.as_ptr(), len, root_bits);
+                    table_bits = next_table_bit_size(&count, len, root_bits);
                     table_size = 1 << table_bits;
                     total_size += table_size;
                     low = key & mask;
@@ -350,11 +355,60 @@ const MAX_CODE_LENGTHS_SIZE: c_int =
 /// Cut-off value for switching between heap and stack allocation.
 const SORTED_SIZE_CUTOFF: usize = 512;
 
+/// Ensures 'huffman_tables->curr_segment' has at least 'size' contiguous
+/// HuffmanCodes available, allocating a new segment if needed. Returns 0 on
+/// memory allocation error, 1 otherwise.
+///
+/// # Safety
+/// `huffman_tables` must be a valid, non-null pointer to a `HuffmanTables` initialized
+/// by `vp8l_huffman_tables_allocate` (so `curr_segment` is non-null and its
+/// `start`/`size`/`curr_table` describe a live allocation), and `size` must be
+/// non-negative.
+#[must_use]
+pub unsafe fn vp8l_huffman_tables_ensure_capacity(
+    size: c_int,
+    huffman_tables: *mut HuffmanTables,
+) -> c_int {
+    unsafe {
+        let current_segment = (*huffman_tables).curr_segment;
+        if (*current_segment).curr_table.wrapping_add(size as usize)
+            > (*current_segment).start.wrapping_add((*current_segment).size as usize)
+        {
+            // If 'huffman_tables' does not have enough memory, allocate a new segment.
+            // The available part of huffman_tables->curr_segment is left unused because
+            // we need a contiguous buffer.
+            let segment_size = (*current_segment).size;
+            let next = WebPSafeMalloc(1, mem::size_of::<HuffmanTableSegment>())
+                as *mut HuffmanTableSegment;
+            if next.is_null() {
+                return 0;
+            }
+            // Fill the new segment.
+            // We need at least 'size' but if that value is small, it is better to
+            // allocate a big chunk to prevent more allocations later. 'segment_size' is
+            // therefore chosen (any other arbitrary value could be chosen).
+            (*next).size = if size > segment_size { size } else { segment_size };
+            (*next).start = WebPSafeMalloc((*next).size as u64, mem::size_of::<HuffmanCode>())
+                as *mut HuffmanCode;
+            if (*next).start.is_null() {
+                WebPSafeFree(next as *mut c_void);
+                return 0;
+            }
+            (*next).curr_table = (*next).start;
+            (*next).next = ptr::null_mut();
+            // Point to the new segment.
+            (*current_segment).next = next;
+            (*huffman_tables).curr_segment = next;
+        }
+    }
+    1
+}
+
 /// Builds Huffman lookup table assuming code lengths are in symbol order.
 /// The 'code_lengths' is pre-allocated temporary memory buffer used for creating
 /// the huffman table.
-/// Returns built table size or 0 in case of error (invalid tree or
-/// memory error).
+/// Returns the built table size, 0 for an invalid tree, or a negative value
+/// in case of memory error.
 #[must_use]
 pub fn vp8l_build_huffman_table(
     root_table: *mut HuffmanTables,
@@ -375,37 +429,8 @@ pub fn vp8l_build_huffman_table(
         return total_size;
     }
 
-    unsafe {
-        let current_segment = (*root_table).curr_segment;
-        if (*current_segment).curr_table.add(total_size as usize)
-            >= (*current_segment).start.add((*current_segment).size as usize)
-        {
-            // If 'root_table' does not have enough memory, allocate a new segment.
-            // The available part of root_table->curr_segment is left unused because we
-            // need a contiguous buffer.
-            let segment_size = (*current_segment).size;
-            let next = WebPSafeMalloc(1, mem::size_of::<HuffmanTableSegment>())
-                as *mut HuffmanTableSegment;
-            if next.is_null() {
-                return 0;
-            }
-            // Fill the new segment.
-            // We need at least 'total_size' but if that value is small, it is better to
-            // allocate a big chunk to prevent more allocations later. 'segment_size' is
-            // therefore chosen (any other arbitrary value could be chosen).
-            (*next).size = if total_size > segment_size { total_size } else { segment_size };
-            (*next).start = WebPSafeMalloc((*next).size as u64, mem::size_of::<HuffmanCode>())
-                as *mut HuffmanCode;
-            if (*next).start.is_null() {
-                WebPSafeFree(next as *mut c_void);
-                return 0;
-            }
-            (*next).curr_table = (*next).start;
-            (*next).next = ptr::null_mut();
-            // Point to the new segment.
-            (*current_segment).next = next;
-            (*root_table).curr_segment = next;
-        }
+    if unsafe { vp8l_huffman_tables_ensure_capacity(total_size, root_table) } == 0 {
+        return -1;
     }
 
     if code_lengths_size as usize <= SORTED_SIZE_CUTOFF {
@@ -421,7 +446,7 @@ pub fn vp8l_build_huffman_table(
     } else {
         // rare case. Use heap allocation.
         let Some(mut sorted) = try_vec_filled(code_lengths_size as usize, 0) else {
-            return 0;
+            return -1;
         };
         build_huffman_table(
             /* root_table= */ unsafe { (*(*root_table).curr_segment).curr_table },
@@ -466,8 +491,10 @@ pub extern "C" fn vp8l_huffman_tables_deallocate(huffman_tables: *mut HuffmanTab
     unsafe {
         WebPSafeFree((*current).start as _);
         (*current).start = ptr::null_mut();
+        (*current).curr_table = ptr::null_mut();
         (*current).size = 0;
         (*current).next = ptr::null_mut();
+        (*huffman_tables).curr_segment = ptr::null_mut();
     }
     current = next;
     // Free the following nodes.
@@ -487,7 +514,7 @@ mod tests {
     use super::{
         build_huffman_table, vp8l_build_huffman_table, vp8l_htree_groups_free,
         vp8l_htree_groups_new, vp8l_huffman_tables_allocate, vp8l_huffman_tables_deallocate,
-        HuffmanCode, HuffmanTables,
+        vp8l_huffman_tables_ensure_capacity, HuffmanCode, HuffmanTables,
     };
     use googletest::prelude::*;
     use libc::c_int;
@@ -599,6 +626,29 @@ mod tests {
         verify_that!(unsafe { (*table.add(1)).bits }, eq(1))?;
         verify_that!(unsafe { (*table.add(1)).value }, eq(1))?;
         vp8l_huffman_tables_deallocate(&mut tables);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_huffman_tables_ensure_capacity() -> Result<()> {
+        let mut tables: HuffmanTables = unsafe { mem::zeroed() };
+        let tables_ptr: *mut HuffmanTables = &raw mut tables;
+        verify_that!(vp8l_huffman_tables_allocate(8, tables_ptr), eq(1))?;
+        // Exact remaining capacity (8) must not allocate a new segment.
+        verify_that!(unsafe { vp8l_huffman_tables_ensure_capacity(8, tables_ptr) }, eq(1))?;
+        verify_that!(unsafe { (*tables_ptr).root.next.is_null() }, eq(true))?;
+        unsafe {
+            (*(*tables_ptr).curr_segment).curr_table =
+                (*(*tables_ptr).curr_segment).curr_table.add(8);
+        }
+        // Requesting 1 more past capacity allocates a new segment.
+        verify_that!(unsafe { vp8l_huffman_tables_ensure_capacity(1, tables_ptr) }, eq(1))?;
+        verify_that!(unsafe { !(*tables_ptr).root.next.is_null() }, eq(true))?;
+        verify_that!(
+            unsafe { (*tables_ptr).curr_segment },
+            eq(unsafe { (*tables_ptr).root.next })
+        )?;
+        vp8l_huffman_tables_deallocate(tables_ptr);
         Ok(())
     }
 }

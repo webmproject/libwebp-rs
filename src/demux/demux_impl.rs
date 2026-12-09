@@ -8,7 +8,7 @@
 //  WebP container demux.
 //
 
-use crate::utils::{get_le16, get_le24, get_le32, webp_safe_calloc, webp_safe_free};
+use crate::utils::{webp_safe_calloc, webp_safe_free};
 use crate::webp::decode::{webp_get_features, VP8StatusCode, WebPBitstreamFeatures};
 use crate::webp::demux::{WebPChunkIterator, WebPDemuxState, WebPIterator, WEBP_DEMUX_ABI_VERSION};
 use crate::webp::format_constants::{
@@ -18,77 +18,77 @@ use crate::webp::format_constants::{
 use crate::webp::mux_types::{WebPData, WebPFeatureFlags, WebPMuxAnimBlend, WebPMuxAnimDispose};
 use crate::webp::types::webp_abi_is_incompatible;
 
-use libc::{c_char, c_int, c_void, memcmp, memcpy, size_t};
-use std::{mem, ptr};
+use libc::{c_char, c_int, c_void, memcmp, size_t};
+use std::{mem, ptr, slice};
 
 const DMUX_MAJ_VERSION: c_int = 1;
 const DMUX_MIN_VERSION: c_int = 6;
 const DMUX_REV_VERSION: c_int = 0;
 
-#[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
-pub struct MemBuffer {
-    /// Start location of the data.
-    pub start: size_t,
-    /// End location.
-    pub end: size_t,
-    /// RIFF chunk end location, can be > end.
-    pub riff_end: size_t,
-    /// Size of the buffer.
-    pub buf_size: size_t,
-    pub buf: *const u8,
+struct MemBuffer<'buf> {
+    buf: &'buf [u8],
+    /// Start location of the remaining data.
+    start: size_t,
+    /// RIFF chunk end location, can be > `buf.len()`.
+    riff_end: size_t,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
-pub struct ChunkData {
-    pub offset: size_t,
-    pub size: size_t,
+struct ChunkData {
+    offset: size_t,
+    size: size_t,
 }
 
 #[repr(C)]
-pub struct Frame {
-    pub x_offset: c_int,
-    pub y_offset: c_int,
-    pub width: c_int,
-    pub height: c_int,
-    pub has_alpha: c_int,
-    pub duration: c_int,
-    pub dispose_method: WebPMuxAnimDispose,
-    pub blend_method: WebPMuxAnimBlend,
-    pub frame_num: c_int,
+struct Frame {
+    x_offset: c_int,
+    y_offset: c_int,
+    width: c_int,
+    height: c_int,
+    has_alpha: c_int,
+    duration: c_int,
+    dispose_method: WebPMuxAnimDispose,
+    blend_method: WebPMuxAnimBlend,
+    frame_num: c_int,
     /// `img_components` contains a full image.
-    pub complete: c_int,
+    complete: c_int,
     /// 0=VP8{,L} 1=ALPH.
-    pub img_components: [ChunkData; 2],
-    pub next: *mut Frame,
+    img_components: [ChunkData; 2],
+    next: *mut Frame,
 }
 
 #[repr(C)]
-pub struct Chunk {
-    pub data: ChunkData,
-    pub next: *mut Chunk,
+struct Chunk {
+    data: ChunkData,
+    next: *mut Chunk,
 }
 
 #[repr(C)]
 pub struct WebPDemuxer {
-    pub mem: MemBuffer,
-    pub state: WebPDemuxState,
-    pub is_ext_format: c_int,
-    pub feature_flags: u32,
-    pub canvas_width: c_int,
-    pub canvas_height: c_int,
-    pub loop_count: c_int,
-    pub bgcolor: u32,
-    pub num_frames: c_int,
-    pub frames: *mut Frame,
-    pub frames_tail: *mut *mut Frame,
+    // Safety invariant: Derived from `(*data).bytes` passed to `WebPDemuxInternal` (valid for
+    // reads and unmodified until `WebPDemuxDelete`), and every stored `Frame::img_components`
+    // and `Chunk::data` `[offset, offset + size)` range lies within that allocation and fits in
+    // `isize::MAX`.
+    data_ptr: *const u8,
+    state: WebPDemuxState,
+    is_ext_format: c_int,
+    feature_flags: u32,
+    canvas_width: c_int,
+    canvas_height: c_int,
+    loop_count: c_int,
+    bgcolor: u32,
+    num_frames: c_int,
+    frames: *mut Frame,
+    frames_tail: *mut *mut Frame,
     // non-image chunks
-    pub chunks: *mut Chunk,
-    pub chunks_tail: *mut *mut Chunk,
+    chunks: *mut Chunk,
+    chunks_tail: *mut *mut Chunk,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[must_use]
 enum ParseStatus {
     ParseOk,
     ParseNeedMoreData,
@@ -98,7 +98,7 @@ enum ParseStatus {
 #[derive(Copy, Clone)]
 struct ChunkParser {
     id: [u8; 4],
-    parse: unsafe fn(*mut WebPDemuxer) -> ParseStatus,
+    parse: unsafe fn(*mut WebPDemuxer, &mut MemBuffer<'_>) -> ParseStatus,
     valid: unsafe fn(*const WebPDemuxer) -> bool,
 }
 
@@ -120,84 +120,121 @@ pub extern "C" fn WebPGetDemuxVersion() -> c_int {
 // -----------------------------------------------------------------------------
 // MemBuffer
 
-fn remap_mem_buffer(mem: &mut MemBuffer, data: *const u8, size: size_t) -> bool {
-    if size < mem.buf_size {
-        return false; // can't remap to a shorter buffer!
+impl<'buf> MemBuffer<'buf> {
+    fn new(buf: &'buf [u8]) -> Self {
+        Self { buf, start: 0, riff_end: 0 }
     }
-    mem.buf = data;
-    mem.end = size;
-    mem.buf_size = size;
-    true
-}
 
-fn init_mem_buffer(mem: &mut MemBuffer, data: *const u8, size: size_t) -> bool {
-    *mem = MemBuffer::default();
-    remap_mem_buffer(mem, data, size)
-}
+    /// Returns the remaining data size available in `self`.
+    #[inline(always)]
+    #[must_use]
+    fn data_size(&self) -> size_t {
+        self.buf.len() - self.start
+    }
 
-/// Return the remaining data size available in 'mem'.
-#[inline(always)]
-fn mem_data_size(mem: &MemBuffer) -> size_t {
-    mem.end - mem.start
-}
+    #[inline(always)]
+    #[must_use]
+    fn buf_size(&self) -> size_t {
+        self.buf.len()
+    }
 
-/// Return true if 'size' exceeds the end of the RIFF chunk.
-#[inline(always)]
-fn size_is_invalid(mem: &MemBuffer, size: size_t) -> bool {
-    size > mem.riff_end - mem.start
-}
+    #[inline(always)]
+    #[must_use]
+    fn as_slice(&self) -> &'buf [u8] {
+        self.buf
+    }
 
-#[inline(always)]
-fn skip(mem: &mut MemBuffer, size: size_t) {
-    mem.start += size;
-}
+    #[inline(always)]
+    #[must_use]
+    fn start(&self) -> size_t {
+        self.start
+    }
 
-#[inline(always)]
-fn rewind(mem: &mut MemBuffer, size: size_t) {
-    mem.start -= size;
-}
+    #[inline(always)]
+    #[must_use]
+    fn riff_end(&self) -> size_t {
+        self.riff_end
+    }
 
-/// Returns pointer to current position in buffer.
-///
-/// # Safety
-///
-/// The caller must ensure `mem.start` is within bounds of allocation `mem.buf`.
-#[inline(always)]
-unsafe fn get_buffer(mem: &MemBuffer) -> *const u8 {
-    // SAFETY: Caller guarantees `mem.start` is within bounds of `mem.buf`.
-    unsafe { mem.buf.add(mem.start) }
-}
+    #[inline(always)]
+    #[must_use]
+    fn at_riff_end(&self) -> bool {
+        self.start == self.riff_end
+    }
 
-/// Read from 'mem' and skip the read bytes.
-#[inline(always)]
-fn read_byte(mem: &mut MemBuffer) -> u8 {
-    let byte = unsafe { *mem.buf.add(mem.start) };
-    skip(mem, 1);
-    byte
-}
+    /// Returns true if `size` exceeds the end of the RIFF chunk.
+    #[inline(always)]
+    #[must_use]
+    fn size_is_invalid(&self, size: size_t) -> bool {
+        size > self.riff_end - self.start
+    }
 
-#[inline(always)]
-fn read_le16s(mem: &mut MemBuffer) -> c_int {
-    let data = unsafe { mem.buf.add(mem.start) };
-    let val = unsafe { get_le16(data) };
-    skip(mem, 2);
-    val
-}
+    #[inline(always)]
+    fn skip(&mut self, size: size_t) {
+        self.start += size;
+        debug_assert!(self.start <= self.buf.len());
+    }
 
-#[inline(always)]
-fn read_le24s(mem: &mut MemBuffer) -> c_int {
-    let data = unsafe { mem.buf.add(mem.start) };
-    let val = unsafe { get_le24(data) };
-    skip(mem, 3);
-    val
-}
+    #[inline(always)]
+    fn rewind(&mut self, size: size_t) {
+        self.start -= size;
+    }
 
-#[inline(always)]
-fn read_le32(mem: &mut MemBuffer) -> u32 {
-    let data = unsafe { mem.buf.add(mem.start) };
-    let val = unsafe { get_le32(data) };
-    skip(mem, 4);
-    val
+    #[inline(always)]
+    #[must_use]
+    fn remaining(&self) -> &'buf [u8] {
+        &self.buf[self.start..]
+    }
+
+    #[inline(always)]
+    #[must_use]
+    fn slice_at(&self, offset: size_t, size: size_t) -> &'buf [u8] {
+        &self.buf[offset..offset + size]
+    }
+
+    fn truncate_to_riff_end(&mut self, riff_end: size_t) {
+        self.riff_end = riff_end;
+        if self.buf.len() > riff_end {
+            self.buf = &self.buf[..riff_end];
+        }
+    }
+
+    #[must_use]
+    fn peek_tag(&self) -> Option<[u8; TAG_SIZE]> {
+        self.remaining().first_chunk::<TAG_SIZE>().copied()
+    }
+
+    #[inline(always)]
+    fn read_bytes<const N: usize>(&mut self) -> [u8; N] {
+        let bytes = *self.remaining().first_chunk::<N>().expect("MemBuffer read out of bounds");
+        self.start += N;
+        bytes
+    }
+
+    /// Reads one byte from `self` and advances `start`.
+    #[inline(always)]
+    fn read_byte(&mut self) -> u8 {
+        self.read_bytes::<1>()[0]
+    }
+
+    /// Reads a 16-bit little-endian value from `self` and advances `start`.
+    #[inline(always)]
+    fn read_le16s(&mut self) -> c_int {
+        u16::from_le_bytes(self.read_bytes::<2>()) as c_int
+    }
+
+    /// Reads a 24-bit little-endian value from `self` and advances `start`.
+    #[inline(always)]
+    fn read_le24s(&mut self) -> c_int {
+        let [b0, b1, b2] = self.read_bytes::<3>();
+        u32::from_le_bytes([b0, b1, b2, 0]) as c_int
+    }
+
+    /// Reads a 32-bit little-endian value from `self` and advances `start`.
+    #[inline(always)]
+    fn read_le32(&mut self) -> u32 {
+        u32::from_le_bytes(self.read_bytes::<4>())
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -213,6 +250,7 @@ unsafe fn add_chunk(dmux: *mut WebPDemuxer, chunk: *mut Chunk) {
 
 /// Add a frame to the end of the list, ensuring the last frame is complete.
 /// Returns true on success, false otherwise.
+#[must_use]
 unsafe fn add_frame(dmux: *mut WebPDemuxer, frame: *mut Frame) -> bool {
     unsafe {
         let last_frame = *(*dmux).frames_tail;
@@ -250,11 +288,11 @@ unsafe fn set_frame_info(
 unsafe fn store_frame(
     frame_num: c_int,
     min_size: u32,
-    mem: &mut MemBuffer,
+    mem: &mut MemBuffer<'_>,
     frame: *mut Frame,
 ) -> ParseStatus {
     unsafe {
-        if mem_data_size(mem) < CHUNK_HEADER_SIZE || mem_data_size(mem) < min_size as size_t {
+        if mem.data_size() < CHUNK_HEADER_SIZE || mem.data_size() < min_size as size_t {
             return ParseStatus::ParseNeedMoreData;
         }
 
@@ -263,31 +301,31 @@ unsafe fn store_frame(
         let mut is_done = false;
         let mut status = ParseStatus::ParseOk;
 
-        let done = |mem: &mut MemBuffer| -> bool {
-            rewind(mem, CHUNK_HEADER_SIZE);
+        let done = |mem: &mut MemBuffer<'_>| -> bool {
+            mem.rewind(CHUNK_HEADER_SIZE);
             true
         };
 
         loop {
-            let chunk_start_offset = mem.start;
-            let fourcc = read_le32(mem);
-            let payload_size = read_le32(mem);
+            let chunk_start_offset = mem.start();
+            let fourcc = mem.read_le32();
+            let payload_size = mem.read_le32();
 
             if payload_size as size_t > MAX_CHUNK_PAYLOAD {
                 return ParseStatus::ParseError;
             }
 
             let payload_size_padded = payload_size + (payload_size & 1);
-            let payload_available = if payload_size_padded as size_t > mem_data_size(mem) {
-                mem_data_size(mem)
+            let payload_available = if payload_size_padded as size_t > mem.data_size() {
+                mem.data_size()
             } else {
                 payload_size_padded as size_t
             };
             let chunk_size = CHUNK_HEADER_SIZE + payload_available;
-            if size_is_invalid(mem, payload_size_padded as size_t) {
+            if mem.size_is_invalid(payload_size_padded as size_t) {
                 return ParseStatus::ParseError;
             }
-            if payload_size_padded as size_t > mem_data_size(mem) {
+            if payload_size_padded as size_t > mem.data_size() {
                 status = ParseStatus::ParseNeedMoreData;
             }
 
@@ -298,7 +336,7 @@ unsafe fn store_frame(
                     (*frame).img_components[1].size = chunk_size;
                     (*frame).has_alpha = 1;
                     (*frame).frame_num = frame_num;
-                    skip(mem, payload_available);
+                    mem.skip(payload_available);
                 } else {
                     is_done = done(mem);
                 }
@@ -311,12 +349,10 @@ unsafe fn store_frame(
                 if image_chunks == 0 {
                     // Extract the bitstream features, tolerating failures when the data
                     // is incomplete.
-                    let mut features = std::mem::zeroed::<WebPBitstreamFeatures>();
-                    let vp8_status = webp_get_features(
-                        mem.buf.add(chunk_start_offset),
-                        chunk_size,
-                        &mut features,
-                    );
+                    let mut features = WebPBitstreamFeatures::default();
+                    let chunk_slice = mem.slice_at(chunk_start_offset, chunk_size);
+                    let vp8_status =
+                        webp_get_features(chunk_slice.as_ptr(), chunk_slice.len(), &mut features);
                     if status == ParseStatus::ParseNeedMoreData
                         && vp8_status == VP8StatusCode::Vp8StatusNotEnoughData
                     {
@@ -334,7 +370,7 @@ unsafe fn store_frame(
                         &features,
                         frame,
                     );
-                    skip(mem, payload_available);
+                    mem.skip(payload_available);
                 } else {
                     // Restore fourcc/size when moving up one level in parsing.
                     is_done = done(mem);
@@ -344,9 +380,9 @@ unsafe fn store_frame(
                 is_done = done(mem);
             }
 
-            if mem.start == mem.riff_end {
+            if mem.at_riff_end() {
                 is_done = true;
-            } else if mem_data_size(mem) < CHUNK_HEADER_SIZE {
+            } else if mem.data_size() < CHUNK_HEADER_SIZE {
                 status = ParseStatus::ParseNeedMoreData;
             }
 
@@ -355,7 +391,11 @@ unsafe fn store_frame(
             }
         }
 
-        status
+        if status == ParseStatus::ParseOk && image_chunks == 0 {
+            ParseStatus::ParseError
+        } else {
+            status
+        }
     }
 }
 
@@ -364,19 +404,19 @@ unsafe fn store_frame(
 /// Returns PARSE_OK on success with *frame pointing to the new Frame.
 /// Returns PARSE_NEED_MORE_DATA with insufficient data, PARSE_ERROR otherwise.
 unsafe fn new_frame(
-    mem: &MemBuffer,
+    mem: &MemBuffer<'_>,
     min_size: u32,
     actual_size: u32,
     frame: *mut *mut Frame,
 ) -> ParseStatus {
     unsafe {
-        if size_is_invalid(mem, min_size as size_t) {
+        if mem.size_is_invalid(min_size as size_t) {
             return ParseStatus::ParseError;
         }
         if actual_size < min_size {
             return ParseStatus::ParseError;
         }
-        if mem_data_size(mem) < min_size as size_t {
+        if mem.data_size() < min_size as size_t {
             return ParseStatus::ParseNeedMoreData;
         }
 
@@ -391,21 +431,24 @@ unsafe fn new_frame(
 
 /// Parse a 'ANMF' chunk and any image bearing chunks that immediately follow.
 /// 'frame_chunk_size' is the previously validated, padded chunk size.
-unsafe fn parse_animation_frame(dmux: *mut WebPDemuxer, frame_chunk_size: u32) -> ParseStatus {
+unsafe fn parse_animation_frame(
+    dmux: *mut WebPDemuxer,
+    mem: &mut MemBuffer<'_>,
+    frame_chunk_size: u32,
+) -> ParseStatus {
     unsafe {
-        let mem = &mut (*dmux).mem;
         let mut frame: *mut Frame = ptr::null_mut();
         let status = new_frame(mem, ANMF_CHUNK_SIZE as u32, frame_chunk_size, &mut frame);
         if status != ParseStatus::ParseOk {
             return status;
         }
 
-        (*frame).x_offset = 2 * read_le24s(mem);
-        (*frame).y_offset = 2 * read_le24s(mem);
-        (*frame).width = 1 + read_le24s(mem);
-        (*frame).height = 1 + read_le24s(mem);
-        (*frame).duration = read_le24s(mem);
-        let bits = read_byte(mem) as c_int;
+        (*frame).x_offset = 2 * mem.read_le24s();
+        (*frame).y_offset = 2 * mem.read_le24s();
+        (*frame).width = 1 + mem.read_le24s();
+        (*frame).height = 1 + mem.read_le24s();
+        (*frame).duration = mem.read_le24s();
+        let bits = mem.read_byte() as c_int;
         (*frame).dispose_method = if (bits & 1) != 0 {
             WebPMuxAnimDispose::WebpMuxDisposeBackground
         } else {
@@ -423,11 +466,11 @@ unsafe fn parse_animation_frame(dmux: *mut WebPDemuxer, frame_chunk_size: u32) -
 
         // Store a frame only if the animation flag is set there is some data for
         // this frame is available.
-        let start_offset = mem.start;
+        let start_offset = mem.start();
         let anmf_payload_size = frame_chunk_size - ANMF_CHUNK_SIZE as u32;
         let mut status = store_frame((*dmux).num_frames + 1, anmf_payload_size, mem, frame);
         if status != ParseStatus::ParseError
-            && mem.start - start_offset > anmf_payload_size as size_t
+            && mem.start() - start_offset > anmf_payload_size as size_t
         {
             status = ParseStatus::ParseError;
         }
@@ -453,6 +496,7 @@ unsafe fn parse_animation_frame(dmux: *mut WebPDemuxer, frame_chunk_size: u32) -
 /// the user to request the payload via a fourcc string. 'size' includes the
 /// header and the unpadded payload size.
 /// Returns true on success, false otherwise.
+#[must_use]
 unsafe fn store_chunk(dmux: *mut WebPDemuxer, start_offset: size_t, size: u32) -> bool {
     unsafe {
         let chunk = webp_safe_calloc(1, mem::size_of::<Chunk>()) as *mut Chunk;
@@ -470,29 +514,25 @@ unsafe fn store_chunk(dmux: *mut WebPDemuxer, start_offset: size_t, size: u32) -
 // -----------------------------------------------------------------------------
 // Primary chunk parsing
 
-unsafe fn read_header(mem: &mut MemBuffer) -> ParseStatus {
+fn read_header(mem: &mut MemBuffer<'_>) -> ParseStatus {
     let min_size = RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE;
     // Basic file level validation.
-    if mem_data_size(mem) < min_size {
+    if mem.data_size() < min_size {
         return ParseStatus::ParseNeedMoreData;
     }
 
-    unsafe {
-        let buf_riff = get_buffer(mem);
-        let buf_webp = get_buffer(mem).add(CHUNK_HEADER_SIZE);
-        if memcmp(buf_riff as *const c_void, b"RIFF".as_ptr() as *const c_void, CHUNK_SIZE_BYTES)
-            != 0
-            || memcmp(
-                buf_webp as *const c_void,
-                b"WEBP".as_ptr() as *const c_void,
-                CHUNK_SIZE_BYTES,
-            ) != 0
-        {
-            return ParseStatus::ParseError;
-        }
+    let remaining = mem.remaining();
+    if &remaining[..TAG_SIZE] != b"RIFF"
+        || &remaining[CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + CHUNK_SIZE_BYTES] != b"WEBP"
+    {
+        return ParseStatus::ParseError;
     }
 
-    let riff_size = unsafe { get_le32(get_buffer(mem).add(TAG_SIZE)) };
+    let riff_size = u32::from_le_bytes(
+        remaining[TAG_SIZE..TAG_SIZE + CHUNK_SIZE_BYTES]
+            .try_into()
+            .expect("4-byte RIFF size slice"),
+    );
     if (riff_size as size_t) < CHUNK_HEADER_SIZE {
         return ParseStatus::ParseError;
     }
@@ -501,28 +541,22 @@ unsafe fn read_header(mem: &mut MemBuffer) -> ParseStatus {
     }
 
     // There's no point in reading past the end of the RIFF chunk
-    mem.riff_end = riff_size as size_t + CHUNK_HEADER_SIZE;
-    if mem.buf_size > mem.riff_end {
-        mem.end = mem.riff_end;
-        mem.buf_size = mem.riff_end;
-    }
-
-    skip(mem, RIFF_HEADER_SIZE);
+    mem.truncate_to_riff_end(riff_size as size_t + CHUNK_HEADER_SIZE);
+    mem.skip(RIFF_HEADER_SIZE);
     ParseStatus::ParseOk
 }
 
-unsafe fn parse_single_image(dmux: *mut WebPDemuxer) -> ParseStatus {
+unsafe fn parse_single_image(dmux: *mut WebPDemuxer, mem: &mut MemBuffer<'_>) -> ParseStatus {
     unsafe {
         let min_size = CHUNK_HEADER_SIZE;
-        let mem = &mut (*dmux).mem;
 
         if !(*dmux).frames.is_null() {
             return ParseStatus::ParseError;
         }
-        if size_is_invalid(mem, min_size) {
+        if mem.size_is_invalid(min_size) {
             return ParseStatus::ParseError;
         }
-        if mem_data_size(mem) < min_size {
+        if mem.data_size() < min_size {
             return ParseStatus::ParseNeedMoreData;
         }
 
@@ -535,7 +569,7 @@ unsafe fn parse_single_image(dmux: *mut WebPDemuxer) -> ParseStatus {
         // minimum size is imposed here.
         let mut image_added = false;
         let mut status = store_frame(1, 0, mem, frame);
-        if status != ParseStatus::ParseError {
+        if status != ParseStatus::ParseError && (*frame).frame_num > 0 {
             let has_alpha = ((*dmux).feature_flags & WebPFeatureFlags::AlphaFlag as u32) != 0;
             // Clear any alpha when the alpha flag is missing.
             if !has_alpha && (*frame).img_components[1].size > 0 {
@@ -568,25 +602,37 @@ unsafe fn parse_single_image(dmux: *mut WebPDemuxer) -> ParseStatus {
     }
 }
 
-unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
+/// Parses the chunks that follow the 'VP8X' chunk.
+///
+/// # Panics
+///
+/// Panics if `mem.data_size() < CHUNK_HEADER_SIZE`.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `dmux` is non-null, aligned, and points to an initialized `WebPDemuxer`, and that no
+///   reference to `*dmux` or any of its fields is live during the call;
+/// - `(*dmux).frames_tail` and `(*dmux).chunks_tail` point to the tail links of the frame and
+///   chunk lists, and every node in those lists is a valid allocation.
+unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer, mem: &mut MemBuffer<'_>) -> ParseStatus {
     unsafe {
         let is_animation = ((*dmux).feature_flags & WebPFeatureFlags::AnimationFlag as u32) != 0;
-        let mem = &mut (*dmux).mem;
         let mut anim_chunks = 0;
         let mut status = ParseStatus::ParseOk;
 
         loop {
             let mut should_store_chunk = true;
-            let chunk_start_offset = mem.start;
-            let fourcc = read_le32(mem);
-            let chunk_size = read_le32(mem);
+            let chunk_start_offset = mem.start();
+            let fourcc = mem.read_le32();
+            let chunk_size = mem.read_le32();
 
             if chunk_size as size_t > MAX_CHUNK_PAYLOAD {
                 return ParseStatus::ParseError;
             }
 
             let chunk_size_padded = chunk_size + (chunk_size & 1);
-            if size_is_invalid(mem, chunk_size_padded as size_t) {
+            if mem.size_is_invalid(chunk_size_padded as size_t) {
                 return ParseStatus::ParseError;
             }
 
@@ -600,22 +646,22 @@ unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
                 if anim_chunks > 0 || is_animation {
                     return ParseStatus::ParseError;
                 }
-                rewind(mem, CHUNK_HEADER_SIZE);
-                status = parse_single_image(dmux);
+                mem.rewind(CHUNK_HEADER_SIZE);
+                status = parse_single_image(dmux, mem);
             } else if fourcc == mkfourcc(b'A', b'N', b'I', b'M') {
                 if (chunk_size_padded as size_t) < ANIM_CHUNK_SIZE {
                     return ParseStatus::ParseError;
                 }
-                if mem_data_size(mem) < chunk_size_padded as size_t {
+                if mem.data_size() < chunk_size_padded as size_t {
                     status = ParseStatus::ParseNeedMoreData;
                 } else if anim_chunks == 0 {
                     anim_chunks += 1;
-                    (*dmux).bgcolor = read_le32(mem);
-                    (*dmux).loop_count = read_le16s(mem);
-                    skip(mem, chunk_size_padded as size_t - ANIM_CHUNK_SIZE);
+                    (*dmux).bgcolor = mem.read_le32();
+                    (*dmux).loop_count = mem.read_le16s();
+                    mem.skip(chunk_size_padded as size_t - ANIM_CHUNK_SIZE);
                 } else {
                     should_store_chunk = false;
-                    if chunk_size_padded as size_t <= mem_data_size(mem) {
+                    if chunk_size_padded as size_t <= mem.data_size() {
                         if should_store_chunk {
                             // Store only the chunk header and unpadded size as only the payload
                             // will be returned to the user.
@@ -627,7 +673,7 @@ unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
                                 return ParseStatus::ParseError;
                             }
                         }
-                        skip(mem, chunk_size_padded as size_t);
+                        mem.skip(chunk_size_padded as size_t);
                     } else {
                         status = ParseStatus::ParseNeedMoreData;
                     }
@@ -637,14 +683,11 @@ unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
                     // 'ANIM' precedes frames.
                     return ParseStatus::ParseError;
                 }
-                if (chunk_size_padded as size_t) < ANMF_CHUNK_SIZE {
-                    return ParseStatus::ParseError;
-                }
-                status = parse_animation_frame(dmux, chunk_size_padded);
+                status = parse_animation_frame(dmux, mem, chunk_size_padded);
             } else if fourcc == mkfourcc(b'I', b'C', b'C', b'P') {
                 should_store_chunk =
                     ((*dmux).feature_flags & WebPFeatureFlags::IccpFlag as u32) != 0;
-                if chunk_size_padded as size_t <= mem_data_size(mem) {
+                if chunk_size_padded as size_t <= mem.data_size() {
                     if should_store_chunk {
                         // Store only the chunk header and unpadded size as only the payload
                         // will be returned to the user.
@@ -656,14 +699,14 @@ unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
                             return ParseStatus::ParseError;
                         }
                     }
-                    skip(mem, chunk_size_padded as size_t);
+                    mem.skip(chunk_size_padded as size_t);
                 } else {
                     status = ParseStatus::ParseNeedMoreData;
                 }
             } else if fourcc == mkfourcc(b'E', b'X', b'I', b'F') {
                 should_store_chunk =
                     ((*dmux).feature_flags & WebPFeatureFlags::ExifFlag as u32) != 0;
-                if chunk_size_padded as size_t <= mem_data_size(mem) {
+                if chunk_size_padded as size_t <= mem.data_size() {
                     if should_store_chunk {
                         // Store only the chunk header and unpadded size as only the payload
                         // will be returned to the user.
@@ -675,14 +718,14 @@ unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
                             return ParseStatus::ParseError;
                         }
                     }
-                    skip(mem, chunk_size_padded as size_t);
+                    mem.skip(chunk_size_padded as size_t);
                 } else {
                     status = ParseStatus::ParseNeedMoreData;
                 }
             } else if fourcc == mkfourcc(b'X', b'M', b'P', b' ') {
                 should_store_chunk =
                     ((*dmux).feature_flags & WebPFeatureFlags::XmpFlag as u32) != 0;
-                if chunk_size_padded as size_t <= mem_data_size(mem) {
+                if chunk_size_padded as size_t <= mem.data_size() {
                     if should_store_chunk {
                         // Store only the chunk header and unpadded size as only the payload
                         // will be returned to the user.
@@ -694,12 +737,12 @@ unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
                             return ParseStatus::ParseError;
                         }
                     }
-                    skip(mem, chunk_size_padded as size_t);
+                    mem.skip(chunk_size_padded as size_t);
                 } else {
                     status = ParseStatus::ParseNeedMoreData;
                 }
             } else {
-                if chunk_size_padded as size_t <= mem_data_size(mem) {
+                if chunk_size_padded as size_t <= mem.data_size() {
                     if should_store_chunk {
                         // Store only the chunk header and unpadded size as only the payload
                         // will be returned to the user.
@@ -711,15 +754,15 @@ unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
                             return ParseStatus::ParseError;
                         }
                     }
-                    skip(mem, chunk_size_padded as size_t);
+                    mem.skip(chunk_size_padded as size_t);
                 } else {
                     status = ParseStatus::ParseNeedMoreData;
                 }
             }
 
-            if mem.start == mem.riff_end {
+            if mem.at_riff_end() {
                 break;
-            } else if mem_data_size(mem) < CHUNK_HEADER_SIZE {
+            } else if mem.data_size() < CHUNK_HEADER_SIZE {
                 status = ParseStatus::ParseNeedMoreData;
             }
 
@@ -732,17 +775,15 @@ unsafe fn parse_vp8x_chunks(dmux: *mut WebPDemuxer) -> ParseStatus {
     }
 }
 
-unsafe fn parse_vp8x(dmux: *mut WebPDemuxer) -> ParseStatus {
+unsafe fn parse_vp8x(dmux: *mut WebPDemuxer, mem: &mut MemBuffer<'_>) -> ParseStatus {
     unsafe {
-        let mem = &mut (*dmux).mem;
-
-        if mem_data_size(mem) < CHUNK_HEADER_SIZE {
+        if mem.data_size() < CHUNK_HEADER_SIZE {
             return ParseStatus::ParseNeedMoreData;
         }
 
         (*dmux).is_ext_format = 1;
-        skip(mem, TAG_SIZE);
-        let vp8x_size = read_le32(mem);
+        mem.skip(TAG_SIZE);
+        let vp8x_size = mem.read_le32();
         if vp8x_size as size_t > MAX_CHUNK_PAYLOAD {
             return ParseStatus::ParseError;
         }
@@ -750,37 +791,38 @@ unsafe fn parse_vp8x(dmux: *mut WebPDemuxer) -> ParseStatus {
             return ParseStatus::ParseError;
         }
         let vp8x_size = vp8x_size + (vp8x_size & 1);
-        if size_is_invalid(mem, vp8x_size as size_t) {
+        if mem.size_is_invalid(vp8x_size as size_t) {
             return ParseStatus::ParseError;
         }
-        if mem_data_size(mem) < vp8x_size as size_t {
+        if mem.data_size() < vp8x_size as size_t {
             return ParseStatus::ParseNeedMoreData;
         }
 
-        (*dmux).feature_flags = read_byte(mem) as u32;
-        skip(mem, 3); // Reserved.
-        (*dmux).canvas_width = 1 + read_le24s(mem);
-        (*dmux).canvas_height = 1 + read_le24s(mem);
+        (*dmux).feature_flags = mem.read_byte() as u32;
+        mem.skip(3); // Reserved.
+        (*dmux).canvas_width = 1 + mem.read_le24s();
+        (*dmux).canvas_height = 1 + mem.read_le24s();
         if (*dmux).canvas_width as u64 * (*dmux).canvas_height as u64 >= MAX_IMAGE_AREA {
             return ParseStatus::ParseError; // image final dimension is too large
         }
-        skip(mem, vp8x_size as size_t - VP8X_CHUNK_SIZE); // skip any trailing data.
+        mem.skip(vp8x_size as size_t - VP8X_CHUNK_SIZE); // skip any trailing data.
         (*dmux).state = WebPDemuxState::WebpDemuxParsedHeader;
 
-        if size_is_invalid(mem, CHUNK_HEADER_SIZE) {
+        if mem.size_is_invalid(CHUNK_HEADER_SIZE) {
             return ParseStatus::ParseError;
         }
-        if mem_data_size(mem) < CHUNK_HEADER_SIZE {
+        if mem.data_size() < CHUNK_HEADER_SIZE {
             return ParseStatus::ParseNeedMoreData;
         }
 
-        parse_vp8x_chunks(dmux)
+        parse_vp8x_chunks(dmux, mem)
     }
 }
 
 // -----------------------------------------------------------------------------
 // Format validation
 
+#[must_use]
 unsafe fn is_valid_simple_format(dmux: *const WebPDemuxer) -> bool {
     unsafe {
         let frame = (*dmux).frames;
@@ -804,6 +846,7 @@ unsafe fn is_valid_simple_format(dmux: *const WebPDemuxer) -> bool {
 
 /// If 'exact' is true, check that the image resolution matches the canvas.
 /// If 'exact' is false, check that the x/y offsets do not exceed the canvas.
+#[must_use]
 unsafe fn check_frame_bounds(
     frame: *const Frame,
     exact: bool,
@@ -833,6 +876,7 @@ unsafe fn check_frame_bounds(
     }
 }
 
+#[must_use]
 unsafe fn is_valid_extended_format(dmux: *const WebPDemuxer) -> bool {
     unsafe {
         let is_animation = ((*dmux).feature_flags & WebPFeatureFlags::AnimationFlag as u32) != 0;
@@ -915,7 +959,15 @@ unsafe fn is_valid_extended_format(dmux: *const WebPDemuxer) -> bool {
 // -----------------------------------------------------------------------------
 // WebPDemuxer object
 
-unsafe fn init_demux(dmux: *mut WebPDemuxer, mem: &MemBuffer) {
+/// Initializes `dmux` header state and caches `mem.as_slice().as_ptr()` in `data_ptr`.
+///
+/// # Safety
+///
+/// - `dmux` must be non-null, properly aligned, and valid for exclusive writes to `WebPDemuxer`.
+/// - The allocation backing `mem.as_slice()` must remain valid and unmodified until
+///   `WebPDemuxDelete` is called on `dmux` (per `WebPDemuxInternal`'s `# Safety` contract), since
+///   `(*dmux).data_ptr` stores `mem.as_slice().as_ptr()` beyond `'buf`.
+unsafe fn init_demux(dmux: *mut WebPDemuxer, mem: &MemBuffer<'_>) {
     unsafe {
         (*dmux).state = WebPDemuxState::WebpDemuxParsingHeader;
         (*dmux).loop_count = 1;
@@ -924,17 +976,27 @@ unsafe fn init_demux(dmux: *mut WebPDemuxer, mem: &MemBuffer) {
         (*dmux).canvas_height = -1;
         (*dmux).frames_tail = &mut (*dmux).frames;
         (*dmux).chunks_tail = &mut (*dmux).chunks;
-        (*dmux).mem = *mem;
+        (*dmux).data_ptr = mem.as_slice().as_ptr();
     }
 }
 
+/// Creates a single-frame `WebPDemuxer` from a raw VP8/VP8L bitstream when no RIFF header exists.
+///
+/// # Safety
+///
+/// - `demuxer` must be non-null, properly aligned, and valid for exclusive writes, and must not
+///   overlap `mem.as_slice()`.
+/// - The allocation backing `mem.as_slice()` must remain valid and unmodified until
+///   `WebPDemuxDelete` is called on any non-null `*demuxer` returned (per `WebPDemuxInternal`'s
+///   `# Safety` contract), since `data_ptr` retains `mem.as_slice().as_ptr()` beyond `'buf`.
 unsafe fn create_raw_image_demuxer(
-    mem: &mut MemBuffer,
+    mem: &MemBuffer<'_>,
     demuxer: *mut *mut WebPDemuxer,
 ) -> ParseStatus {
     unsafe {
-        let mut features = mem::zeroed::<WebPBitstreamFeatures>();
-        let status = webp_get_features(mem.buf, mem.buf_size, &mut features);
+        let mut features = WebPBitstreamFeatures::default();
+        let data_slice = mem.as_slice();
+        let status = webp_get_features(data_slice.as_ptr(), data_slice.len(), &mut features);
         *demuxer = ptr::null_mut();
         if status != VP8StatusCode::Vp8StatusOk {
             return if status == VP8StatusCode::Vp8StatusNotEnoughData {
@@ -955,7 +1017,7 @@ unsafe fn create_raw_image_demuxer(
         init_demux(dmux, mem);
         set_frame_info(
             0,
-            mem.buf_size,
+            mem.buf_size(),
             1, /* frame_num */
             1, /* complete */
             &features,
@@ -981,6 +1043,19 @@ unsafe fn create_raw_image_demuxer(
 }
 
 /// Internal, version-checked, entry point.
+///
+/// # Safety
+///
+/// - `data` must either be null or be properly aligned for `WebPData`, valid for reads of
+///   `size_of::<WebPData>()` initialized bytes, and not concurrently mutated during this call.
+/// - When `data` is non-null, `(*data).bytes` (if non-null and `(*data).size > 0`) must point to
+///   `(*data).size` initialized, readable bytes within a single live allocation, and must remain
+///   valid and unmodified for the entire duration of this call and (if a non-null `WebPDemuxer` is
+///   returned) until `WebPDemuxDelete` is called on it.
+/// - `state` must either be null or be properly aligned for `WebPDemuxState`, valid for writes
+///   of `size_of::<WebPDemuxState>()` bytes, must not overlap `data` or (when `(*data).bytes` is
+///   non-null and `(*data).size > 0`) `(*data).bytes[..(*data).size]`, and must not be
+///   concurrently accessed during this call.
 #[must_use]
 #[unsafe(export_name = prefix!(WebPDemuxInternal))]
 pub unsafe extern "C" fn WebPDemuxInternal(
@@ -997,14 +1072,19 @@ pub unsafe extern "C" fn WebPDemuxInternal(
         if webp_abi_is_incompatible(version, WEBP_DEMUX_ABI_VERSION) {
             return ptr::null_mut();
         }
-        if data.is_null() || (*data).bytes.is_null() || (*data).size == 0 {
+        if data.is_null()
+            || (*data).bytes.is_null()
+            || (*data).size == 0
+            || (*data).size > isize::MAX as usize
+        {
             return ptr::null_mut();
         }
 
-        let mut mem = mem::zeroed::<MemBuffer>();
-        if !init_mem_buffer(&mut mem, (*data).bytes, (*data).size) {
-            return ptr::null_mut();
-        }
+        // SAFETY: `(*data).bytes` is non-null, `u8` has alignment 1, `(*data).size <= isize::MAX`,
+        // and the function's `# Safety` contract guarantees `(*data).size` initialized readable
+        // bytes in a single live allocation that is not mutated during this call.
+        let data_slice = slice::from_raw_parts((*data).bytes, (*data).size);
+        let mut mem = MemBuffer::new(data_slice);
 
         let mut status = read_header(&mut mem);
         if status != ParseStatus::ParseOk {
@@ -1012,7 +1092,10 @@ pub unsafe extern "C" fn WebPDemuxInternal(
             // VP8/VP8L frame. Note 'allow_partial' is ignored in this case.
             if status == ParseStatus::ParseError {
                 let mut dmux: *mut WebPDemuxer = ptr::null_mut();
-                status = create_raw_image_demuxer(&mut mem, &mut dmux);
+                // SAFETY: `dmux` is a local exclusive out-pointer and `WebPDemuxInternal`'s
+                // `# Safety` contract keeps `(*data).bytes[..(*data).size]` live and unmodified
+                // until `WebPDemuxDelete`.
+                status = create_raw_image_demuxer(&mem, &mut dmux);
                 if status == ParseStatus::ParseOk {
                     if !state.is_null() {
                         *state = WebPDemuxState::WebpDemuxDone;
@@ -1030,7 +1113,7 @@ pub unsafe extern "C" fn WebPDemuxInternal(
             return ptr::null_mut();
         }
 
-        let partial = mem.buf_size < mem.riff_end;
+        let partial = mem.buf_size() < mem.riff_end();
         if allow_partial == 0 && partial {
             return ptr::null_mut();
         }
@@ -1039,16 +1122,19 @@ pub unsafe extern "C" fn WebPDemuxInternal(
         if dmux.is_null() {
             return ptr::null_mut();
         }
+        // SAFETY: `dmux` was just allocated and `WebPDemuxInternal`'s `# Safety` contract keeps
+        // `(*data).bytes[..(*data).size]` live and unmodified until `WebPDemuxDelete`.
         init_demux(dmux, &mem);
 
-        let buf = get_buffer(&(*dmux).mem);
-        let mut tag = [0u8; 4];
-        memcpy(tag.as_mut_ptr() as *mut c_void, buf as *const c_void, 4);
+        let Some(tag) = mem.peek_tag() else {
+            WebPDemuxDelete(dmux);
+            return ptr::null_mut();
+        };
 
         let mut status = ParseStatus::ParseError;
         for parser in &MASTER_CHUNKS {
             if tag == parser.id {
-                status = (parser.parse)(dmux);
+                status = (parser.parse)(dmux, &mut mem);
                 if status == ParseStatus::ParseOk {
                     (*dmux).state = WebPDemuxState::WebpDemuxDone;
                 }
@@ -1178,13 +1264,14 @@ unsafe fn get_frame_payload(
 }
 
 /// Create a whole 'frame' from VP8 (+ alpha) or lossless.
+#[must_use]
 unsafe fn synthesize_frame(
     dmux: *const WebPDemuxer,
     frame: *const Frame,
     iter: *mut WebPIterator,
 ) -> bool {
     unsafe {
-        let mem_buf = (*dmux).mem.buf;
+        let mem_buf = (*dmux).data_ptr;
         let mut payload_size: size_t = 0;
         let payload = get_frame_payload(mem_buf, frame, &mut payload_size);
         if payload.is_null() {
@@ -1209,6 +1296,7 @@ unsafe fn synthesize_frame(
     }
 }
 
+#[must_use]
 unsafe fn set_frame(frame_num: c_int, iter: *mut WebPIterator) -> bool {
     unsafe {
         let dmux = (*iter).private_ as *const WebPDemuxer;
@@ -1298,7 +1386,7 @@ pub unsafe extern "C" fn WebPDemuxReleaseIterator(iter: *mut WebPIterator) {
 
 unsafe fn chunk_count(dmux: *const WebPDemuxer, fourcc: *const c_char) -> c_int {
     unsafe {
-        let mem_buf = (*dmux).mem.buf;
+        let mem_buf = (*dmux).data_ptr;
         let mut c = (*dmux).chunks;
         let mut count = 0;
         while !c.is_null() {
@@ -1318,7 +1406,7 @@ unsafe fn get_chunk(
     chunk_num: c_int,
 ) -> *const Chunk {
     unsafe {
-        let mem_buf = (*dmux).mem.buf;
+        let mem_buf = (*dmux).data_ptr;
         let mut c = (*dmux).chunks;
         let mut count = 0;
         while !c.is_null() {
@@ -1335,6 +1423,7 @@ unsafe fn get_chunk(
     }
 }
 
+#[must_use]
 unsafe fn set_chunk(fourcc: *const c_char, chunk_num: c_int, iter: *mut WebPChunkIterator) -> bool {
     unsafe {
         let dmux = (*iter).private_ as *const WebPDemuxer;
@@ -1351,7 +1440,7 @@ unsafe fn set_chunk(fourcc: *const c_char, chunk_num: c_int, iter: *mut WebPChun
         }
 
         if real_chunk_num <= count {
-            let mem_buf = (*dmux).mem.buf;
+            let mem_buf = (*dmux).data_ptr;
             let chunk = get_chunk(dmux, fourcc, real_chunk_num);
             (*iter).chunk.bytes = mem_buf.add((*chunk).data.offset + CHUNK_HEADER_SIZE);
             (*iter).chunk.size = (*chunk).data.size - CHUNK_HEADER_SIZE;
@@ -1423,3 +1512,74 @@ pub unsafe extern "C" fn WebPDemuxPrevChunk(iter: *mut WebPChunkIterator) -> c_i
 /// WebPDemuxDelete().
 #[unsafe(export_name = prefix!(WebPDemuxReleaseChunkIterator))]
 pub unsafe extern "C" fn WebPDemuxReleaseChunkIterator(_iter: *mut WebPChunkIterator) {}
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn mem_buffer_reads_little_endian_and_skips_rewinds() {
+        let data =
+            [0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x02, b'V', b'P', b'8', b' '];
+        let mut mem = MemBuffer::new(&data);
+
+        expect_eq!(mem.data_size(), 14);
+        expect_eq!(mem.read_byte(), 0x12);
+        expect_eq!(mem.read_le16s(), 0x5634);
+        expect_eq!(mem.read_le24s(), 0xbc9a78);
+        expect_eq!(mem.read_le32(), 0x0201f0de);
+        expect_eq!(mem.start(), 10);
+        expect_eq!(mem.peek_tag(), Some(*b"VP8 "));
+
+        mem.rewind(4);
+        expect_eq!(mem.start(), 6);
+        mem.skip(4);
+        expect_eq!(mem.start(), 10);
+        expect_eq!(mem.data_size(), 4);
+    }
+
+    #[gtest]
+    fn read_header_parses_valid_riff_and_truncates_extra_bytes() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RIFF");
+        data.extend_from_slice(&12u32.to_le_bytes()); // riff_end = 12 + 8 = 20
+        data.extend_from_slice(b"WEBP");
+        data.extend_from_slice(b"VP8 ");
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(b"EXTRA");
+
+        let mut mem = MemBuffer::new(&data);
+        expect_eq!(read_header(&mut mem), ParseStatus::ParseOk);
+        expect_eq!(mem.riff_end(), 20);
+        expect_eq!(mem.buf_size(), 20);
+        expect_eq!(mem.start(), RIFF_HEADER_SIZE);
+        expect_eq!(mem.peek_tag(), Some(*b"VP8 "));
+    }
+
+    #[gtest]
+    fn read_header_rejects_short_and_invalid_headers() {
+        let short = [0u8; 19];
+        let mut mem_short = MemBuffer::new(&short);
+        expect_eq!(read_header(&mut mem_short), ParseStatus::ParseNeedMoreData);
+
+        let mut bad_riff = *b"NOPE\x10\x00\x00\x00WEBPVP8 \x00\x00\x00\x00";
+        let mut mem_bad_riff = MemBuffer::new(&bad_riff);
+        expect_eq!(read_header(&mut mem_bad_riff), ParseStatus::ParseError);
+
+        bad_riff[..4].copy_from_slice(b"RIFF");
+        bad_riff[8..12].copy_from_slice(b"NOPE");
+        let mut mem_bad_webp = MemBuffer::new(&bad_riff);
+        expect_eq!(read_header(&mut mem_bad_webp), ParseStatus::ParseError);
+
+        let mut small_size = *b"RIFF\x07\x00\x00\x00WEBPVP8 \x00\x00\x00\x00";
+        let mut mem_small = MemBuffer::new(&small_size);
+        expect_eq!(read_header(&mut mem_small), ParseStatus::ParseError);
+
+        let oversized = (MAX_CHUNK_PAYLOAD as u32 + 1).to_le_bytes();
+        small_size[4..8].copy_from_slice(&oversized);
+        let mut mem_large = MemBuffer::new(&small_size);
+        expect_eq!(read_header(&mut mem_large), ParseStatus::ParseError);
+    }
+}

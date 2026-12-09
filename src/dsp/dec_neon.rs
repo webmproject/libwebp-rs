@@ -14,11 +14,8 @@ use crate::dec::{
 };
 #[cfg(target_feature = "neon")]
 use crate::dsp::{
-    webp_transform_ac3_mul1, webp_transform_ac3_mul2, VP8HFilter16, VP8HFilter16i, VP8HFilter8,
-    VP8HFilter8i, VP8PredChroma8, VP8PredLuma16, VP8PredLuma4, VP8SimpleHFilter16,
-    VP8SimpleHFilter16i, VP8SimpleVFilter16, VP8SimpleVFilter16i, VP8Transform, VP8TransformAC3,
-    VP8TransformDC, VP8TransformWHT, VP8VFilter16, VP8VFilter16i, VP8VFilter8, VP8VFilter8i, BPS,
-    WEBP_AARCH64, WEBP_TRANSFORM_AC3_C1, WEBP_TRANSFORM_AC3_C2,
+    webp_transform_ac3_mul1, webp_transform_ac3_mul2, Vp8DecDsp, BPS, WEBP_AARCH64,
+    WEBP_TRANSFORM_AC3_C1, WEBP_TRANSFORM_AC3_C2,
 };
 #[cfg(target_feature = "neon")]
 use crate::{init_vector2, init_vector3, init_vector4};
@@ -2219,51 +2216,55 @@ unsafe fn tm16_neon(mut dst: *mut u8) {
 //------------------------------------------------------------------------------
 // Entry point
 
+/// Installs NEON VP8 decoder DSP kernels into `dsp`.
 #[cfg(target_feature = "neon")]
-pub unsafe fn VP8DspInitNEON() {
-    unsafe {
-        VP8Transform = Some(transform_two_neon);
-        VP8TransformAC3 = Some(transform_ac3_neon);
-        VP8TransformDC = Some(transform_dc_neon);
-        VP8TransformWHT = Some(transform_wht_neon);
+pub(crate) fn VP8DspInitNEON(dsp: &mut Vp8DecDsp) {
+    dsp.transform = Some(transform_two_neon);
+    dsp.transform_ac3 = Some(transform_ac3_neon);
+    dsp.transform_dc = Some(transform_dc_neon);
+    dsp.transform_wht = Some(transform_wht_neon);
 
-        VP8VFilter16 = Some(vfilter16_neon);
-        VP8VFilter16i = Some(vfilter16i_neon);
-        VP8HFilter16 = Some(hfilter16_neon);
-        VP8HFilter16i = Some(hfilter16i_neon);
-        VP8VFilter8 = Some(vfilter8_neon);
-        VP8VFilter8i = Some(vfilter8i_neon);
-        VP8HFilter8 = Some(hfilter8_neon);
-        VP8HFilter8i = Some(hfilter8i_neon);
+    dsp.vfilter16 = Some(vfilter16_neon);
+    dsp.vfilter16i = Some(vfilter16i_neon);
+    dsp.hfilter16 = Some(hfilter16_neon);
+    dsp.hfilter16i = Some(hfilter16i_neon);
+    dsp.vfilter8 = Some(vfilter8_neon);
+    dsp.vfilter8i = Some(vfilter8i_neon);
+    dsp.hfilter8 = Some(hfilter8_neon);
+    dsp.hfilter8i = Some(hfilter8i_neon);
 
-        VP8SimpleVFilter16 = Some(simple_vfilter16_neon);
-        VP8SimpleHFilter16 = Some(simple_hfilter16_neon);
-        VP8SimpleVFilter16i = Some(simple_vfilter16i_neon);
-        VP8SimpleHFilter16i = Some(simple_hfilter16i_neon);
+    dsp.simple_vfilter16 = Some(simple_vfilter16_neon);
+    dsp.simple_hfilter16 = Some(simple_hfilter16_neon);
+    dsp.simple_vfilter16i = Some(simple_vfilter16i_neon);
+    dsp.simple_hfilter16i = Some(simple_hfilter16i_neon);
 
-        VP8PredLuma4[0] = Some(dc4_neon);
-        VP8PredLuma4[1] = Some(tm4_neon);
-        VP8PredLuma4[2] = Some(ve4_neon);
-        VP8PredLuma4[4] = Some(rd4_neon);
-        VP8PredLuma4[6] = Some(ld4_neon);
+    dsp.pred_luma4[0] = Some(dc4_neon);
+    dsp.pred_luma4[1] = Some(tm4_neon);
+    dsp.pred_luma4[2] = Some(ve4_neon);
+    dsp.pred_luma4[4] = Some(rd4_neon);
+    dsp.pred_luma4[6] = Some(ld4_neon);
 
-        VP8PredLuma16[0] = Some(dc16_top_left_neon);
-        VP8PredLuma16[1] = Some(tm16_neon);
-        VP8PredLuma16[2] = Some(ve16_neon);
-        VP8PredLuma16[3] = Some(he16_neon);
-        VP8PredLuma16[4] = Some(dc16_no_top_neon);
-        VP8PredLuma16[5] = Some(dc16_no_left_neon);
-        VP8PredLuma16[6] = Some(dc16_no_top_left_neon);
+    dsp.pred_luma16 = [
+        Some(dc16_top_left_neon),
+        Some(tm16_neon),
+        Some(ve16_neon),
+        Some(he16_neon),
+        Some(dc16_no_top_neon),
+        Some(dc16_no_left_neon),
+        Some(dc16_no_top_left_neon),
+    ];
 
-        VP8PredChroma8[0] = Some(dc8uv_neon);
-        VP8PredChroma8[1] = Some(tm8uv_neon);
-        VP8PredChroma8[2] = Some(ve8uv_neon);
-        VP8PredChroma8[3] = Some(he8uv_neon);
-        VP8PredChroma8[4] = Some(dc8uv_no_top_neon);
-        VP8PredChroma8[5] = Some(dc8uv_no_left_neon);
-        VP8PredChroma8[6] = Some(dc8uv_no_top_left_neon);
-    }
+    dsp.pred_chroma8 = [
+        Some(dc8uv_neon),
+        Some(tm8uv_neon),
+        Some(ve8uv_neon),
+        Some(he8uv_neon),
+        Some(dc8uv_no_top_neon),
+        Some(dc8uv_no_left_neon),
+        Some(dc8uv_no_top_left_neon),
+    ];
 }
 
+/// No-op NEON DSP initializer when NEON is not enabled at compile time.
 #[cfg(not(target_feature = "neon"))]
-pub unsafe fn VP8DspInitNEON() {}
+pub(crate) fn VP8DspInitNEON(_dsp: &mut crate::dsp::Vp8DecDsp) {}

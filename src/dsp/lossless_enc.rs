@@ -8,20 +8,20 @@
 //! Image transform methods for lossless encoder.
 
 use crate::dsp::{
-    div_round, vp8l_fast_s_log2, vp8l_predictor10_rust, vp8l_predictor11_rust,
+    div_round, get_vp8_cpu_info, vp8l_fast_s_log2, vp8l_predictor10_rust, vp8l_predictor11_rust,
     vp8l_predictor12_rust, vp8l_predictor13_rust, vp8l_predictor2_rust, vp8l_predictor3_rust,
     vp8l_predictor4_rust, vp8l_predictor5_rust, vp8l_predictor6_rust, vp8l_predictor7_rust,
-    vp8l_predictor8_rust, vp8l_predictor9_rust, vp8l_sub_pixels, CPUFeature, VP8GetCPUInfo,
-    VP8LAddVectorEqFunc, VP8LAddVectorFunc, VP8LBitEntropy, VP8LBundleColorMapFunc,
-    VP8LCollectColorBlueTransformsFunc, VP8LCollectColorRedTransformsFunc,
-    VP8LCombinedShannonEntropyFunc, VP8LCostFunc, VP8LDspInit, VP8LEncDspInitAVX2,
-    VP8LEncDspInitNEON, VP8LEncDspInitSSE2, VP8LEncDspInitSSE41, VP8LFastLog2SlowFunc,
-    VP8LFastSLog2SlowFunc, VP8LGetCombinedEntropyUnrefinedFunc, VP8LGetEntropyUnrefinedFunc,
-    VP8LMultipliers, VP8LPredictorAddSubFunc, VP8LPrefixCode, VP8LProcessEncBlueAndRedFunc,
-    VP8LShannonEntropyFunc, VP8LStreaks, VP8LTransformColorFunc, VP8LVectorMismatchFunc,
-    APPROX_LOG_MAX, APPROX_LOG_WITH_CORRECTION_MAX, LOG_2_PRECISION_BITS, LOG_2_RECIPROCAL_FIXED,
-    LOG_2_RECIPROCAL_FIXED_DOUBLE, LOG_LOOKUP_IDX_MAX, PREFIX_LOOKUP_IDX_MAX,
-    WEBP_NEON_OMIT_C_CODE, WEBP_USE_AVX2, WEBP_USE_NEON, WEBP_USE_SSE2, WEBP_USE_SSE41,
+    vp8l_predictor8_rust, vp8l_predictor9_rust, vp8l_sub_pixels, CPUFeature, VP8LAddVectorEqFunc,
+    VP8LAddVectorFunc, VP8LBitEntropy, VP8LBundleColorMapFunc, VP8LCollectColorBlueTransformsFunc,
+    VP8LCollectColorRedTransformsFunc, VP8LCombinedShannonEntropyFunc, VP8LCostFunc, VP8LDspInit,
+    VP8LEncDspInitAVX2, VP8LEncDspInitNEON, VP8LEncDspInitSSE2, VP8LEncDspInitSSE41,
+    VP8LFastLog2SlowFunc, VP8LFastSLog2SlowFunc, VP8LGetCombinedEntropyUnrefinedFunc,
+    VP8LGetEntropyUnrefinedFunc, VP8LMultipliers, VP8LPredictorAddSubFunc, VP8LPrefixCode,
+    VP8LProcessEncBlueAndRedFunc, VP8LShannonEntropyFunc, VP8LStreaks, VP8LTransformColorFunc,
+    VP8LVectorMismatchFunc, APPROX_LOG_MAX, APPROX_LOG_WITH_CORRECTION_MAX, LOG_2_PRECISION_BITS,
+    LOG_2_RECIPROCAL_FIXED, LOG_2_RECIPROCAL_FIXED_DOUBLE, LOG_LOOKUP_IDX_MAX,
+    PREFIX_LOOKUP_IDX_MAX, WEBP_NEON_OMIT_C_CODE, WEBP_USE_AVX2, WEBP_USE_NEON, WEBP_USE_SSE2,
+    WEBP_USE_SSE41,
 };
 use crate::enc::VP8L_NON_TRIVIAL_SYM;
 use crate::utils::BitsLog2Floor;
@@ -34,8 +34,7 @@ use libc::{c_double, c_int};
 /// a = [ str(round((1<<23)*math.log2(i))) if i else "0" for i in range(256)]
 /// print(',\n'.join(['  '+','.join(v)
 ///       for v in batched([i.rjust(9) for i in a],7)]))
-// TODO: b/425837989 - consider renaming to const LOG2_TABLE after removing C code
-pub static kLog2Table: [u32; LOG_LOOKUP_IDX_MAX] = [
+pub static LOG2_TABLE: [u32; LOG_LOOKUP_IDX_MAX] = [
     0, 0, 8388608, 13295629, 16777216, 19477745, 21684237, 23549800, 25165824, 26591258, 27866353,
     29019816, 30072845, 31041538, 31938408, 32773374, 33554432, 34288123, 34979866, 35634199,
     36254961, 36845429, 37408424, 37946388, 38461453, 38955489, 39430146, 39886887, 40327016,
@@ -903,7 +902,7 @@ fn fast_slog2_slow_rust(mut v: u32) -> u64 {
         // The correction factor: log(1 + d) ~ d; for very small d values, so
         // log2(1 + (v % y) / v) ~ LOG_2_RECIPROCAL * (v % y)/v
         let correction = (LOG_2_RECIPROCAL_FIXED * (orig_v & (y as u64 - 1))) as u64;
-        orig_v * (kLog2Table[v as usize] as u64 + (log_cnt << LOG_2_PRECISION_BITS)) + correction
+        orig_v * (LOG2_TABLE[v as usize] as u64 + (log_cnt << LOG_2_PRECISION_BITS)) + correction
     } else {
         (LOG_2_RECIPROCAL_FIXED_DOUBLE * (v as c_double) * (v as c_double).ln() + 0.5) as u64
     }
@@ -932,7 +931,7 @@ fn fast_log2_slow_rust(mut v: u32) -> u32 {
             }
             (log_cnt, y)
         };
-        let mut log_2 = kLog2Table[v as usize] + (log_cnt << LOG_2_PRECISION_BITS) as u32;
+        let mut log_2 = LOG2_TABLE[v as usize] + (log_cnt << LOG_2_PRECISION_BITS) as u32;
         if orig_v as usize >= APPROX_LOG_MAX {
             // Since the division is still expensive, add this correction factor only
             // for large values of 'v'.
@@ -970,18 +969,16 @@ fn combined_shannon_entropy_rust(x: &[u32; 256], y: &[u32; 256]) -> u64 {
     retval
 }
 
-fn shannon_entropy_rust(x: *const u32, n: c_int) -> u64 {
+fn shannon_entropy_rust(x: &[u32]) -> u64 {
     let mut retval = 0u64;
     let mut sum_x = 0u32;
-    for i in 0..n {
-        let x_ = unsafe { *x.add(i as usize) };
+    for &x_ in x {
         if x_ != 0 {
-            sum_x += x_;
-            retval += vp8l_fast_s_log2(x_);
+            sum_x = sum_x.wrapping_add(x_);
+            retval = retval.wrapping_add(vp8l_fast_s_log2(x_));
         }
     }
-    retval = vp8l_fast_s_log2(sum_x) - retval;
-    retval
+    vp8l_fast_s_log2(sum_x).wrapping_sub(retval)
 }
 
 pub fn VP8LBitEntropyInit(entropy: *mut VP8LBitEntropy) {
@@ -1021,103 +1018,113 @@ pub fn VP8LBitsEntropyUnrefined(
 
 #[inline(always)]
 fn get_entropy_unrefined_helper(
-    val: u32,
-    i: c_int,
-    val_prev: &mut u32,               // WEBP_RESTRICT
-    i_prev: &mut c_int,               // WEBP_RESTRICT
-    bit_entropy: *mut VP8LBitEntropy, // WEBP_RESTRICT
-    stats: *mut VP8LStreaks,          // WEBP_RESTRICT
+    val_prev: u32,
+    i: usize,
+    i_prev: usize,
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
 ) {
-    let streak = i - *i_prev;
+    let streak = (i - i_prev) as c_int;
 
-    // Gather info for the bit entropy.
-    if *val_prev != 0 {
-        unsafe {
-            (*bit_entropy).sum += (*val_prev) * streak as u32;
-            (*bit_entropy).nonzeros += streak;
-            (*bit_entropy).nonzero_code = *i_prev as u32;
-            (*bit_entropy).entropy += vp8l_fast_s_log2(*val_prev) * streak as u64;
-            if (*bit_entropy).max_val < *val_prev {
-                (*bit_entropy).max_val = *val_prev;
-            }
-        }
+    // Gather info for the bit entropy and Huffman cost.
+    if val_prev != 0 {
+        bit_entropy.sum = bit_entropy.sum.wrapping_add(val_prev.wrapping_mul(streak as u32));
+        bit_entropy.nonzeros += streak;
+        bit_entropy.nonzero_code = i_prev as u32;
+        bit_entropy.entropy = bit_entropy
+            .entropy
+            .wrapping_add(vp8l_fast_s_log2(val_prev).wrapping_mul(streak as u64));
+        bit_entropy.max_val = bit_entropy.max_val.max(val_prev);
+        stats.counts[1] += (streak > 3) as c_int;
+        stats.streaks[1][(streak > 3) as usize] += streak;
+    } else {
+        stats.counts[0] += (streak > 3) as c_int;
+        stats.streaks[0][(streak > 3) as usize] += streak;
     }
-
-    // Gather info for the Huffman cost.
-    unsafe {
-        (*stats).counts[(*val_prev != 0) as usize] += (streak > 3) as c_int;
-        (*stats).streaks[(*val_prev != 0) as usize][(streak > 3) as usize] += streak;
-    }
-
-    *val_prev = val;
-    *i_prev = i;
 }
 
 fn get_entropy_unrefined_rust(
-    x: *const u32,
-    length: c_int,
-    bit_entropy: *mut VP8LBitEntropy, // WEBP_RESTRICT
-    stats: *mut VP8LStreaks,          // WEBP_RESTRICT
+    x: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
 ) {
-    let mut i_prev = 0;
-    let mut x_prev = unsafe { *x };
+    *stats = VP8LStreaks::default();
+    *bit_entropy =
+        VP8LBitEntropy { nonzero_code: VP8L_NON_TRIVIAL_SYM as u32, ..Default::default() };
 
-    // SAFETY: Caller guarantees `stats` is non-null, valid for writes, and aligned for
-    // `VP8LStreaks`.
-    unsafe { std::ptr::write(stats, VP8LStreaks::default()) };
-    VP8LBitEntropyInit(bit_entropy);
+    let Some((&first, rest)) = x.split_first() else {
+        return;
+    };
+    let mut i_prev = 0usize;
+    let mut x_prev = first;
 
-    for i in 1..length {
-        let x_ = unsafe { *x.add(i as usize) };
+    for (offset, &x_) in rest.iter().enumerate() {
+        let i = offset + 1;
         if x_ != x_prev {
-            get_entropy_unrefined_helper(x_, i, &mut x_prev, &mut i_prev, bit_entropy, stats);
+            get_entropy_unrefined_helper(x_prev, i, i_prev, bit_entropy, stats);
+            x_prev = x_;
+            i_prev = i;
         }
     }
-    get_entropy_unrefined_helper(0, length, &mut x_prev, &mut i_prev, bit_entropy, stats);
+    get_entropy_unrefined_helper(x_prev, x.len(), i_prev, bit_entropy, stats);
 
-    unsafe {
-        (*bit_entropy).entropy = vp8l_fast_s_log2((*bit_entropy).sum) - (*bit_entropy).entropy;
-    }
+    bit_entropy.entropy = vp8l_fast_s_log2(bit_entropy.sum).wrapping_sub(bit_entropy.entropy);
 }
 
 fn get_combined_entropy_unrefined_rust(
-    x: *const u32,
-    y: *const u32,
-    length: c_int,
-    bit_entropy: *mut VP8LBitEntropy, // WEBP_RESTRICT
-    stats: *mut VP8LStreaks,          // WEBP_RESTRICT
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
 ) {
-    let mut i_prev = 0;
-    let mut xy_prev = unsafe { *x + *y };
+    *stats = VP8LStreaks::default();
+    *bit_entropy =
+        VP8LBitEntropy { nonzero_code: VP8L_NON_TRIVIAL_SYM as u32, ..Default::default() };
 
-    // SAFETY: Caller guarantees `stats` is non-null, valid for writes, and aligned for
-    // `VP8LStreaks`.
-    unsafe {
-        std::ptr::write(stats, VP8LStreaks::default());
-    }
-    VP8LBitEntropyInit(bit_entropy);
+    let len = x.len().min(y.len());
+    debug_assert_eq!(x.len(), y.len());
+    let mut pairs = x[..len].iter().zip(&y[..len]);
+    let Some((&x0, &y0)) = pairs.next() else {
+        return;
+    };
+    let mut i_prev = 0usize;
+    let mut xy_prev = x0.wrapping_add(y0);
 
-    for i in 1..length {
-        let xy = unsafe { *x.add(i as usize) + *y.add(i as usize) };
+    for (offset, (&xi, &yi)) in pairs.enumerate() {
+        let i = offset + 1;
+        let xy = xi.wrapping_add(yi);
         if xy != xy_prev {
-            get_entropy_unrefined_helper(xy, i, &mut xy_prev, &mut i_prev, bit_entropy, stats);
+            get_entropy_unrefined_helper(xy_prev, i, i_prev, bit_entropy, stats);
+            xy_prev = xy;
+            i_prev = i;
         }
     }
-    get_entropy_unrefined_helper(0, length, &mut xy_prev, &mut i_prev, bit_entropy, stats);
+    get_entropy_unrefined_helper(xy_prev, len, i_prev, bit_entropy, stats);
 
-    unsafe {
-        (*bit_entropy).entropy = vp8l_fast_s_log2((*bit_entropy).sum) - (*bit_entropy).entropy;
-    }
+    bit_entropy.entropy = vp8l_fast_s_log2(bit_entropy.sum).wrapping_sub(bit_entropy.entropy);
 }
 
 //------------------------------------------------------------------------------
 
-pub fn VP8LSubtractGreenFromBlueAndRed_C(argb_data: *mut u32, num_pixels: c_int) {
+/// # Safety
+///
+/// If `num_pixels > 0`, the caller must ensure that, for the duration of the
+/// call, `argb_data` is properly aligned, valid for reads and writes of
+/// `num_pixels as usize` initialized `u32` elements within a single live
+/// allocation, and not accessed through any other pointer or reference.
+pub unsafe fn VP8LSubtractGreenFromBlueAndRed_C(argb_data: *mut u32, num_pixels: c_int) {
     for i in 0..num_pixels {
+        // SAFETY: For `0 <= i < num_pixels`, the caller ensures `argb_data` is
+        // properly aligned, valid for reads and writes of `num_pixels as usize`
+        // initialized `u32` elements within a single live allocation, and not
+        // accessed through any other pointer or reference for the duration of
+        // the call.
         let argb = unsafe { *argb_data.add(i as usize) as c_int };
         let green = (argb >> 8) & 0xff;
         let new_r = ((((argb >> 16) & 0xff) - green) & 0xff) as u32;
         let new_b = ((((argb >> 0) & 0xff) - green) & 0xff) as u32;
+        // SAFETY: Same preconditions as above guarantee `argb_data.add(i as usize)`
+        // is properly aligned and valid for writes.
         unsafe {
             *argb_data.add(i as usize) = (argb as u32 & 0xff00ff00) | (new_r << 16) | new_b;
         }
@@ -1134,22 +1141,45 @@ fn u32_to_s8(v: u32) -> i8 {
     (v & 0xff) as i8
 }
 
-pub fn VP8LTransformColor_C(
+/// # Safety
+///
+/// If `num_pixels > 0`, the caller must ensure that, for the duration of the
+/// call:
+/// - `m` is properly aligned, valid for reads of an initialized
+///   `VP8LMultipliers` within a single live allocation, and not written
+///   through any other pointer or reference.
+/// - `data` is properly aligned, valid for reads and writes of
+///   `num_pixels as usize` initialized `u32` elements within a single live
+///   allocation, and not accessed through any other pointer or reference.
+pub unsafe fn VP8LTransformColor_C(
     m: *const VP8LMultipliers, /* WEBP_RESTRICT */
     data: *mut u32,            /* WEBP_RESTRICT */
     num_pixels: c_int,
 ) {
     for i in 0..num_pixels {
+        // SAFETY: For `0 <= i < num_pixels`, the caller ensures `data` is
+        // properly aligned, valid for reads and writes of `num_pixels as usize`
+        // initialized `u32` elements within a single live allocation, and not
+        // accessed through any other pointer or reference for the duration of
+        // the call.
         let argb = unsafe { *data.add(i as usize) };
         let green = u32_to_s8(argb >> 8);
         let red = u32_to_s8(argb >> 16);
         let mut new_red = red as c_int & 0xff;
         let mut new_blue = argb as c_int & 0xff;
+        // SAFETY: Caller ensures `m` is properly aligned, valid for reads of an
+        // initialized `VP8LMultipliers` within a single live allocation, and
+        // not written through any other pointer or reference for the duration
+        // of the call.
         new_red -= unsafe { color_transform_delta((*m).green_to_red as i8, green) };
         new_red &= 0xff;
+        // SAFETY: Same precondition on `m` as above.
         new_blue -= unsafe { color_transform_delta((*m).green_to_blue as i8, green) };
+        // SAFETY: Same precondition on `m` as above.
         new_blue -= unsafe { color_transform_delta((*m).red_to_blue as i8, red) };
         new_blue &= 0xff;
+        // SAFETY: Same precondition on `data` as above guarantees
+        // `data.add(i as usize)` is properly aligned and valid for writes.
         unsafe {
             *data.add(i as usize) =
                 (argb & 0xff00ff00) | ((new_red as u32) << 16) | (new_blue as u32);
@@ -1220,9 +1250,20 @@ pub fn VP8LCollectColorBlueTransforms_C(
 
 //------------------------------------------------------------------------------
 
-fn vector_mismatch_rust(array1: *const u32, array2: *const u32, length: c_int) -> c_int {
+/// # Safety
+///
+/// If `length > 0`, the caller must ensure that, for the duration of the call,
+/// `array1` and `array2` are properly aligned, each valid for reads of
+/// `length as usize` initialized `u32` elements within a single live allocation,
+/// and neither range is written through any other pointer or reference.
+unsafe fn vector_mismatch_rust(array1: *const u32, array2: *const u32, length: c_int) -> c_int {
     let mut match_len = 0;
 
+    // SAFETY: For `0 <= match_len < length`, the caller ensures `array1` and
+    // `array2` are properly aligned, each valid for reads of `length as usize`
+    // initialized `u32` elements within a single live allocation, and neither
+    // range is written through any other pointer or reference for the duration
+    // of the call.
     while (match_len as c_int) < length
         && unsafe { *array1.add(match_len) == *array2.add(match_len) }
     {
@@ -1263,12 +1304,14 @@ pub fn VP8LBundleColorMap_C(
 
 //------------------------------------------------------------------------------
 
-fn extra_cost_rust(population: *const u32, length: c_int) -> u32 {
-    let mut cost = unsafe { *population.add(4) + *population.add(5) };
-    debug_assert!(length % 2 == 0);
-    for i in 2..(length / 2 - 1) {
-        cost += i as u32
-            * unsafe { *population.add(2 * i as usize + 2) + *population.add(2 * i as usize + 3) };
+pub(crate) fn extra_cost_rust(population: &[u32]) -> u32 {
+    debug_assert!(population.len().is_multiple_of(2));
+    let Some(&[p4, p5]) = population.get(4..6) else {
+        return 0;
+    };
+    let mut cost = p4.wrapping_add(p5);
+    for (i, pair) in population[6..].chunks_exact(2).enumerate() {
+        cost = cost.wrapping_add((i as u32 + 2).wrapping_mul(pair[0].wrapping_add(pair[1])));
     }
     cost
 }
@@ -1324,26 +1367,62 @@ unsafe fn add_vector_eq_rust(
 //------------------------------------------------------------------------------
 // Image transforms.
 
-fn predictor_sub0_rust(
+/// # Safety
+///
+/// If `num_pixels > 0`, the caller must ensure that, for the duration of the
+/// call:
+/// - `in_` is properly aligned, valid for reads of `num_pixels as usize`
+///   initialized `u32` elements within a single live allocation, and not
+///   written through any other pointer or reference.
+/// - `out` is properly aligned, valid for writes of `num_pixels as usize`
+///   `u32` elements within a single live allocation, and not accessed through
+///   any other pointer or reference.
+unsafe fn predictor_sub0_rust(
     in_: *const u32,
     _upper: *const u32,
     num_pixels: c_int,
     out: *mut u32, // WEBP_RESTRICT
 ) {
     for i in 0..num_pixels {
+        // SAFETY: For `0 <= i < num_pixels`, the caller ensures `in_` is
+        // properly aligned and valid for reads of `num_pixels as usize`
+        // initialized `u32` elements (not written through any other pointer or
+        // reference) and `out` is properly aligned and valid for writes of
+        // `num_pixels as usize` `u32` elements (not accessed through any other
+        // pointer or reference) within their respective live allocations for
+        // the duration of the call.
         unsafe {
             *out.add(i as usize) = vp8l_sub_pixels(*in_.add(i as usize), ARGB_BLACK);
         }
     }
 }
 
-fn predictor_sub1_rust(
+/// # Safety
+///
+/// If `num_pixels > 0`, the caller must ensure that, for the duration of the
+/// call:
+/// - `in_` is properly aligned, `in_.offset(-1)` is valid for reads of
+///   `num_pixels as usize + 1` initialized `u32` elements within a single live
+///   allocation (with `in_` pointing into that same allocation), and the range
+///   is not written through any other pointer or reference.
+/// - `out` is properly aligned, valid for writes of `num_pixels as usize`
+///   `u32` elements within a single live allocation, and not accessed through
+///   any other pointer or reference.
+unsafe fn predictor_sub1_rust(
     in_: *const u32,
     _upper: *const u32,
     num_pixels: c_int,
     out: *mut u32, // WEBP_RESTRICT
 ) {
     for i in 0..num_pixels {
+        // SAFETY: For `0 <= i < num_pixels`, the caller ensures `in_` is
+        // properly aligned and `in_.offset(-1)` is valid for reads of
+        // `num_pixels as usize + 1` initialized `u32` elements within a single
+        // live allocation containing `in_` (not written through any other
+        // pointer or reference), and `out` is properly aligned and valid for
+        // writes of `num_pixels as usize` `u32` elements within its live
+        // allocation (not accessed through any other pointer or reference) for
+        // the duration of the call.
         unsafe {
             *out.add(i as usize) =
                 vp8l_sub_pixels(*in_.add(i as usize), *in_.offset(i as isize - 1));
@@ -1510,7 +1589,8 @@ webp_dsp_init_func!(vp8l_enc_dsp_init, {
 
     unsafe {
         // If defined, use CPUInfo() to overwrite some pointers with faster versions.
-        if let Some(get_cpu_info) = (&raw const VP8GetCPUInfo).read() {
+        let vp8_cpu_info = get_vp8_cpu_info();
+        if let Some(get_cpu_info) = vp8_cpu_info {
             if WEBP_USE_SSE2 {
                 if get_cpu_info(CPUFeature::Sse2) != 0 {
                     VP8LEncDspInitSSE2();
@@ -1530,9 +1610,7 @@ webp_dsp_init_func!(vp8l_enc_dsp_init, {
 
         if WEBP_USE_NEON {
             if WEBP_NEON_OMIT_C_CODE
-                || (&raw const VP8GetCPUInfo)
-                    .read()
-                    .map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0)
+                || vp8_cpu_info.map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0)
             {
                 VP8LEncDspInitNEON();
             }
@@ -1589,6 +1667,73 @@ mod tests {
             add_vector_eq_rust(b.as_ptr(), out_eq.as_mut_ptr(), out_eq.len() as c_int);
         }
         expect_eq!(out_eq, [0, u32::MAX - 1, 4, u32::MAX]);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_extra_cost_and_entropy_helpers() -> Result<()> {
+        expect_eq!(extra_cost_rust(&[]), 0);
+        expect_eq!(extra_cost_rust(&[1, 2, 3, 4]), 0);
+        let pop = [0, 0, 0, 0, 10, 20, 3, 4, 1, 2];
+        // Expected: (10 + 20) + 2 * (3 + 4) + 3 * (1 + 2) = 30 + 14 + 9 = 53.
+        expect_eq!(extra_cost_rust(&pop), 53);
+        // Wrapping overflow in p4 + p5, pair sum, weight product, and running sum.
+        let pop_wrap = [0, 0, 0, 0, u32::MAX, 2, u32::MAX, 1];
+        expect_eq!(extra_cost_rust(&pop_wrap), 1);
+
+        expect_eq!(shannon_entropy_rust(&[]), 0);
+        expect_eq!(shannon_entropy_rust(&[5]), 0);
+        // Expected: kSLog2Table[10] - (kSLog2Table[3] + kSLog2Table[5] + kSLog2Table[2])
+        // = 278_663_526 - (39_886_887 + 97_388_723 + 16_777_216) = 124_610_700.
+        expect_eq!(shannon_entropy_rust(&[3, 5, 0, 2]), 124_610_700);
+
+        let mut bit_entropy = VP8LBitEntropy::default();
+        let mut stats = VP8LStreaks::default();
+        get_entropy_unrefined_rust(&[], &mut bit_entropy, &mut stats);
+        expect_eq!(bit_entropy.entropy, 0);
+        expect_eq!(bit_entropy.nonzero_code, VP8L_NON_TRIVIAL_SYM as u32);
+        expect_eq!(stats, VP8LStreaks::default());
+
+        let dist_x = [0, 0, 0, 0, 2, 2, 2, 2, 0];
+        let dist_y = [0, 0, 0, 0, 1, 1, 1, 1, 0];
+        get_entropy_unrefined_rust(&dist_x, &mut bit_entropy, &mut stats);
+        // Expected: kSLog2Table[8] - 4 * kSLog2Table[2] = 201_326_592 - 4 * 16_777_216.
+        expect_eq!(bit_entropy.entropy, 134_217_728);
+        expect_eq!(bit_entropy.sum, 8);
+        expect_eq!(bit_entropy.nonzeros, 4);
+        expect_eq!(bit_entropy.max_val, 2);
+        expect_eq!(bit_entropy.nonzero_code, 4);
+        expect_eq!(stats.counts, [1, 1]);
+        expect_eq!(stats.streaks, [[1, 4], [0, 4]]);
+
+        get_combined_entropy_unrefined_rust(&dist_x, &dist_y, &mut bit_entropy, &mut stats);
+        // Expected: kSLog2Table[12] - 4 * kSLog2Table[3] = 360_874_141 - 4 * 39_886_887.
+        expect_eq!(bit_entropy.entropy, 201_326_593);
+        expect_eq!(bit_entropy.sum, 12);
+        expect_eq!(bit_entropy.nonzeros, 4);
+        expect_eq!(bit_entropy.max_val, 3);
+        expect_eq!(bit_entropy.nonzero_code, 4);
+        expect_eq!(stats.counts, [1, 1]);
+        expect_eq!(stats.streaks, [[1, 4], [0, 4]]);
+
+        // Wrapping addition xi + yi keeps all per-symbol sums < 256 (uses kSLog2Table only).
+        get_combined_entropy_unrefined_rust(
+            &[u32::MAX, 2, 3],
+            &[1, 1, 0],
+            &mut bit_entropy,
+            &mut stats,
+        );
+        // Combined sums are [0, 3, 3]; entropy = kSLog2Table[6] - 2 * kSLog2Table[3].
+        expect_eq!(bit_entropy.entropy, 50_331_649);
+        expect_eq!(bit_entropy.sum, 6);
+        expect_eq!(bit_entropy.nonzeros, 2);
+        expect_eq!(bit_entropy.max_val, 3);
+        expect_eq!(bit_entropy.nonzero_code, 1);
+        expect_eq!(stats.counts, [0, 0]);
+        expect_eq!(stats.streaks, [[1, 0], [2, 0]]);
+
+        // Slow-path log2 >= 256 helper can be checked directly without touching global DSP tables.
+        expect_eq!(fast_slog2_slow_rust(256), 256u64 * (8u64 << LOG_2_PRECISION_BITS));
         Ok(())
     }
 }

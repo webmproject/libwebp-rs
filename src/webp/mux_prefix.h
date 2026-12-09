@@ -142,6 +142,11 @@ WEBP_EXTERN WebPMuxError R_WebPMuxSetChunk(WebPMux* mux, const char fourcc[4],
 
 // Gets a reference to the data of the chunk with id 'fourcc' in the mux object.
 // The caller should NOT free the returned data.
+// The returned reference points to storage owned by 'mux' and is only valid
+// until the next call that modifies 'mux' or until R_WebPMuxDelete(). In
+// particular, it must not be passed back to R_WebPMuxSetChunk() for any value
+// of 'copy_data': that call deletes any existing chunk with the same 'fourcc',
+// releasing the referenced storage, before storing the new data.
 // Parameters:
 //   mux - (in) object from which the chunk data is to be fetched
 //   fourcc - (in) a character array containing the fourcc of the chunk;
@@ -373,8 +378,8 @@ WEBP_EXTERN WebPMuxError R_WebPMuxAssemble(WebPMux* mux,
 */
 
 // Internal, version-checked, entry point.
-WEBP_EXTERN int R_WebPAnimEncoderOptionsInitInternal(WebPAnimEncoderOptions*,
-                                                     int);
+WEBP_NODISCARD WEBP_EXTERN int R_WebPAnimEncoderOptionsInitInternal(
+    WebPAnimEncoderOptions*, int);
 
 // Should always be called, to initialize a fresh WebPAnimEncoderOptions
 // structure before modification. Returns false in case of version mismatch.
@@ -387,7 +392,7 @@ WEBP_NODISCARD static WEBP_INLINE int R_WebPAnimEncoderOptionsInit(
 }
 
 // Internal, version-checked, entry point.
-WEBP_EXTERN WebPAnimEncoder* R_WebPAnimEncoderNewInternal(
+WEBP_NODISCARD WEBP_EXTERN WebPAnimEncoder* R_WebPAnimEncoderNewInternal(
     int, int, const WebPAnimEncoderOptions*, int);
 
 // Creates and initializes a WebPAnimEncoder object.
@@ -398,7 +403,7 @@ WEBP_EXTERN WebPAnimEncoder* R_WebPAnimEncoderNewInternal(
 // Returns:
 //   A pointer to the newly created WebPAnimEncoder object.
 //   Or NULL in case of memory error.
-static WEBP_INLINE WebPAnimEncoder* R_WebPAnimEncoderNew(
+WEBP_NODISCARD static WEBP_INLINE WebPAnimEncoder* R_WebPAnimEncoderNew(
     int width, int height, const WebPAnimEncoderOptions* enc_options) {
   return R_WebPAnimEncoderNewInternal(width, height, enc_options,
                                       WEBP_MUX_ABI_VERSION);
@@ -408,7 +413,8 @@ static WEBP_INLINE WebPAnimEncoder* R_WebPAnimEncoderNew(
 // WebPAnimEncoder object.
 // The last call to 'R_WebPAnimEncoderAdd' should be with frame = NULL, which
 // indicates that no more frames are to be added. This call is also used to
-// determine the duration of the last frame.
+// determine the duration of the last frame. Frames can no longer be added once
+// 'R_WebPAnimEncoderAssemble' has been called.
 // Parameters:
 //   enc - (in/out) object to which the frame is to be added.
 //   frame - (in/out) frame data in ARGB or YUV(A) format. If it is in YUV(A)
@@ -482,6 +488,11 @@ WEBP_EXTERN WebPMuxError R_WebPAnimEncoderSetChunk(WebPAnimEncoder* enc,
 
 // Gets a reference to the data of the chunk with id 'fourcc' in the enc object.
 // The caller should NOT free the returned data.
+// The returned reference points to storage owned by 'enc' and is only valid
+// until the next call that modifies 'enc' or until R_WebPAnimEncoderDelete().
+// In particular, it must not be passed back to R_WebPAnimEncoderSetChunk() for
+// any value of 'copy_data': that call deletes any existing chunk with the same
+// 'fourcc', releasing the referenced storage, before storing the new data.
 // Parameters:
 //   enc - (in) object from which the chunk data is to be fetched
 //   fourcc - (in) a character array containing the fourcc of the chunk;

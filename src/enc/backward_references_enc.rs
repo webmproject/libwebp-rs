@@ -8,6 +8,9 @@
 use crate::enc::backward_references_enc_impl::vp8l_refs_cursor_next_block;
 use crate::enc::PixOrCopyBlock;
 use crate::webp::encode::WebPPicture;
+pub use crate::webp::format_constants::{
+    LZ77_WINDOW_SIZE, LZ77_WINDOW_SIZE_BITS, MAX_LENGTH, MAX_LENGTH_BITS,
+};
 use libc::{c_int, c_uint, c_void};
 
 /// The maximum allowed limit is 11.
@@ -21,7 +24,6 @@ pub enum Mode {
     Literal = 0,
     CacheIdx = 1,
     Copy = 2,
-    None = 3,
 }
 
 #[repr(C)]
@@ -59,13 +61,29 @@ pub fn pix_or_copy_is_cache_idx(p: *const PixOrCopy) -> c_int {
     (unsafe { (*p).mode == Mode::CacheIdx as u8 }) as c_int
 }
 
+/// # Safety
+///
+/// For the duration of this call, the caller must ensure that `p` is non-null, properly aligned,
+/// and points to an initialized `PixOrCopy` within a single live allocation, without concurrent
+/// mutation.
 #[inline(always)]
-pub fn pix_or_copy_is_copy(p: *const PixOrCopy) -> bool {
+pub unsafe fn pix_or_copy_is_copy(p: *const PixOrCopy) -> bool {
+    // SAFETY: By `# Safety`, `p` is non-null, aligned, and points to an
+    // initialized `PixOrCopy` without concurrent mutation, so reading `mode` is
+    // in bounds and initialized.
     unsafe { (*p).mode == Mode::Copy as u8 }
 }
 
+/// # Safety
+///
+/// For the duration of this call, the caller must ensure that `p` is non-null, properly aligned,
+/// and points to an initialized `PixOrCopy` within a single live allocation, without concurrent
+/// mutation.
 #[inline(always)]
-pub fn pix_or_copy_literal(p: *const PixOrCopy, component: c_int) -> u32 {
+pub unsafe fn pix_or_copy_literal(p: *const PixOrCopy, component: c_int) -> u32 {
+    // SAFETY: By `# Safety`, `p` is non-null, aligned, and points to an
+    // initialized `PixOrCopy` without concurrent mutation, so reading `mode`
+    // and `argb_or_distance` is in bounds and initialized.
     unsafe {
         debug_assert!((*p).mode == Mode::Literal as u8);
         ((*p).argb_or_distance >> (component * 8)) & 0xff
@@ -86,8 +104,16 @@ pub fn pix_or_copy_cache_idx(p: *const PixOrCopy) -> u32 {
     }
 }
 
+/// # Safety
+///
+/// For the duration of this call, the caller must ensure that `p` is non-null, properly aligned,
+/// and points to an initialized `PixOrCopy` within a single live allocation, without concurrent
+/// mutation.
 #[inline(always)]
-pub fn pix_or_copy_distance(p: *const PixOrCopy) -> u32 {
+pub unsafe fn pix_or_copy_distance(p: *const PixOrCopy) -> u32 {
+    // SAFETY: By `# Safety`, `p` is non-null, aligned, and points to an
+    // initialized `PixOrCopy` without concurrent mutation, so reading `mode`
+    // and `argb_or_distance` is in bounds and initialized.
     unsafe {
         debug_assert!((*p).mode == Mode::Copy as u8);
         (*p).argb_or_distance
@@ -100,21 +126,19 @@ pub fn pix_or_copy_distance(p: *const PixOrCopy) -> u32 {
 pub const HASH_BITS: c_int = 18;
 pub const HASH_SIZE: usize = 1 << HASH_BITS;
 
-/// If you change this, you need MAX_LENGTH_BITS + WINDOW_SIZE_BITS <= 32 as it
-/// is used in VP8LHashChain.
-pub const MAX_LENGTH_BITS: c_int = 12;
-pub const WINDOW_SIZE_BITS: c_int = 20;
-/// We want the max value to be attainable and stored in MAX_LENGTH_BITS bits.
-pub const MAX_LENGTH: usize = (1 << MAX_LENGTH_BITS) - 1;
-const _: () =
-    assert!(MAX_LENGTH_BITS + WINDOW_SIZE_BITS <= 32, "MAX_LENGTH_BITS + WINDOW_SIZE_BITS <= 32");
+// If you change this, you need MAX_LENGTH_BITS + LZ77_WINDOW_SIZE_BITS <= 32 as
+// it is used in VP8LHashChain.
+const _: () = assert!(
+    MAX_LENGTH_BITS + LZ77_WINDOW_SIZE_BITS <= 32,
+    "MAX_LENGTH_BITS + LZ77_WINDOW_SIZE_BITS <= 32"
+);
 
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct VP8LHashChain {
     /// The 20 most significant bits contain the offset at which the best match
     /// is found. These 20 bits are the limit defined by GetWindowSizeForHashChain
-    /// (through WINDOW_SIZE = 1<<20).
+    /// (through LZ77_WINDOW_SIZE = 1<<20).
     /// The lower 12 bits contain the length of the match. The 12 bit limit is
     /// defined in MaxFindCopyLength with MAX_LENGTH=4096.
     pub offset_length: *mut u32,

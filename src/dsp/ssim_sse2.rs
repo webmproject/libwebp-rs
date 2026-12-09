@@ -12,7 +12,7 @@ use crate::dsp::VP8AccumulateSSE;
 #[cfg(not(feature = "webp_reduce_size"))]
 use crate::dsp::VP8SSIMGet;
 use crate::dsp::{VP8DistoStats, VP8SSIMFromStats, VP8_SSIM_KERNEL};
-use libc::{c_double, c_int};
+use libc::{c_double, c_int, ptrdiff_t};
 #[cfg(target_feature = "sse2")]
 use std::arch::x86_64::{
     __m128i, _mm_add_epi16, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadl_epi64, _mm_loadu_si128,
@@ -111,8 +111,8 @@ const WEIGHT: [u16; 8] = [1, 2, 3, 4, 3, 2, 1, 0];
 unsafe fn accumulate_row(
     src1: &mut *const u8,
     src2: &mut *const u8,
-    stride1: c_int,
-    stride2: c_int,
+    stride1: ptrdiff_t,
+    stride2: ptrdiff_t,
     wx: __m128i,
     xm: &mut __m128i,
     ym: &mut __m128i,
@@ -140,17 +140,17 @@ unsafe fn accumulate_row(
         *xxm = _mm_add_epi32(*xxm, _mm_madd_epi16(a1, wa1));
         *xym = _mm_add_epi32(*xym, _mm_madd_epi16(a1, wb1));
         *yym = _mm_add_epi32(*yym, _mm_madd_epi16(b1, wb1));
-        *src1 = (*src1).offset(stride1 as isize);
-        *src2 = (*src2).offset(stride2 as isize);
+        *src1 = (*src1).offset(stride1);
+        *src2 = (*src2).offset(stride2);
     }
 }
 
 #[cfg(all(target_feature = "sse2", not(feature = "webp_reduce_size")))]
 unsafe fn ssim_get_sse2(
     mut src1: *const u8,
-    stride1: c_int,
+    stride1: ptrdiff_t,
     mut src2: *const u8,
-    stride2: c_int,
+    stride2: ptrdiff_t,
 ) -> c_double {
     unsafe {
         let zero = _mm_setzero_si128();
@@ -259,7 +259,12 @@ mod tests {
         let src2 = generate_random_data(4, len as usize);
 
         unsafe {
-            let result = ssim_get_sse2(src1.as_ptr(), stride as i32, src2.as_ptr(), stride as i32);
+            let result = ssim_get_sse2(
+                src1.as_ptr(),
+                stride as ptrdiff_t,
+                src2.as_ptr(),
+                stride as ptrdiff_t,
+            );
             verify_that!(result, eq(0.004693767705697217))?;
         }
         Ok(())

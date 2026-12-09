@@ -93,7 +93,7 @@ pub enum WebPFormatFeature {
 // Frame iteration.
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct WebPIterator {
     pub frame_num: c_int,
     /// Equivalent to WEBP_FF_FRAME_COUNT.
@@ -174,12 +174,15 @@ pub struct WebPAnimDecoderOptions {
 ///
 /// # Safety
 ///
-/// `dec_options` must either be null or point to a properly aligned,
-/// dereferenceable `WebPAnimDecoderOptions` allocation valid for writes.
+/// `dec_options` must either be null or point to a properly aligned, live
+/// allocation valid for writes of `size_of::<WebPAnimDecoderOptions>()` bytes
+/// with no concurrent accesses or aliasing references for the duration of this call.
 #[must_use]
 #[inline(always)]
 pub unsafe fn webp_anim_decoder_options_init(dec_options: *mut WebPAnimDecoderOptions) -> c_int {
-    WebPAnimDecoderOptionsInitInternal(dec_options, WEBP_DEMUX_ABI_VERSION)
+    // SAFETY: Caller upholds the alignment, write-validity, and exclusivity
+    // preconditions on `dec_options`.
+    unsafe { WebPAnimDecoderOptionsInitInternal(dec_options, WEBP_DEMUX_ABI_VERSION) }
 }
 
 /// Creates and initializes a WebPAnimDecoder object.
@@ -195,17 +198,22 @@ pub unsafe fn webp_anim_decoder_options_init(dec_options: *mut WebPAnimDecoderOp
 ///
 /// # Safety
 ///
-/// - `webp_data` must either be null or point to a valid, initialized `WebPData` whose `bytes`
-///   pointer is valid for reads of `size` bytes (or `size == 0`) for the lifetime of the returned
-///   `WebPAnimDecoder`.
-/// - `dec_options` must either be null or point to a valid, initialized `WebPAnimDecoderOptions`.
+/// - `webp_data` must either be null or point to a properly aligned, initialized `WebPData`
+///   dereferenceable for `size_of::<WebPData>()` bytes whose `bytes` pointer is valid for reads
+///   of `size` bytes (or `size == 0`) and remains unmutated for the lifetime of the returned
+///   `WebPAnimDecoder` (and for the duration of this call if null is returned).
+/// - `dec_options` must either be null or point to a properly aligned, initialized
+///   `WebPAnimDecoderOptions` dereferenceable for `size_of::<WebPAnimDecoderOptions>()` bytes
+///   that is not mutated through any alias for the duration of this call.
 #[must_use]
 #[inline(always)]
 pub unsafe fn webp_anim_decoder_new(
     webp_data: *const WebPData,
     dec_options: *const WebPAnimDecoderOptions,
 ) -> *mut WebPAnimDecoder {
-    WebPAnimDecoderNewInternal(webp_data, dec_options, WEBP_DEMUX_ABI_VERSION)
+    // SAFETY: Caller upholds the `webp_data` and `dec_options` preconditions required
+    // by `WebPAnimDecoderNewInternal`.
+    unsafe { WebPAnimDecoderNewInternal(webp_data, dec_options, WEBP_DEMUX_ABI_VERSION) }
 }
 
 /// Global information about the animation.

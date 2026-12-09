@@ -10,13 +10,15 @@
 use libc::{c_char, c_int, c_void};
 
 use crate::example_format_decode::imageio_util::{ImgIoUtilCheckSizeArgumentsOverflow, ImgIoUtilReadFile};
-use crate::example_format_decode::metadata::{Metadata, MetadataFree, MetadataPayload};
+use crate::example_format_decode::metadata::{Metadata, MetadataPayload};
 #[cfg(feature = "have_wincodec")]
 use webp_rs::enc::{WebPPictureImportBGR, WebPPictureImportBGRA};
 #[cfg(not(feature = "have_wincodec"))]
 use webp_rs::webp::encode::WebPPicture;
 #[cfg(feature = "have_wincodec")]
-use webp_rs::webp::encode::{WebPPicture, WebPPictureImportRGB, WebPPictureImportRGBA};
+use webp_rs::webp::encode::{
+    WebPPicture, WebPPictureFree, WebPPictureImportRGB, WebPPictureImportRGBA,
+};
 
 #[cfg(feature = "have_wincodec")]
 use crate::example_format_decode::wic_ffi::*;
@@ -54,7 +56,11 @@ unsafe fn OpenInputStream(filename: *const c_char, stream: *mut *mut IStream) ->
                         GlobalUnlock(image);
                     }
                     ifs!(hr, unsafe { CreateStreamOnHGlobal(image, TRUE, stream) });
+                    if hr < 0 {
+                        unsafe { GlobalFree(image) };
+                    }
                 } else {
+                    unsafe { GlobalFree(image) };
                     hr = E_FAIL;
                 }
             } else {
@@ -186,7 +192,12 @@ unsafe fn ExtractMetadata(
     // TODO(jzern): add XMP/EXIF extraction.
     let hr = unsafe { ExtractICCP(factory, frame, &mut (*metadata).iccp) };
     if hr < 0 {
-        unsafe { MetadataFree(metadata) };
+        // SAFETY: `metadata` is non-null (checked in `ReadPictureWithWIC`) and by
+        // `ExtractMetadata` / `ReadPictureWithWIC`'s caller contract is properly
+        // aligned, initialized, and exclusively accessible, with every payload
+        // (`iccp` from `ExtractICCP` or entry, and untouched `exif`/`xmp`)
+        // satisfying `Metadata::free`'s `# Safety` contract.
+        unsafe { (*metadata).free() };
     }
     hr
 }
@@ -473,6 +484,7 @@ pub unsafe extern "C" fn ReadPictureWithWIC(
             hr = unsafe { ExtractMetadata(factory, frame, metadata) };
             if hr < 0 {
                 eprintln!("Error extracting image metadata using WIC!");
+                unsafe { WebPPictureFree(pic) };
             }
         }
     }

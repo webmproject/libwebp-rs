@@ -298,6 +298,7 @@ unsafe extern "C" fn init(worker: *mut WebPWorker) {
     }
 }
 
+#[must_use]
 unsafe extern "C" fn sync(worker: *mut WebPWorker) -> c_int {
     unsafe {
         #[cfg(feature = "webp_use_thread")]
@@ -314,6 +315,7 @@ unsafe extern "C" fn sync(worker: *mut WebPWorker) -> c_int {
     }
 }
 
+#[must_use]
 unsafe extern "C" fn reset(worker: *mut WebPWorker) -> c_int {
     unsafe {
         #[inline(always)]
@@ -453,6 +455,7 @@ static mut G_WORKER_INTERFACE: WebPWorkerInterface = WebPWorkerInterface {
 /// is safe to free the corresponding memory after this call. This function is
 /// not thread-safe. Return false in case of invalid pointer or methods.
 #[unsafe(export_name = prefix!(WebPSetWorkerInterface))]
+#[must_use]
 pub unsafe extern "C" fn WebPSetWorkerInterface(winterface: *const WebPWorkerInterface) -> c_int {
     unsafe {
         if (winterface.is_null()
@@ -696,7 +699,7 @@ mod tests {
             fn drop(&mut self) {
                 // SAFETY: Restoring the valid original worker interface.
                 unsafe {
-                    WebPSetWorkerInterface(&self.0);
+                    let _ = WebPSetWorkerInterface(&self.0);
                 }
             }
         }

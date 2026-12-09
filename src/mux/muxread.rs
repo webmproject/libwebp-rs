@@ -115,6 +115,7 @@ unsafe fn chunk_verify_and_assign(
 
 /// Update width/height/has_alpha info from chunks within wpi.
 /// Also remove ALPH chunk if not needed.
+#[must_use]
 pub unsafe fn mux_image_finalize(wpi: *mut WebPMuxImage) -> bool {
     unsafe {
         let img = (*wpi).img;
@@ -143,6 +144,7 @@ pub unsafe fn mux_image_finalize(wpi: *mut WebPMuxImage) -> bool {
     }
 }
 
+#[must_use]
 unsafe fn mux_image_parse(chunk: &WebPChunk, copy_data: c_int, wpi: *mut WebPMuxImage) -> bool {
     unsafe {
         let mut bytes = chunk.data.bytes;
@@ -383,7 +385,7 @@ pub unsafe extern "C" fn WebPMuxCreateInternal(
                     }
                     if id == WebpChunkVp8x {
                         // grab global specs
-                        if data_size < CHUNK_HEADER_SIZE + VP8X_CHUNK_SIZE {
+                        if chunk.data.size < VP8X_CHUNK_SIZE {
                             return goto_error(chunk, wpi, mux);
                         }
                         (*mux).canvas_width = get_le24(data.add(12)) + 1;
@@ -619,6 +621,11 @@ unsafe fn synthesize_bitstream(
 
 /// Gets a reference to the data of the chunk with id 'fourcc' in the mux object.
 /// The caller should NOT free the returned data.
+/// The returned reference points to storage owned by 'mux' and is only valid
+/// until the next call that modifies 'mux' or until WebPMuxDelete(). In
+/// particular, it must not be passed back to WebPMuxSetChunk() for any value of
+/// 'copy_data': that call deletes any existing chunk with the same 'fourcc',
+/// releasing the referenced storage, before storing the new data.
 /// Parameters:
 ///   mux - (in) object from which the chunk data is to be fetched
 ///   fourcc - (in) a character array containing the fourcc of the chunk;
@@ -639,6 +646,7 @@ pub unsafe extern "C" fn WebPMuxGetChunk(
         if mux.is_null() || fourcc.is_null() || chunk_data.is_null() {
             return WebpMuxInvalidArgument;
         }
+        mux_types::webp_data_init(chunk_data);
         let idx = chunk_get_index_from_fourcc(fourcc as *const u8);
         debug_assert!(idx != IdxLastChunk);
         if is_wpi(kChunks[idx as usize].id) {
@@ -743,6 +751,7 @@ pub unsafe extern "C" fn WebPMuxGetFrame(
         if mux.is_null() || frame.is_null() {
             return WebpMuxInvalidArgument;
         }
+        ptr::write_bytes(frame, 0, 1);
 
         // Get the nth WebPMuxImage.
         let err = mux_image_get_nth(&mut (*mux).images, nth, wpi.as_mut_ptr());

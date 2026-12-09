@@ -15,8 +15,8 @@ use crate::enc::{
     vp8l_hash_chain_find_offset, vp8l_histogram_create, vp8l_histogram_estimate_bits,
     vp8l_histogram_init, vp8l_refs_cursor_next, vp8l_refs_cursor_ok, webp_encoding_set_error,
     webp_report_progress, PixOrCopy, VP8LBackwardRefs, VP8LHashChain, VP8LHistogram, VP8LLZ77Type,
-    VP8LRefsCursor, HASH_BITS, HASH_SIZE, MAX_COLOR_CACHE_BITS, MAX_LENGTH, MAX_LENGTH_BITS,
-    MAX_REFS_BLOCK_PER_IMAGE, WINDOW_SIZE_BITS,
+    VP8LRefsCursor, HASH_BITS, HASH_SIZE, LZ77_WINDOW_SIZE, MAX_COLOR_CACHE_BITS, MAX_LENGTH,
+    MAX_LENGTH_BITS, MAX_REFS_BLOCK_PER_IMAGE,
 };
 use crate::utils::{
     try_vec_filled, vp8l_color_cache_clear, vp8l_color_cache_contains, vp8l_color_cache_get_index,
@@ -30,9 +30,6 @@ use std::{mem, ptr};
 
 /// minimum block size for backward references
 const MIN_BLOCK_SIZE: c_int = 256;
-
-/// 1M window (4M bytes) minus 120 special codes for short distances.
-const WINDOW_SIZE: c_int = (1 << WINDOW_SIZE_BITS) - 120;
 
 /// Minimum number of pixels for which it is cheaper to encode a
 /// distance + length instead of each pixel as a literal.
@@ -182,6 +179,7 @@ pub unsafe fn vp8l_refs_cursor_next_block(c: *mut VP8LRefsCursor) {
 }
 
 /// Create a new block, either from the free list or allocated
+#[must_use]
 unsafe fn backward_refs_new_block(refs: *mut VP8LBackwardRefs) -> *mut PixOrCopyBlock {
     unsafe {
         let mut b = (*refs).free_blocks;
@@ -210,6 +208,7 @@ unsafe fn backward_refs_new_block(refs: *mut VP8LBackwardRefs) -> *mut PixOrCopy
 }
 
 /// Return true on success, false on error.
+#[must_use]
 unsafe fn backward_refs_clone(from: *const VP8LBackwardRefs, to: *mut VP8LBackwardRefs) -> bool {
     unsafe {
         let mut block_from = (*from).refs;
@@ -251,6 +250,7 @@ pub unsafe fn vp8l_backward_refs_cursor_add(refs: *mut VP8LBackwardRefs, v: PixO
 
 /// Must be called before using other `VP8LHashChain*` functions (such as `vp8l_hash_chain_fill` and
 /// `vp8l_hash_chain_clear`).
+#[must_use]
 pub unsafe fn vp8l_hash_chain_init(p: *mut VP8LHashChain, size: c_int) -> c_int {
     unsafe {
         debug_assert!((*p).size == 0);
@@ -296,7 +296,7 @@ fn get_max_iters_for_quality(quality: c_int) -> c_int {
 
 fn get_window_size_for_hash_chain(quality: c_int, xsize: c_int) -> c_int {
     let max_window_size = if quality > 75 {
-        WINDOW_SIZE
+        LZ77_WINDOW_SIZE
     } else if quality > 50 {
         xsize << 8
     } else if quality > 25 {
@@ -305,7 +305,7 @@ fn get_window_size_for_hash_chain(quality: c_int, xsize: c_int) -> c_int {
         xsize << 4
     };
     debug_assert!(xsize > 0);
-    max_window_size.min(WINDOW_SIZE)
+    max_window_size.min(LZ77_WINDOW_SIZE)
 }
 
 #[inline(always)]
@@ -314,6 +314,7 @@ fn max_find_copy_length(len: c_int) -> c_int {
 }
 
 /// Pre-compute the best matches for argb. pic and percent are for progress.
+#[must_use]
 pub unsafe fn vp8l_hash_chain_fill(
     p: *mut VP8LHashChain,
     quality: c_int,
@@ -502,7 +503,7 @@ pub unsafe fn vp8l_hash_chain_fill(
             let mut max_base_position = base_position;
             loop {
                 debug_assert!(best_length <= MAX_LENGTH as c_int);
-                debug_assert!(best_distance <= WINDOW_SIZE);
+                debug_assert!(best_distance <= LZ77_WINDOW_SIZE);
                 *(*p).offset_length.offset(base_position as isize) =
                     ((best_distance as u32) << MAX_LENGTH_BITS) | (best_length as u32);
                 base_position -= 1;
@@ -569,6 +570,7 @@ unsafe fn add_single_literal(
     }
 }
 
+#[must_use]
 unsafe fn backward_references_rle(
     xsize: c_int,
     ysize: c_int,
@@ -635,6 +637,7 @@ unsafe fn backward_references_rle(
     }
 }
 
+#[must_use]
 unsafe fn backward_references_lz77(
     xsize: c_int,
     ysize: c_int,
@@ -728,6 +731,7 @@ unsafe fn backward_references_lz77(
 /// definition.
 const WINDOW_OFFSETS_SIZE_MAX: usize = 32;
 
+#[must_use]
 unsafe fn backward_references_lz77_box(
     xsize: c_int,
     ysize: c_int,
@@ -750,16 +754,17 @@ unsafe fn backward_references_lz77_box(
         let mut window_offsets_new_size = 0;
         let mut best_offset_prev = -1;
         let mut best_length_prev = -1;
-        let Some(mut counts_ini) = try_vec_filled(pix_count as usize, 1) else {
+        let Some(mut counts) = try_vec_filled(pix_count as usize, 1) else {
             return 0;
         };
 
-        // counts[i] counts how many times a pixel is repeated starting at position i.
+        // counts[i] counts how many times a pixel is repeated starting at
+        // position i.
         for i in (0..=(pix_count - 2)).rev() {
             if *argb.offset(i as isize) == *argb.offset((i + 1) as isize) {
                 // Max out the counts to MAX_LENGTH.
-                let next_count = counts_ini[(i + 1) as usize];
-                counts_ini[i as usize] = next_count + (next_count as usize != MAX_LENGTH) as u16;
+                let next_count = counts[(i + 1) as usize];
+                counts[i as usize] = next_count + (next_count as usize != MAX_LENGTH) as u16;
             }
         }
 
@@ -845,8 +850,8 @@ unsafe fn backward_references_lz77_box(
                     // The longest match is the sum of how many times each pixel is
                     // repeated.
                     loop {
-                        let counts_j_offset = counts_ini[j_offset as usize] as c_int;
-                        let counts_j = counts_ini[j as usize] as c_int;
+                        let counts_j_offset = counts[j_offset as usize] as c_int;
+                        let counts_j = counts[j as usize] as c_int;
                         if counts_j_offset != counts_j {
                             curr_length +=
                                 if counts_j_offset < counts_j { counts_j_offset } else { counts_j };
@@ -890,7 +895,7 @@ unsafe fn backward_references_lz77_box(
             }
         }
         *(*hash_chain).offset_length.offset(0) = 0;
-        drop(counts_ini);
+        drop(counts);
 
         backward_references_lz77(xsize, ysize, argb, cache_bits, hash_chain, refs)
     }
@@ -915,6 +920,7 @@ unsafe fn backward_references_2d_locality(xsize: c_int, refs: *mut VP8LBackwardR
 /// implies disabling the local color cache). The local color cache is also
 /// disabled for the lower (<= 25) quality.
 /// Returns 0 in case of memory error.
+#[must_use]
 unsafe fn calculate_best_cache_size(
     mut argb: *const u32,
     quality: c_int,
@@ -1061,6 +1067,7 @@ unsafe fn calculate_best_cache_size(
 }
 
 /// Update (in-place) backward references for specified cache_bits.
+#[must_use]
 unsafe fn backward_refs_with_local_cache(
     argb: *const u32,
     cache_bits: c_int,
@@ -1101,6 +1108,7 @@ unsafe fn backward_refs_with_local_cache(
     }
 }
 
+#[must_use]
 unsafe fn get_backward_references_low_effort(
     width: c_int,
     height: c_int,
@@ -1119,6 +1127,7 @@ unsafe fn get_backward_references_low_effort(
     }
 }
 
+#[must_use]
 unsafe fn get_backward_references(
     width: c_int,
     height: c_int,
@@ -1312,6 +1321,7 @@ unsafe fn get_backward_references(
 /// In both cases, the last element is used as temporary internally.
 /// pic and percent are for progress.
 /// Returns false in case of error (stored in pic->error_code).
+#[must_use]
 pub unsafe fn vp8l_get_backward_references(
     width: c_int,
     height: c_int,
@@ -1331,19 +1341,18 @@ pub unsafe fn vp8l_get_backward_references(
     unsafe {
         if low_effort != 0 {
             *cache_bits_best = cache_bits_max;
-            let refs_best = get_backward_references_low_effort(
+            if get_backward_references_low_effort(
                 width,
                 height,
                 argb,
                 cache_bits_best,
                 hash_chain,
-                refs,
-            );
-            if refs_best.is_null() {
+                refs.offset(0),
+            )
+            .is_null()
+            {
                 return webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
             }
-            // Set it in first position.
-            backward_refs_swap(refs_best, &mut *refs.offset(0));
         } else {
             if !get_backward_references(
                 width,

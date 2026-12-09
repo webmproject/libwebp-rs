@@ -7,8 +7,8 @@
 //
 //! Image transforms and color space conversion methods for lossless decoder.
 
-use crate::dec::VP8LTransform;
-use crate::webp::decode::WebpCspMode;
+#![deny(unsafe_code)]
+
 use libc::c_int;
 
 //------------------------------------------------------------------------------
@@ -29,7 +29,7 @@ pub type VP8LProcessDecBlueAndRedFunc =
 /// Note: the members are u8, so that any negative values are
 /// automatically converted to "mod 256" values.
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VP8LMultipliers {
     pub green_to_red: u8,
     pub green_to_blue: u8,
@@ -103,9 +103,11 @@ pub type VP8LCollectColorRedTransformsFunc = Option<
 // -----------------------------------------------------------------------------
 // Huffman-cost related functions.
 
-pub type VP8LCostFunc = Option<unsafe fn(population: *const u32, length: c_int) -> u32>;
+/// Cost function over a symbol population slice.
+pub type VP8LCostFunc = Option<fn(population: &[u32]) -> u32>;
 pub type VP8LCombinedShannonEntropyFunc = Option<unsafe fn(x: &[u32; 256], y: &[u32; 256]) -> u64>;
-pub type VP8LShannonEntropyFunc = Option<unsafe fn(x: *const u32, length: c_int) -> u64>;
+/// Shannon entropy over a symbol population slice.
+pub type VP8LShannonEntropyFunc = Option<fn(x: &[u32]) -> u64>;
 /// small struct to hold counters
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -117,6 +119,7 @@ pub struct VP8LStreaks {
 }
 /// small struct to hold bit entropy results
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VP8LBitEntropy {
     /// entropy
     pub entropy: u64,
@@ -132,24 +135,11 @@ pub struct VP8LBitEntropy {
 /// Get the combined symbol bit entropy and Huffman cost stats for the
 /// distributions 'X' and 'Y'. Those results can then be refined according to
 /// codec specific heuristics.
-pub type VP8LGetCombinedEntropyUnrefinedFunc = Option<
-    unsafe fn(
-        x: *const u32,
-        y: *const u32,
-        length: c_int,
-        bit_entropy: *mut VP8LBitEntropy, /* WEBP_RESTRICT */
-        stats: *mut VP8LStreaks,          /* WEBP_RESTRICT */
-    ),
->;
+pub type VP8LGetCombinedEntropyUnrefinedFunc =
+    Option<fn(x: &[u32], y: &[u32], bit_entropy: &mut VP8LBitEntropy, stats: &mut VP8LStreaks)>;
 /// Get the entropy for the distribution 'X'.
-pub type VP8LGetEntropyUnrefinedFunc = Option<
-    unsafe fn(
-        x: *const u32,
-        length: c_int,
-        bit_entropy: *mut VP8LBitEntropy, /* WEBP_RESTRICT */
-        stats: *mut VP8LStreaks,          /* WEBP_RESTRICT */
-    ),
->;
+pub type VP8LGetEntropyUnrefinedFunc =
+    Option<fn(x: &[u32], bit_entropy: &mut VP8LBitEntropy, stats: &mut VP8LStreaks)>;
 pub type VP8LAddVectorFunc = Option<
     unsafe fn(
         a: *const u32, /* WEBP_RESTRICT */
@@ -179,3 +169,31 @@ pub type VP8LBundleColorMapFunc = Option<
         dst: *mut u32, /* WEBP_RESTRICT */
     ),
 >;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_multipliers_and_bit_entropy_derives() -> Result<()> {
+        let m_default = VP8LMultipliers::default();
+        verify_eq!(
+            m_default,
+            VP8LMultipliers { green_to_red: 0, green_to_blue: 0, red_to_blue: 0 }
+        )?;
+        let m_copy = m_default;
+        verify_eq!(m_copy, m_default)?;
+        verify_false!(format!("{m_default:?}").is_empty())?;
+
+        let entropy_default = VP8LBitEntropy::default();
+        verify_eq!(
+            entropy_default,
+            VP8LBitEntropy { entropy: 0, sum: 0, nonzeros: 0, max_val: 0, nonzero_code: 0 }
+        )?;
+        let entropy_copy = entropy_default;
+        verify_eq!(entropy_copy, entropy_default)?;
+        verify_false!(format!("{entropy_default:?}").is_empty())?;
+        Ok(())
+    }
+}

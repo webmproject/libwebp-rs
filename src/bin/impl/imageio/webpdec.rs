@@ -8,7 +8,7 @@
 //! WebP decode.
 
 use crate::example_format_decode::imageio_util::{ImgIoUtilCheckSizeArgumentsOverflow, ImgIoUtilReadFile};
-use crate::example_format_decode::metadata::{Metadata, MetadataCopy};
+use crate::example_format_decode::metadata::Metadata;
 use webp_rs::webp::decode::{
     webp_get_features, webp_init_decoder_config, VP8StatusCode, WebPBitstreamFeatures, WebPDecode,
     WebPDecoderConfig, WebPFreeDecBuffer, WebPIDecode, WebPIDelete, WebPIUpdate, WebpCspMode,
@@ -22,12 +22,14 @@ use webp_rs::webp::mux_types::{WebPData, WebPFeatureFlags};
 use webp_rs::webp::types::WebPFree;
 
 use libc::{c_char, c_int, c_void, size_t};
+#[cfg(not(fuzzing))]
 use std::ffi::CStr;
 use std::ptr;
 
 //------------------------------------------------------------------------------
 // WebP decoding
 
+#[cfg(not(fuzzing))]
 static STATUS_MESSAGES: [&str; VP8StatusCode::Vp8StatusNotEnoughData as usize + 1] = [
     "OK",
     "OUT_OF_MEMORY",
@@ -39,12 +41,17 @@ static STATUS_MESSAGES: [&str; VP8StatusCode::Vp8StatusNotEnoughData as usize + 
     "NOT_ENOUGH_DATA",
 ];
 
-unsafe fn print_animation_warning(config: *const WebPDecoderConfig) {
-    if unsafe { (*config).input.has_animation != 0 } {
-        eprintln!("Error! Decoding of an animated WebP file is not supported.");
-        eprintln!("       Use webpmux to extract the individual frames or");
-        eprintln!("       vwebp to view this image.");
+fn print_animation_warning(config: &WebPDecoderConfig) {
+    #[cfg(not(fuzzing))]
+    {
+        if config.input.has_animation != 0 {
+            eprintln!("Error! Decoding of an animated WebP file is not supported.");
+            eprintln!("       Use webpmux to extract the individual frames or");
+            eprintln!("       vwebp to view this image.");
+        }
     }
+    #[cfg(fuzzing)]
+    let _ = config;
 }
 
 /// Prints an informative error message regarding decode failure of 'in_file'.
@@ -52,15 +59,23 @@ unsafe fn print_animation_warning(config: *const WebPDecoderConfig) {
 /// text string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PrintWebPError(in_file: *const c_char, status: c_int) {
-    let in_file_str = unsafe { CStr::from_ptr(in_file).to_string_lossy() };
-    eprintln!("Decoding of {} failed.", in_file_str);
-    eprint!("Status: {}", status);
-    if status >= (VP8StatusCode::Vp8StatusOk as c_int)
-        && status <= (VP8StatusCode::Vp8StatusNotEnoughData as c_int)
+    #[cfg(not(fuzzing))]
     {
-        eprint!("({})", STATUS_MESSAGES[status as usize]);
+        let in_file_str = unsafe { CStr::from_ptr(in_file).to_string_lossy() };
+        eprintln!("Decoding of {} failed.", in_file_str);
+        eprint!("Status: {}", status);
+        if status >= (VP8StatusCode::Vp8StatusOk as c_int)
+            && status <= (VP8StatusCode::Vp8StatusNotEnoughData as c_int)
+        {
+            eprint!("({})", STATUS_MESSAGES[status as usize]);
+        }
+        eprintln!("");
     }
-    eprintln!("");
+    #[cfg(fuzzing)]
+    {
+        let _ = in_file;
+        let _ = status;
+    }
 }
 
 /// Reads a WebP from 'in_file', returning the contents and size in 'data' and
@@ -103,6 +118,23 @@ pub unsafe extern "C" fn LoadWebP(
 /// 'config->output' should have the desired colorspace selected.
 /// Returns the decoder status. On success 'config->output' will contain the
 /// decoded picture.
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `config` is null or properly aligned for `WebPDecoderConfig`, initialized, valid for reads
+///   and writes of `size_of::<WebPDecoderConfig>()` bytes within a single live allocation, and
+///   exclusively accessible (not aliased or concurrently accessed).
+/// - `data` is null or valid for reads of `data_size` initialized bytes (`data_size <=
+///   isize::MAX as usize`) within a single live allocation, disjoint from `config`, and not
+///   mutated.
+/// - When `config` is non-null and external or pre-allocated output memory is configured
+///   (`config.output.is_external_memory != 0`, or `is_external_memory <= 0 &&
+///   !config.output.private_memory.is_null()`), the active union variant of `config.output.u`
+///   (`rgba` or `yuva`, matching `config.output.colorspace`) is initialized and each active plane
+///   pointer addresses a live, exclusively writable single allocation covering its declared `size`
+///   bytes (and any negative-stride offset if `config.options.flip != 0`), disjoint from `data`
+///   and `config`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DecodeWebP(
     data: *const u8,
@@ -112,11 +144,19 @@ pub unsafe extern "C" fn DecodeWebP(
     if config.is_null() {
         return VP8StatusCode::Vp8StatusInvalidParam;
     }
-    unsafe { print_animation_warning(config) };
+    // SAFETY: `config` is checked non-null immediately above; by `# Safety`, it is properly
+    // aligned for `WebPDecoderConfig`, dereferenceable for `size_of::<WebPDecoderConfig>()` bytes
+    // within a single live allocation, initialized, and exclusively accessible. The shared borrow
+    // ends when `print_animation_warning` returns, before `WebPDecode` runs.
+    print_animation_warning(unsafe { &*config });
     unsafe { WebPDecode(data, data_size, config) }
 }
 
 /// Same as DecodeWebP(), but using the incremental decoder.
+///
+/// # Safety
+///
+/// The caller must uphold the same preconditions as [`DecodeWebP`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DecodeWebPIncremental(
     data: *const u8,
@@ -128,7 +168,11 @@ pub unsafe extern "C" fn DecodeWebPIncremental(
         return VP8StatusCode::Vp8StatusInvalidParam;
     }
 
-    unsafe { print_animation_warning(config) };
+    // SAFETY: `config` is checked non-null immediately above; by `# Safety`, it is properly
+    // aligned for `WebPDecoderConfig`, dereferenceable for `size_of::<WebPDecoderConfig>()` bytes
+    // within a single live allocation, initialized, and exclusively accessible. The shared borrow
+    // ends when `print_animation_warning` returns, before `WebPIDecode` runs.
+    print_animation_warning(unsafe { &*config });
 
     // Decoding call.
     {
@@ -147,63 +191,72 @@ pub unsafe extern "C" fn DecodeWebPIncremental(
 // -----------------------------------------------------------------------------
 // Metadata
 
-unsafe fn extract_metadata(data: *const u8, data_size: size_t, metadata: *mut Metadata) -> bool {
+/// Extracts ICCP, EXIF, and XMP metadata chunks from WebP `data` into `metadata`.
+///
+/// # Safety
+///
+/// If `data` is non-null:
+/// - `data_size <= isize::MAX as usize`.
+/// - `data` must point to at least `data_size` consecutive initialized bytes
+///   within a single live allocation, valid for reads and not mutated
+///   concurrently for the duration of this call.
+/// - `data[..data_size]` must not overlap `*metadata` or any of its payload
+///   buffers.
+unsafe fn extract_metadata(data: *const u8, data_size: size_t, metadata: &mut Metadata) -> bool {
     let webp_data = WebPData { bytes: data, size: data_size };
     let demux = webp_demux(&webp_data);
     let mut chunk_iter: WebPChunkIterator = unsafe { std::mem::zeroed() };
     let flags: u32;
+    let mut ok = true;
 
     if demux.is_null() {
         return false;
     }
-    debug_assert!(!metadata.is_null());
 
     flags = unsafe { WebPDemuxGetI(demux, WebPFormatFeature::WebpFfFormatFlags as c_int) };
 
-    if (flags & (WebPFeatureFlags::IccpFlag as u32)) != 0
-        && unsafe {
-            WebPDemuxGetChunk(demux, b"ICCP\0".as_ptr() as *const c_char, 1, &mut chunk_iter) != 0
+    for (flag, fourcc, dst) in [
+        (WebPFeatureFlags::IccpFlag as u32, c"ICCP", &mut metadata.iccp),
+        (WebPFeatureFlags::ExifFlag as u32, c"EXIF", &mut metadata.exif),
+        (WebPFeatureFlags::XmpFlag as u32, c"XMP ", &mut metadata.xmp),
+    ] {
+        if (flags & flag) != 0 {
+            // SAFETY: `demux` is a valid non-null demuxer handle returned by `webp_demux`
+            // above, `fourcc.as_ptr()` is a static NUL-terminated 4-character CStr, and
+            // `&mut chunk_iter` points to a zero-initialized `WebPChunkIterator` valid for
+            // exclusive writes.
+            let got_chunk =
+                unsafe { WebPDemuxGetChunk(demux, fourcc.as_ptr(), 1, &mut chunk_iter) != 0 };
+            if got_chunk {
+                if ok {
+                    ok = !chunk_iter.chunk.bytes.is_null()
+                        && chunk_iter.chunk.size > 0
+                        && chunk_iter.chunk.size <= isize::MAX as usize
+                        && {
+                            // SAFETY: `WebPDemuxGetChunk` succeeded with non-null `bytes`,
+                            // `0 < chunk_iter.chunk.size <= isize::MAX` (checked above), and
+                            // `u8` has alignment 1; `chunk_iter.chunk.bytes` points into `data`
+                            // for `chunk_iter.chunk.size` initialized, non-concurrently-mutated
+                            // bytes until `WebPDemuxReleaseChunkIterator`, and `data` is disjoint
+                            // from `dst` (a field of `*metadata`) by `extract_metadata`'s
+                            // `# Safety` contract.
+                            let chunk_bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    chunk_iter.chunk.bytes,
+                                    chunk_iter.chunk.size,
+                                )
+                            };
+                            dst.copy_from(chunk_bytes)
+                        };
+                }
+                // SAFETY: `chunk_iter` was initialized by the matching `WebPDemuxGetChunk`
+                // call above and is valid for exclusive access during release.
+                unsafe { WebPDemuxReleaseChunkIterator(&mut chunk_iter) };
+            }
         }
-    {
-        unsafe {
-            MetadataCopy(
-                chunk_iter.chunk.bytes as *const c_char,
-                chunk_iter.chunk.size,
-                &mut (*metadata).iccp,
-            )
-        };
-        unsafe { WebPDemuxReleaseChunkIterator(&mut chunk_iter) };
-    }
-    if (flags & (WebPFeatureFlags::ExifFlag as u32)) != 0
-        && unsafe {
-            WebPDemuxGetChunk(demux, b"EXIF\0".as_ptr() as *const c_char, 1, &mut chunk_iter) != 0
-        }
-    {
-        unsafe {
-            MetadataCopy(
-                chunk_iter.chunk.bytes as *const c_char,
-                chunk_iter.chunk.size,
-                &mut (*metadata).exif,
-            )
-        };
-        unsafe { WebPDemuxReleaseChunkIterator(&mut chunk_iter) };
-    }
-    if (flags & (WebPFeatureFlags::XmpFlag as u32)) != 0
-        && unsafe {
-            WebPDemuxGetChunk(demux, b"XMP \0".as_ptr() as *const c_char, 1, &mut chunk_iter) != 0
-        }
-    {
-        unsafe {
-            MetadataCopy(
-                chunk_iter.chunk.bytes as *const c_char,
-                chunk_iter.chunk.size,
-                &mut (*metadata).xmp,
-            )
-        };
-        unsafe { WebPDemuxReleaseChunkIterator(&mut chunk_iter) };
     }
     unsafe { WebPDemuxDelete(demux) };
-    true
+    ok
 }
 
 // -----------------------------------------------------------------------------
@@ -213,6 +266,19 @@ unsafe fn extract_metadata(data: *const u8, data_size: size_t, metadata: *mut Me
 /// If 'keep_alpha' is true and the WebP has an alpha channel, the output is RGBA
 /// or YUVA. Otherwise, alpha channel is dropped and output is RGB or YUV.
 /// Returns true on success.
+///
+/// # Safety
+///
+/// - When `data` is non-null and `data_size > 0`, `data_size <= isize::MAX` and
+///   `data` must point to at least `data_size` consecutive initialized bytes
+///   within a single live allocation, valid for reads and not mutated
+///   concurrently for the duration of this call.
+/// - When `pic` is non-null, it must be properly aligned, initialized, and
+///   valid for exclusive reads and writes of a [`WebPPicture`].
+/// - When `metadata` is non-null, it must be properly aligned, initialized,
+///   valid for exclusive reads and writes of a [`Metadata`], disjoint from
+///   `data[..data_size]`, and have all payload buffers satisfy
+///   [`Metadata::free`]'s `# Safety` contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ReadWebP(
     data: *const u8,
@@ -340,14 +406,26 @@ pub unsafe extern "C" fn ReadWebP(
     unsafe { WebPFreeDecBuffer(&mut config.output) };
 
     if ok && !metadata.is_null() {
-        ok = unsafe { extract_metadata(data, data_size, metadata) };
+        // SAFETY: `metadata` is non-null (checked above) and points to an initialized,
+        // exclusively accessible `Metadata` per `ReadWebP`'s caller contract.
+        let metadata_ref = unsafe { &mut *metadata };
+        // SAFETY: `ReadWebP`'s caller contract guarantees `data[..data_size]` is valid
+        // for reads of `<= isize::MAX` initialized bytes, not concurrently mutated, and
+        // disjoint from `*metadata`.
+        ok = unsafe { extract_metadata(data, data_size, metadata_ref) };
         if !ok {
+            // SAFETY: `b"metadata\0"` is a valid NUL-terminated C string literal.
             unsafe {
                 PrintWebPError(
                     b"metadata\0".as_ptr() as *const c_char,
                     VP8StatusCode::Vp8StatusBitstreamError as c_int,
-                )
-            };
+                );
+            }
+            // SAFETY: Every payload in `metadata_ref` was either newly populated by
+            // `extract_metadata` (`libc::malloc` or null) or untouched from entry, where
+            // `ReadWebP`'s caller contract ensures incoming payloads satisfy
+            // `Metadata::free`'s `# Safety` preconditions.
+            unsafe { metadata_ref.free() };
         }
     }
     if !ok {

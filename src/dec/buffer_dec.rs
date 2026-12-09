@@ -8,7 +8,9 @@
 //! Everything about WebPDecBuffer
 
 use crate::dec::webp_dec::WebPCheckCropDimensions;
-use crate::utils::{WebPCopyPlane, WebPRescalerGetScaledDimensions, WebPSafeFree, WebPSafeMalloc};
+use crate::utils::{
+    check_stride, WebPCopyPlane, WebPRescalerGetScaledDimensions, WebPSafeFree, WebPSafeMalloc,
+};
 use crate::webp::decode::{webp_is_alpha_mode, webp_is_rgb_mode, VP8StatusCode};
 use crate::webp::decode::{
     webp_is_premultiplied_mode, WebPBitstreamFeatures, WebPDecBuffer, WebPDecoderOptions,
@@ -43,57 +45,58 @@ pub fn is_valid_colorspace(webp_csp_mode: c_int) -> c_int {
     }
 }
 
-/// strictly speaking, the very last (or first, if flipped) row
-/// doesn't require padding.
+/// Returns the minimum byte size required for a plane, or `None` on overflow or invalid `height`.
+/// Strictly speaking, the very last (or first, if flipped) row doesn't require padding.
 #[inline(always)]
-fn min_buffer_size(width: u64, height: c_int, stride: c_int) -> u64 {
-    (stride as u64) * (height - 1) as u64 + width
+fn min_buffer_size(row_bytes: u64, height: c_int, stride: c_int) -> Option<u64> {
+    let rows = u64::try_from(height.checked_sub(1)?).ok()?;
+    u64::from(stride.unsigned_abs()).checked_mul(rows)?.checked_add(row_bytes)
+}
+
+/// Validates a plane's pointer, stride, dimensions, and byte capacity.
+fn check_plane(
+    ptr: *const u8,
+    stride: c_int,
+    size: size_t,
+    width: c_int,
+    height: c_int,
+    bpp: c_int,
+) -> bool {
+    if ptr.is_null() || !check_stride(stride, bpp, width) {
+        return false;
+    }
+    // `check_stride` guarantees `width > 0`, `bpp > 0`, and `width * bpp <= |stride| <= 2^31`.
+    let row_bytes = (width as u64) * (bpp as u64);
+    min_buffer_size(row_bytes, height, stride)
+        .is_some_and(|min_size| u64::try_from(size).is_ok_and(|buf_size| min_size <= buf_size))
 }
 
 fn check_dec_buffer(buffer: &WebPDecBuffer) -> VP8StatusCode {
-    let mut ok = true;
-    let mode = buffer.colorspace;
-    let width = buffer.width;
-    let height = buffer.height;
-    if is_valid_colorspace(mode as c_int) == 0 {
-        ok = false;
-    } else if !webp_is_rgb_mode(mode) {
-        // YUV checks
-        let buf = unsafe { &buffer.u.yuva };
-        let uv_width = (width + 1) / 2;
-        let uv_height = (height + 1) / 2;
-        let y_stride = buf.y_stride.abs();
-        let u_stride = buf.u_stride.abs();
-        let v_stride = buf.v_stride.abs();
-        let a_stride = buf.a_stride.abs();
-        let y_size = min_buffer_size(width as u64, height, y_stride);
-        let u_size = min_buffer_size(uv_width as u64, uv_height, u_stride);
-        let v_size = min_buffer_size(uv_width as u64, uv_height, v_stride);
-        let a_size = min_buffer_size(width as u64, height, a_stride);
-        ok &= y_size <= buf.y_size as u64;
-        ok &= u_size <= buf.u_size as u64;
-        ok &= v_size <= buf.v_size as u64;
-        ok &= y_stride >= width;
-        ok &= u_stride >= uv_width;
-        ok &= v_stride >= uv_width;
-        ok &= !buf.y.is_null();
-        ok &= !buf.u.is_null();
-        ok &= !buf.v.is_null();
-        if mode == WebpCspMode::MODE_YUVA {
-            ok &= a_stride >= width;
-            ok &= a_size <= buf.a_size as u64;
-            ok &= !buf.a.is_null();
-        }
-    } else {
-        // RGB checks
-        let buf = unsafe { &buffer.u.rgba };
-        let stride = buf.stride.abs();
-        let size = min_buffer_size(width as u64 * K_MODE_BPP[mode as usize] as u64, height, stride);
-        ok &= size <= buf.size as u64;
-        ok &= stride >= width * K_MODE_BPP[mode as usize] as c_int;
-        ok &= !buf.rgba.is_null();
+    let (mode, width, height) = (buffer.colorspace, buffer.width, buffer.height);
+    if width <= 0 || height <= 0 || is_valid_colorspace(mode as c_int) == 0 {
+        return VP8StatusCode::Vp8StatusInvalidParam;
     }
 
+    let ok = if !webp_is_rgb_mode(mode) {
+        // YUV checks
+        // SAFETY: Module invariant: the `WebPDecBuffer.u` union variant selected by `colorspace`
+        // (`yuva` when `!webp_is_rgb_mode(mode)`) is initialized before calling internal helpers.
+        let buf = unsafe { &buffer.u.yuva };
+        let uv_width = ((i64::from(width) + 1) / 2) as c_int;
+        let uv_height = ((i64::from(height) + 1) / 2) as c_int;
+        check_plane(buf.y, buf.y_stride, buf.y_size, width, height, 1)
+            && check_plane(buf.u, buf.u_stride, buf.u_size, uv_width, uv_height, 1)
+            && check_plane(buf.v, buf.v_stride, buf.v_size, uv_width, uv_height, 1)
+            && (mode != WebpCspMode::MODE_YUVA
+                || check_plane(buf.a, buf.a_stride, buf.a_size, width, height, 1))
+    } else {
+        // RGB checks
+        // SAFETY: Module invariant: the `WebPDecBuffer.u` union variant selected by `colorspace`
+        // (`rgba` when `webp_is_rgb_mode(mode)`) is initialized before calling internal helpers.
+        let buf = unsafe { &buffer.u.rgba };
+        let bpp = c_int::from(K_MODE_BPP[mode as usize]);
+        check_plane(buf.rgba, buf.stride, buf.size, width, height, bpp)
+    };
     if ok {
         VP8StatusCode::Vp8StatusOk
     } else {
@@ -102,10 +105,7 @@ fn check_dec_buffer(buffer: &WebPDecBuffer) -> VP8StatusCode {
 }
 
 fn allocate_buffer(buffer: &mut WebPDecBuffer) -> VP8StatusCode {
-    let w = buffer.width;
-    let h = buffer.height;
-    let mode = buffer.colorspace;
-
+    let (w, h, mode) = (buffer.width, buffer.height, buffer.colorspace);
     if w <= 0 || h <= 0 || is_valid_colorspace(mode as c_int) == 0 {
         return VP8StatusCode::Vp8StatusInvalidParam;
     }
@@ -113,83 +113,162 @@ fn allocate_buffer(buffer: &mut WebPDecBuffer) -> VP8StatusCode {
     if buffer.is_external_memory <= 0 && buffer.private_memory.is_null() {
         // We need memory and it hasn't been allocated yet.
         // => initialize output buffer, now that dimensions are known.
-        if w as u64 * K_MODE_BPP[mode as usize] as u64 >= (1u64 << 31) {
+        let row_bytes = (w as u64) * u64::from(K_MODE_BPP[mode as usize]);
+        if row_bytes >= (1u64 << 31) {
             return VP8StatusCode::Vp8StatusInvalidParam;
         }
-        let stride = w * K_MODE_BPP[mode as usize] as c_int;
-        let size = stride as u64 * h as u64;
+        // `w > 0`, `h > 0`, and `stride < 2^31`, so `size < 2^62`, `uv_size <= 2^60`,
+        // `a_size < 2^62`, and `total_size < 2^63 + 2^61` cannot overflow `u64`.
+        let stride = row_bytes as c_int;
+        let size = (stride as u64) * (h as u64);
 
         let (uv_stride, a_stride, uv_size, a_size) = if !webp_is_rgb_mode(mode) {
-            let uv_stride = (w + 1) / 2;
-            let uv_size = uv_stride as u64 * ((h + 1) / 2) as u64;
+            let uv_stride = ((i64::from(w) + 1) / 2) as c_int;
+            let uv_size = (uv_stride as u64) * (((i64::from(h) + 1) / 2) as u64);
             let (a_stride, a_size) =
-                if mode == WebpCspMode::MODE_YUVA { (w, w as u64 * h as u64) } else { (0, 0) };
+                if mode == WebpCspMode::MODE_YUVA { (w, (w as u64) * (h as u64)) } else { (0, 0) };
             (uv_stride, a_stride, uv_size, a_size)
         } else {
             (0, 0, 0, 0)
         };
         let total_size = size + 2 * uv_size + a_size;
+        if isize::try_from(total_size).is_err() {
+            return VP8StatusCode::Vp8StatusOutOfMemory;
+        }
 
         let output = WebPSafeMalloc(total_size, size_of::<u8>()) as *mut u8;
         if output.is_null() {
             return VP8StatusCode::Vp8StatusOutOfMemory;
         }
-        buffer.private_memory = output as *mut u8;
+        buffer.private_memory = output;
 
-        unsafe {
-            if !webp_is_rgb_mode(mode) {
-                // YUVA initialization
-                let buf = &mut buffer.u.yuva;
-                buf.y = output;
-                buf.y_stride = stride;
-                buf.y_size = size as size_t;
-                buf.u = output.add(size as usize);
-                buf.u_stride = uv_stride;
-                buf.u_size = uv_size as size_t;
-                buf.v = output.add((size + uv_size) as usize);
-                buf.v_stride = uv_stride;
-                buf.v_size = uv_size as size_t;
-                if mode == WebpCspMode::MODE_YUVA {
-                    buf.a = output.add((size + 2 * uv_size) as usize);
-                }
-                buf.a_size = a_size as size_t;
-                buf.a_stride = a_stride;
-            } else {
-                // RGBA initialization
-                let buf = &mut buffer.u.rgba;
-                buf.rgba = output;
-                buf.stride = stride;
-                buf.size = size as size_t;
+        if !webp_is_rgb_mode(mode) {
+            // YUVA initialization
+            // SAFETY: All bytes of `buffer.u` are initialized and every `WebPYUVABuffer` field is
+            // an integer or raw pointer, so any bit pattern is valid; `!webp_is_rgb_mode(mode)`
+            // selects `yuva` (`a` is only rewritten for `MODE_YUVA`).
+            let buf = unsafe { &mut buffer.u.yuva };
+            buf.y = output;
+            buf.y_stride = stride;
+            buf.y_size = size as size_t;
+            // SAFETY: `output` has `total_size` bytes and `size <= total_size <= isize::MAX`.
+            buf.u = unsafe { output.add(size as usize) };
+            buf.u_stride = uv_stride;
+            buf.u_size = uv_size as size_t;
+            // SAFETY: `output` has `total_size` bytes and `size + uv_size <= total_size <= isize::MAX`.
+            buf.v = unsafe { output.add((size + uv_size) as usize) };
+            buf.v_stride = uv_stride;
+            buf.v_size = uv_size as size_t;
+            if mode == WebpCspMode::MODE_YUVA {
+                // SAFETY: `output` has `total_size` bytes and `size + 2 * uv_size <= total_size`.
+                buf.a = unsafe { output.add((size + 2 * uv_size) as usize) };
             }
+            buf.a_size = a_size as size_t;
+            buf.a_stride = a_stride;
+        } else {
+            // RGBA initialization
+            // SAFETY: Module invariant: `webp_is_rgb_mode(mode)` selects `rgba`, and all fields
+            // are initialized below.
+            let buf = unsafe { &mut buffer.u.rgba };
+            buf.rgba = output;
+            buf.stride = stride;
+            buf.size = size as size_t;
         }
     }
     check_dec_buffer(buffer)
 }
 
+/// Computes `(rows - 1) * stride` and `-stride` for flipping a plane, returning `None` on
+/// invalid `rows`, `c_int::MIN` stride, `isize` overflow, or `|offset| > size`.
+///
+/// The `rows <= 0` and `|offset| <= size` checks are deliberately defensive repeats of
+/// `check_dec_buffer` so `plane_flip_params` remains self-contained.
+fn plane_flip_params(stride: c_int, rows: c_int, size: size_t) -> Option<(isize, c_int)> {
+    if rows <= 0 {
+        return None;
+    }
+    let neg_stride = stride.checked_neg()?;
+    let offset = i64::from(rows - 1)
+        .checked_mul(i64::from(stride))
+        .and_then(|off| isize::try_from(off).ok())?;
+    (offset.unsigned_abs() <= size).then_some((offset, neg_stride))
+}
+
+/// Shifts `ptr` to the opposite end of a plane and negates `stride`.
+///
+/// # Safety
+///
+/// `ptr` must be non-null and within a live allocation covering `|offset|` bytes in the
+/// direction of `offset`.
+unsafe fn flip_plane(ptr: &mut *mut u8, stride: &mut c_int, offset: isize, neg_stride: c_int) {
+    // SAFETY: Caller guarantees `ptr` and `ptr.offset(offset)` stay within one live allocation.
+    *ptr = unsafe { ptr.offset(offset) };
+    *stride = neg_stride;
+}
+
 /// Flip buffer vertically by negating the various strides.
+///
+/// # Safety
+///
+/// If non-null, `buffer` must be initialized (including the `u` union variant selected by
+/// `colorspace`), properly aligned, and valid for exclusive reads and writes for the duration of
+/// this call. For each active plane, with `rows` being `height` (`Y`, `A`, `RGBA`) or
+/// `(height + 1) / 2` (`U`, `V`), the plane pointer must lie within a live allocation that extends
+/// at least `(rows - 1) * |stride|` bytes forward from it when `stride >= 0`, or backward when
+/// `stride < 0`.
 pub unsafe fn webp_flip_buffer(buffer: *mut WebPDecBuffer) -> VP8StatusCode {
-    if buffer.is_null() {
+    // SAFETY: By `# Safety`, non-null `buffer` is aligned, initialized, and valid for exclusive
+    // reads and writes for the duration of this call.
+    let Some(buffer) = (unsafe { buffer.as_mut() }) else {
+        return VP8StatusCode::Vp8StatusInvalidParam;
+    };
+    if check_dec_buffer(buffer) != VP8StatusCode::Vp8StatusOk {
         return VP8StatusCode::Vp8StatusInvalidParam;
     }
-    unsafe {
-        if webp_is_rgb_mode((*buffer).colorspace) {
-            let buf = &mut (*buffer).u.rgba;
-            buf.rgba =
-                buf.rgba.offset((((*buffer).height as i64 - 1) * buf.stride as i64) as isize);
-            buf.stride = -buf.stride;
+
+    let (height, mode) = (buffer.height, buffer.colorspace);
+    if webp_is_rgb_mode(mode) {
+        // SAFETY: `webp_is_rgb_mode(mode)` selects `rgba`, which is initialized per `# Safety`.
+        let buf = unsafe { &mut buffer.u.rgba };
+        let Some((offset, neg_stride)) = plane_flip_params(buf.stride, height, buf.size) else {
+            return VP8StatusCode::Vp8StatusInvalidParam;
+        };
+        // SAFETY: `plane_flip_params` verified `offset == (height - 1) * buf.stride` fits in
+        // `isize`; by `# Safety`, `buf.rgba` addresses a live allocation covering
+        // `(height - 1) * |buf.stride|` bytes in the direction of `offset`.
+        unsafe { flip_plane(&mut buf.rgba, &mut buf.stride, offset, neg_stride) };
+    } else {
+        let uv_height = ((i64::from(height) + 1) / 2) as c_int;
+        // SAFETY: `!webp_is_rgb_mode(mode)` selects `yuva`, which is initialized per `# Safety`.
+        let buf = unsafe { &mut buffer.u.yuva };
+        let Some((y_off, y_neg)) = plane_flip_params(buf.y_stride, height, buf.y_size) else {
+            return VP8StatusCode::Vp8StatusInvalidParam;
+        };
+        let Some((u_off, u_neg)) = plane_flip_params(buf.u_stride, uv_height, buf.u_size) else {
+            return VP8StatusCode::Vp8StatusInvalidParam;
+        };
+        let Some((v_off, v_neg)) = plane_flip_params(buf.v_stride, uv_height, buf.v_size) else {
+            return VP8StatusCode::Vp8StatusInvalidParam;
+        };
+        let alpha_params = if webp_is_alpha_mode(mode) && !buf.a.is_null() {
+            let Some(params) = plane_flip_params(buf.a_stride, height, buf.a_size) else {
+                return VP8StatusCode::Vp8StatusInvalidParam;
+            };
+            Some(params)
         } else {
-            let buf = &mut (*buffer).u.yuva;
-            let h = (*buffer).height as i64;
-            buf.y = buf.y.offset(((h - 1) * buf.y_stride as i64) as isize);
-            buf.y_stride = -buf.y_stride;
-            buf.u = buf.u.offset((((h - 1) >> 1) * buf.u_stride as i64) as isize);
-            buf.u_stride = -buf.u_stride;
-            buf.v = buf.v.offset((((h - 1) >> 1) * buf.v_stride as i64) as isize);
-            buf.v_stride = -buf.v_stride;
-            if !buf.a.is_null() {
-                buf.a = buf.a.offset(((h - 1) * buf.a_stride as i64) as isize);
-                buf.a_stride = -buf.a_stride;
-            }
+            None
+        };
+        // SAFETY: `plane_flip_params` verified each `offset == (rows - 1) * stride` fits in
+        // `isize`; by `# Safety`, each active plane pointer addresses a live allocation covering
+        // `(rows - 1) * |stride|` bytes in the direction of `offset`.
+        unsafe { flip_plane(&mut buf.y, &mut buf.y_stride, y_off, y_neg) };
+        // SAFETY: Same `(rows - 1) * |stride|` directional live-buffer guarantee as `y` above.
+        unsafe { flip_plane(&mut buf.u, &mut buf.u_stride, u_off, u_neg) };
+        // SAFETY: Same `(rows - 1) * |stride|` directional live-buffer guarantee as `y` above.
+        unsafe { flip_plane(&mut buf.v, &mut buf.v_stride, v_off, v_neg) };
+        if let Some((a_off, a_neg)) = alpha_params {
+            // SAFETY: Same `(rows - 1) * |stride|` directional live-buffer guarantee as `y` above.
+            unsafe { flip_plane(&mut buf.a, &mut buf.a_stride, a_off, a_neg) };
         }
     }
     VP8StatusCode::Vp8StatusOk
@@ -295,23 +374,32 @@ pub unsafe extern "C" fn WebPInitDecBufferInternal(
 ///
 /// # Safety
 ///
-/// If non-null, `buffer` must be initialized and valid for reads and writes, and no other buffer
-/// passed to `WebPFreeDecBuffer` may own the same `private_memory`.
+/// If non-null, `buffer` must be properly aligned for `WebPDecBuffer` with `is_external_memory`
+/// and `private_memory` initialized and valid for exclusive reads and writes for the duration of
+/// this call. When `is_external_memory <= 0` and `private_memory` is non-null, `private_memory`
+/// must be a live allocation from `WebPSafeMalloc` (compatible with `WebPSafeFree`), not owned by
+/// any other buffer passed to `WebPFreeDecBuffer`, and unused after this call.
+// SAFETY: `prefix!(WebPFreeDecBuffer)` exports a unique C ABI symbol matching the declaration in
+// `src/webp/decode.h`.
 #[unsafe(export_name = prefix!(WebPFreeDecBuffer))]
 pub unsafe extern "C" fn WebPFreeDecBuffer(buffer: *mut WebPDecBuffer) {
+    if buffer.is_null() {
+        return;
+    }
+    // SAFETY: By `# Safety`, `buffer` is non-null and properly aligned with `is_external_memory`
+    // and `private_memory` valid for reads and writes (avoiding a whole-struct `&mut` borrow that
+    // would assert `colorspace` validity).
     unsafe {
-        if !buffer.is_null() {
-            if (*buffer).is_external_memory <= 0 {
-                WebPSafeFree((*buffer).private_memory as *mut c_void);
-            }
-            (*buffer).private_memory = ptr::null_mut();
+        if (*buffer).is_external_memory <= 0 {
+            WebPSafeFree((*buffer).private_memory as *mut c_void);
         }
+        (*buffer).private_memory = ptr::null_mut();
     }
 }
 
 /// Copy 'src' into 'dst' buffer, making sure 'dst' is not marked as owner of the
 /// memory (still held by 'src'). No pixels are copied.
-pub unsafe fn WebPCopyDecBuffer(src: *const WebPDecBuffer, dst: *mut WebPDecBuffer) {
+pub unsafe fn webp_copy_dec_buffer(src: *const WebPDecBuffer, dst: *mut WebPDecBuffer) {
     unsafe {
         if !src.is_null() && !dst.is_null() {
             // SAFETY: Caller guarantees `src` is valid for reads and `dst` is valid for writes.
@@ -429,7 +517,7 @@ pub unsafe fn webp_avoid_slow_memory(
 mod tests {
     use crate::dec::{
         is_valid_colorspace, webp_allocate_dec_buffer, webp_avoid_slow_memory,
-        webp_copy_dec_buffer_pixels, webp_grab_dec_buffer, WebPCopyDecBuffer, WebPFreeDecBuffer,
+        webp_copy_dec_buffer, webp_copy_dec_buffer_pixels, webp_grab_dec_buffer, WebPFreeDecBuffer,
         WebPInitDecBufferInternal,
     };
     use crate::webp::decode::{
@@ -681,7 +769,7 @@ mod tests {
         verify_that!(src.is_external_memory, eq(0))?;
 
         let mut dst = BufferGuard::new();
-        unsafe { WebPCopyDecBuffer(&*src, &mut *dst) };
+        unsafe { webp_copy_dec_buffer(&*src, &mut *dst) };
 
         verify_that!(dst.width, eq(src.width))?;
         verify_that!(dst.height, eq(src.height))?;
@@ -842,6 +930,142 @@ mod tests {
             verify_that!(is_valid_colorspace(-1), eq(0))?;
             verify_that!(is_valid_colorspace(WebpCspMode::MODE_LAST as c_int), eq(0))?;
         }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_check_dec_buffer_overflow_and_invalid_dims() -> Result<()> {
+        let mut dummy = 0u8;
+        let ptr = &raw mut dummy;
+        for (width, height, stride, size) in [
+            (0, 4, 16, 64),
+            (4, 0, 16, 64),
+            (-1, 4, 16, 64),
+            (4, -1, 16, 64),
+            (c_int::MAX, 4, c_int::MAX, usize::MAX),
+            (4, c_int::MAX, c_int::MIN, 100),
+            (1, c_int::MAX, c_int::MAX, 100),
+        ] {
+            let mut buffer = BufferGuard::new();
+            buffer.colorspace = WebpCspMode::MODE_RGBA;
+            buffer.is_external_memory = 1;
+            (buffer.width, buffer.height) = (width, height);
+            // SAFETY: `MODE_RGBA` selects `rgba`.
+            let rgba = unsafe { &mut buffer.u.rgba };
+            (rgba.rgba, rgba.stride, rgba.size) = (ptr, stride, size);
+            verify_that!(
+                super::check_dec_buffer(&buffer),
+                eq(VP8StatusCode::Vp8StatusInvalidParam)
+            )?;
+        }
+
+        let mut min_stride_ok = BufferGuard::new();
+        min_stride_ok.colorspace = WebpCspMode::MODE_RGBA;
+        min_stride_ok.is_external_memory = 1;
+        (min_stride_ok.width, min_stride_ok.height) = (4, 2);
+        // SAFETY: `MODE_RGBA` selects `rgba`.
+        let rgba = unsafe { &mut min_stride_ok.u.rgba };
+        (rgba.rgba, rgba.stride, rgba.size) = (ptr, c_int::MIN, (1usize << 31) + 16);
+        verify_that!(super::check_dec_buffer(&min_stride_ok), eq(VP8StatusCode::Vp8StatusOk))?;
+
+        let mut yuv = BufferGuard::new();
+        yuv.colorspace = WebpCspMode::MODE_YUV;
+        yuv.is_external_memory = 1;
+        (yuv.width, yuv.height) = (c_int::MAX, c_int::MAX);
+        // SAFETY: `MODE_YUV` selects `yuva`.
+        let yuva = unsafe { &mut yuv.u.yuva };
+        (yuva.y, yuva.u, yuva.v) = (ptr, ptr, ptr);
+        (yuva.y_stride, yuva.u_stride, yuva.v_stride) = (c_int::MAX, 1 << 30, 1 << 30);
+        (yuva.y_size, yuva.u_size, yuva.v_size) = (100, 100, 100);
+        verify_that!(super::check_dec_buffer(&yuv), eq(VP8StatusCode::Vp8StatusInvalidParam))?;
+        Ok(())
+    }
+
+    // Guards the `(width + 1) / 2` and `(height + 1) / 2` overflow fix in `allocate_buffer`
+    // (which previously panicked under overflow checks at `c_int::MAX`).
+    #[gtest]
+    fn test_allocate_yuv_max_dims_returns_out_of_memory() -> Result<()> {
+        for mode in [WebpCspMode::MODE_YUV, WebpCspMode::MODE_YUVA] {
+            let mut buffer = BufferGuard::new();
+            buffer.colorspace = mode;
+            // SAFETY: `buffer` is a valid initialized `WebPDecBuffer`.
+            let status = unsafe {
+                webp_allocate_dec_buffer(c_int::MAX, c_int::MAX, ptr::null(), &mut *buffer)
+            };
+            verify_that!(status, eq(VP8StatusCode::Vp8StatusOutOfMemory))?;
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_flip_buffer_validation_and_round_trip() -> Result<()> {
+        // SAFETY: Null pointers are rejected by `webp_flip_buffer`.
+        let null_status = unsafe { super::webp_flip_buffer(ptr::null_mut()) };
+        verify_that!(null_status, eq(VP8StatusCode::Vp8StatusInvalidParam))?;
+
+        let mut invalid = BufferGuard::new();
+        invalid.colorspace = WebpCspMode::MODE_RGBA;
+        invalid.is_external_memory = 1;
+        (invalid.width, invalid.height) = (4, 1);
+        let mut row = [0u8; 16];
+        // SAFETY: `MODE_RGBA` selects `rgba`.
+        let rgba = unsafe { &mut invalid.u.rgba };
+        (rgba.rgba, rgba.stride, rgba.size) = (row.as_mut_ptr(), c_int::MIN, row.len());
+        // SAFETY: `invalid` is valid, `height == 1` requires 0 bytes of inter-row offset, and
+        // `c_int::MIN` stride is rejected by `plane_flip_params::checked_neg`.
+        let status = unsafe { super::webp_flip_buffer(&mut *invalid) };
+        verify_that!(status, eq(VP8StatusCode::Vp8StatusInvalidParam))?;
+        // SAFETY: `MODE_RGBA` selects `rgba`.
+        verify_that!(unsafe { invalid.u.rgba.stride }, eq(c_int::MIN))?;
+
+        let mut buffer = BufferGuard::new();
+        buffer.colorspace = WebpCspMode::MODE_YUVA;
+        // SAFETY: `buffer` is a valid initialized `WebPDecBuffer`.
+        let status = unsafe { webp_allocate_dec_buffer(10, 5, ptr::null(), &mut *buffer) };
+        verify_that!(status, eq(VP8StatusCode::Vp8StatusOk))?;
+        // SAFETY: `MODE_YUVA` selects `yuva`.
+        let yuva = unsafe { &buffer.u.yuva };
+        let orig = (yuva.y, yuva.u, yuva.v, yuva.a);
+
+        // SAFETY: `buffer` holds a valid `MODE_YUVA` allocation.
+        verify_that!(
+            unsafe { super::webp_flip_buffer(&mut *buffer) },
+            eq(VP8StatusCode::Vp8StatusOk)
+        )?;
+        // SAFETY: `MODE_YUVA` selects `yuva` and `orig` planes have sizes >= `(rows - 1) * stride`.
+        unsafe {
+            let yuva = &buffer.u.yuva;
+            verify_that!(
+                (yuva.y_stride, yuva.u_stride, yuva.v_stride, yuva.a_stride),
+                eq((-10, -5, -5, -10))
+            )?;
+            verify_that!(
+                (yuva.y, yuva.u, yuva.v, yuva.a),
+                eq((orig.0.add(4 * 10), orig.1.add(2 * 5), orig.2.add(2 * 5), orig.3.add(4 * 10)))
+            )?;
+        }
+        // SAFETY: `buffer` holds a valid flipped `MODE_YUVA` allocation.
+        verify_that!(
+            unsafe { super::webp_flip_buffer(&mut *buffer) },
+            eq(VP8StatusCode::Vp8StatusOk)
+        )?;
+        // SAFETY: `MODE_YUVA` selects `yuva`.
+        let yuva = unsafe { &buffer.u.yuva };
+        verify_that!((yuva.y_stride, (yuva.y, yuva.u, yuva.v, yuva.a)), eq((10, orig)))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_free_dec_buffer_null_and_external() -> Result<()> {
+        // SAFETY: Null pointers are handled as a no-op by `WebPFreeDecBuffer`.
+        unsafe { WebPFreeDecBuffer(ptr::null_mut()) };
+        let mut buffer = BufferGuard::new();
+        let mut external = 0u8;
+        buffer.is_external_memory = 1;
+        buffer.private_memory = &raw mut external;
+        // SAFETY: `buffer` is valid and `is_external_memory > 0`, so `private_memory` is not freed.
+        unsafe { WebPFreeDecBuffer(&mut *buffer) };
+        verify_that!(buffer.private_memory.is_null(), eq(true))?;
         Ok(())
     }
 }

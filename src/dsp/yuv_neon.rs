@@ -43,7 +43,7 @@ unsafe fn convert_rgb_to_y_impl_neon(r: uint8x8_t, g: uint8x8_t, b: uint8x8_t) -
 }
 
 #[cfg(target_feature = "neon")]
-unsafe extern "C" fn convert_rgb_to_y_neon(
+unsafe fn convert_rgb_to_y_neon(
     mut rgb: *const u8, /* WEBP_RESTRICT */
     mut y: *mut u8,     /* WEBP_RESTRICT */
     width: c_int,
@@ -83,7 +83,7 @@ unsafe extern "C" fn convert_rgb_to_y_neon(
 }
 
 #[cfg(target_feature = "neon")]
-unsafe extern "C" fn convert_bgr_to_y_neon(
+unsafe fn convert_bgr_to_y_neon(
     mut bgr: *const u8, /* WEBP_RESTRICT */
     mut y: *mut u8,     /* WEBP_RESTRICT */
     width: c_int,
@@ -123,7 +123,7 @@ unsafe extern "C" fn convert_bgr_to_y_neon(
 }
 
 #[cfg(target_feature = "neon")]
-unsafe extern "C" fn convert_argb_to_y_neon(
+unsafe fn convert_argb_to_y_neon(
     mut argb: *const u32, /* WEBP_RESTRICT */
     mut y: *mut u8,       /* WEBP_RESTRICT */
     width: c_int,
@@ -237,7 +237,7 @@ unsafe fn convert_rgb_to_uv(
 }
 
 #[cfg(target_feature = "neon")]
-unsafe extern "C" fn convert_rgba32_to_uv_neon(
+unsafe fn convert_rgba32_to_uv_neon(
     mut rgb: *const u16, /* WEBP_RESTRICT */
     mut u: *mut u8,      /* WEBP_RESTRICT */
     mut v: *mut u8,      /* WEBP_RESTRICT */
@@ -268,7 +268,7 @@ unsafe extern "C" fn convert_rgba32_to_uv_neon(
 }
 
 #[cfg(target_feature = "neon")]
-unsafe extern "C" fn convert_argb_to_uv_neon(
+unsafe fn convert_argb_to_uv_neon(
     mut argb: *const u32, /* WEBP_RESTRICT */
     mut u: *mut u8,       /* WEBP_RESTRICT */
     mut v: *mut u8,       /* WEBP_RESTRICT */

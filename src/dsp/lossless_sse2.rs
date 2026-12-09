@@ -16,10 +16,11 @@ use crate::dsp::{
     vp8l_convert_bgra_to_rgb565_rust, vp8l_convert_bgra_to_rgb_rust,
     vp8l_convert_bgra_to_rgba4444_rust, vp8l_convert_bgra_to_rgba_rust,
     vp8l_transform_color_inverse_rust, VP8LAddGreenToBlueAndRed, VP8LAddGreenToBlueAndRed_SSE,
-    VP8LConvertBGRAToBGR, VP8LConvertBGRAToRGB, VP8LConvertBGRAToRGB565, VP8LConvertBGRAToRGBA,
-    VP8LConvertBGRAToRGBA4444, VP8LConvertBGRAToRGBA_SSE, VP8LConvertBGRAToRGB_SSE,
-    VP8LMultipliers, VP8LPredictors, VP8LPredictorsAdd, VP8LPredictorsAdd_C, VP8LPredictorsAdd_SSE,
-    VP8LTransformColorInverse, VP8LTransformColorInverse_SSE,
+    VP8LConvertBGRAToBGR, VP8LConvertBGRAToBGR_SSE, VP8LConvertBGRAToRGB, VP8LConvertBGRAToRGB565,
+    VP8LConvertBGRAToRGBA, VP8LConvertBGRAToRGBA4444, VP8LConvertBGRAToRGBA_SSE,
+    VP8LConvertBGRAToRGB_SSE, VP8LMultipliers, VP8LPredictors, VP8LPredictorsAdd,
+    VP8LPredictorsAdd_C, VP8LPredictorsAdd_SSE, VP8LTransformColorInverse,
+    VP8LTransformColorInverse_SSE,
 };
 use crate::generate_predictor_add;
 use crate::webp::format_constants::ARGB_BLACK;
@@ -620,61 +621,55 @@ unsafe fn transform_color_inverse_sse2(
 
 #[cfg(target_feature = "sse2")]
 unsafe fn convert_bgra_to_rgb_sse2(
-    src: *const u32, // WEBP_RESTRICT
+    mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
-    dst: *mut u8, // WEBP_RESTRICT
+    mut dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
-        let mut in_ = src as *const __m128i;
-        let mut out = dst as *mut __m128i;
-
-        for _ in 0..(num_pixels / 32) {
+        while num_pixels >= 32 {
             // Load the BGRA buffers.
-            let mut in0 = _mm_loadu_si128(in_.offset(0));
-            let mut in1 = _mm_loadu_si128(in_.offset(1));
-            let mut in2 = _mm_loadu_si128(in_.offset(2));
-            let mut in3 = _mm_loadu_si128(in_.offset(3));
-            let mut in4 = _mm_loadu_si128(in_.offset(4));
-            let mut in5 = _mm_loadu_si128(in_.offset(5));
-            let mut in6 = _mm_loadu_si128(in_.offset(6));
-            let mut in7 = _mm_loadu_si128(in_.offset(7));
-            vp8l_32b_to_planar_sse2(&mut in0, &mut in1, &mut in2, &mut in3);
-            vp8l_32b_to_planar_sse2(&mut in4, &mut in5, &mut in6, &mut in7);
+            let in0 = _mm_loadu_si128(src.add(0) as *const __m128i);
+            let in1 = _mm_loadu_si128(src.add(4) as *const __m128i);
+            let in2 = _mm_loadu_si128(src.add(8) as *const __m128i);
+            let in3 = _mm_loadu_si128(src.add(12) as *const __m128i);
+            let in4 = _mm_loadu_si128(src.add(16) as *const __m128i);
+            let in5 = _mm_loadu_si128(src.add(20) as *const __m128i);
+            let in6 = _mm_loadu_si128(src.add(24) as *const __m128i);
+            let in7 = _mm_loadu_si128(src.add(28) as *const __m128i);
+            let [_, in1, in2, in3] = vp8l_32b_to_planar_sse2([in0, in1, in2, in3]);
+            let [_, in5, in6, in7] = vp8l_32b_to_planar_sse2([in4, in5, in6, in7]);
             // At this points, in1/in5 contains red only, in2/in6 green only ...
             // Pack the colors in 24b RGB.
-            vp8_planar_to24b_sse2(&mut in1, &mut in5, &mut in2, &mut in6, &mut in3, &mut in7);
-            _mm_storeu_si128(out.offset(0), in1);
-            _mm_storeu_si128(out.offset(1), in5);
-            _mm_storeu_si128(out.offset(2), in2);
-            _mm_storeu_si128(out.offset(3), in6);
-            _mm_storeu_si128(out.offset(4), in3);
-            _mm_storeu_si128(out.offset(5), in7);
-            in_ = in_.offset(8);
-            out = out.offset(6);
+            let [out0, out1, out2, out3, out4, out5] =
+                vp8_planar_to24b_sse2([in1, in5, in2, in6, in3, in7]);
+            _mm_storeu_si128(dst.add(0) as *mut __m128i, out0);
+            _mm_storeu_si128(dst.add(16) as *mut __m128i, out1);
+            _mm_storeu_si128(dst.add(32) as *mut __m128i, out2);
+            _mm_storeu_si128(dst.add(48) as *mut __m128i, out3);
+            _mm_storeu_si128(dst.add(64) as *mut __m128i, out4);
+            _mm_storeu_si128(dst.add(80) as *mut __m128i, out5);
+            src = src.add(32);
+            dst = dst.add(96);
+            num_pixels -= 32;
         }
-        num_pixels %= 32;
         // left-overs
         if num_pixels > 0 {
-            vp8l_convert_bgra_to_rgb_rust(in_ as *const u32, num_pixels, out as *mut u8);
+            vp8l_convert_bgra_to_rgb_rust(src, num_pixels, dst);
         }
     }
 }
 
 #[cfg(target_feature = "sse2")]
 unsafe fn convert_bgra_to_rgba_sse2(
-    src: *const u32, // WEBP_RESTRICT
+    mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
-    dst: *mut u8, // WEBP_RESTRICT
+    mut dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
         let red_blue_mask = _mm_set1_epi32(0x00ff00ff);
-        let mut in_ = src as *const __m128i;
-        let mut out = dst as *mut __m128i;
-        for _ in 0..(num_pixels / 8) {
-            let a1 = _mm_loadu_si128(in_);
-            in_ = in_.offset(1);
-            let a2 = _mm_loadu_si128(in_);
-            in_ = in_.offset(1);
+        while num_pixels >= 8 {
+            let a1 = _mm_loadu_si128(src.add(0) as *const __m128i);
+            let a2 = _mm_loadu_si128(src.add(4) as *const __m128i);
             let b1 = _mm_and_si128(a1, red_blue_mask); // R 0 B 0
             let b2 = _mm_and_si128(a2, red_blue_mask); // R 0 B 0
             let c1 = _mm_andnot_si128(red_blue_mask, a1); // 0 G 0 A
@@ -685,35 +680,31 @@ unsafe fn convert_bgra_to_rgba_sse2(
             let e2 = _mm_shufflehi_epi16(d2, _MM_SHUFFLE(2, 3, 0, 1));
             let f1 = _mm_or_si128(e1, c1);
             let f2 = _mm_or_si128(e2, c2);
-            _mm_storeu_si128(out, f1);
-            out = out.offset(1);
-            _mm_storeu_si128(out, f2);
-            out = out.offset(1);
+            _mm_storeu_si128(dst.add(0) as *mut __m128i, f1);
+            _mm_storeu_si128(dst.add(16) as *mut __m128i, f2);
+            src = src.add(8);
+            dst = dst.add(32);
+            num_pixels -= 8;
         }
-        num_pixels %= 8;
         // left-overs
         if num_pixels > 0 {
-            vp8l_convert_bgra_to_rgba_rust(in_ as *const u32, num_pixels, out as *mut u8);
+            vp8l_convert_bgra_to_rgba_rust(src, num_pixels, dst);
         }
     }
 }
 
 #[cfg(target_feature = "sse2")]
 unsafe fn convert_bgra_to_rgba4444_sse2(
-    src: *const u32, // WEBP_RESTRICT
+    mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
-    dst: *mut u8, // WEBP_RESTRICT
+    mut dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
         let mask_0x0f = _mm_set1_epi8(0x0f);
         let mask_0xf0 = _mm_set1_epi8(0xf0u8 as i8);
-        let mut in_ = src as *const __m128i;
-        let mut out = dst as *mut __m128i;
-        for _ in 0..(num_pixels / 8) {
-            let bgra0 = _mm_loadu_si128(in_); // bgra0|bgra1|bgra2|bgra3
-            in_ = in_.offset(1);
-            let bgra4 = _mm_loadu_si128(in_); // bgra4|bgra5|bgra6|bgra7
-            in_ = in_.offset(1);
+        while num_pixels >= 8 {
+            let bgra0 = _mm_loadu_si128(src.add(0) as *const __m128i); // bgra0|bgra1|bgra2|bgra3
+            let bgra4 = _mm_loadu_si128(src.add(4) as *const __m128i); // bgra4|bgra5|bgra6|bgra7
             let v0l = _mm_unpacklo_epi8(bgra0, bgra4); // b0b4g0g4r0r4a0a4...
             let v0h = _mm_unpackhi_epi8(bgra0, bgra4); // b2b6g2g6r2r6a2a6...
             let v1l = _mm_unpacklo_epi8(v0l, v0h); // b0b2b4b6g0g2g4g6...
@@ -734,34 +725,31 @@ unsafe fn convert_bgra_to_rgba4444_sse2(
                 _mm_unpacklo_epi8(rgba0, rgba1) // rgba0...rgba7
             };
 
-            _mm_storeu_si128(out, rgba);
-            out = out.offset(1);
+            _mm_storeu_si128(dst as *mut __m128i, rgba);
+            src = src.add(8);
+            dst = dst.add(16);
+            num_pixels -= 8;
         }
-        num_pixels %= 8;
         // left-overs
         if num_pixels > 0 {
-            vp8l_convert_bgra_to_rgba4444_rust(in_ as *const u32, num_pixels, out as *mut u8);
+            vp8l_convert_bgra_to_rgba4444_rust(src, num_pixels, dst);
         }
     }
 }
 
 #[cfg(target_feature = "sse2")]
 unsafe fn convert_bgra_to_rgb565_sse2(
-    src: *const u32, // WEBP_RESTRICT
+    mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
-    dst: *mut u8, // WEBP_RESTRICT
+    mut dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
         let mask_0xe0 = _mm_set1_epi8(0xe0u8 as i8);
         let mask_0xf8 = _mm_set1_epi8(0xf8u8 as i8);
         let mask_0x07 = _mm_set1_epi8(0x07);
-        let mut in_ = src as *const __m128i;
-        let mut out = dst as *mut __m128i;
-        for _ in 0..(num_pixels / 8) {
-            let bgra0 = _mm_loadu_si128(in_); // bgra0|bgra1|bgra2|bgra3
-            in_ = in_.offset(1);
-            let bgra4 = _mm_loadu_si128(in_); // bgra4|bgra5|bgra6|bgra7
-            in_ = in_.offset(1);
+        while num_pixels >= 8 {
+            let bgra0 = _mm_loadu_si128(src.add(0) as *const __m128i); // bgra0|bgra1|bgra2|bgra3
+            let bgra4 = _mm_loadu_si128(src.add(4) as *const __m128i); // bgra4|bgra5|bgra6|bgra7
             let v0l = _mm_unpacklo_epi8(bgra0, bgra4); // b0b4g0g4r0r4a0a4...
             let v0h = _mm_unpackhi_epi8(bgra0, bgra4); // b2b6g2g6r2r6a2a6...
             let v1l = _mm_unpacklo_epi8(v0l, v0h); // b0b2b4b6g0g2g4g6...
@@ -786,22 +774,23 @@ unsafe fn convert_bgra_to_rgb565_sse2(
                 _mm_unpacklo_epi8(rg1, gb1) // bgrb0...bgrb7
             };
 
-            _mm_storeu_si128(out, rgba);
-            out = out.offset(1);
+            _mm_storeu_si128(dst as *mut __m128i, rgba);
+            src = src.add(8);
+            dst = dst.add(16);
+            num_pixels -= 8;
         }
-        num_pixels %= 8;
         // left-overs
         if num_pixels > 0 {
-            vp8l_convert_bgra_to_rgb565_rust(in_ as *const u32, num_pixels, out as *mut u8);
+            vp8l_convert_bgra_to_rgb565_rust(src, num_pixels, dst);
         }
     }
 }
 
 #[cfg(target_feature = "sse2")]
 unsafe fn convert_bgra_to_bgr_sse2(
-    src: *const u32, // WEBP_RESTRICT
-    num_pixels: c_int,
-    dst: *mut u8, // WEBP_RESTRICT
+    mut src: *const u32, // WEBP_RESTRICT
+    mut num_pixels: c_int,
+    mut dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
         let mask_l = _mm_set_epi32(0, 0x00ffffff, 0, 0x00ffffff);
@@ -809,11 +798,9 @@ unsafe fn convert_bgra_to_bgr_sse2(
         let num_chunks =
             if num_pixels * 3 >= 26 { ((num_pixels * 3 - 26) / 24 + 1) as usize } else { 0 };
         // the last storel_epi64 below writes 8 bytes starting at offset 18
-        for chunk in 0..num_chunks {
-            let in_ = (src.add(chunk * 8)) as *const __m128i;
-            let dst_ptr = dst.add(chunk * 24);
-            let bgra0 = _mm_loadu_si128(in_); // bgra0|bgra1|bgra2|bgra3
-            let bgra4 = _mm_loadu_si128(in_.offset(1)); // bgra4|bgra5|bgra6|bgra7
+        for _ in 0..num_chunks {
+            let bgra0 = _mm_loadu_si128(src.add(0) as *const __m128i); // bgra0|bgra1|bgra2|bgra3
+            let bgra4 = _mm_loadu_si128(src.add(4) as *const __m128i); // bgra4|bgra5|bgra6|bgra7
             let a0l = _mm_and_si128(bgra0, mask_l); // bgr0|0|bgr0|0
             let a4l = _mm_and_si128(bgra4, mask_l); // bgr0|0|bgr0|0
             let a0h = _mm_and_si128(bgra0, mask_h); // 0|bgr0|0|bgr0
@@ -824,20 +811,17 @@ unsafe fn convert_bgra_to_bgr_sse2(
             let c4 = _mm_or_si128(a4l, b4h); // rgbrgb00|rgbrgb00
             let c2 = _mm_srli_si128(c0, 8);
             let c6 = _mm_srli_si128(c4, 8);
-            _mm_storel_epi64(dst_ptr.offset(0) as *mut __m128i, c0);
-            _mm_storel_epi64(dst_ptr.offset(6) as *mut __m128i, c2);
-            _mm_storel_epi64(dst_ptr.offset(12) as *mut __m128i, c4);
-            _mm_storel_epi64(dst_ptr.offset(18) as *mut __m128i, c6);
+            _mm_storel_epi64(dst.add(0) as *mut __m128i, c0);
+            _mm_storel_epi64(dst.add(6) as *mut __m128i, c2);
+            _mm_storel_epi64(dst.add(12) as *mut __m128i, c4);
+            _mm_storel_epi64(dst.add(18) as *mut __m128i, c6);
+            src = src.add(8);
+            dst = dst.add(24);
+            num_pixels -= 8;
         }
-        let processed_pixels = (num_chunks * 8) as c_int;
-        let remaining_pixels = num_pixels - processed_pixels;
         // left-overs
-        if remaining_pixels > 0 {
-            vp8l_convert_bgra_to_bgr_rust(
-                src.add(num_chunks * 8),
-                remaining_pixels,
-                dst.add(num_chunks * 24),
-            );
+        if num_pixels > 0 {
+            vp8l_convert_bgra_to_bgr_rust(src, num_pixels, dst);
         }
     }
 }
@@ -899,6 +883,7 @@ pub unsafe fn VP8LDspInitSSE2() {
 
         VP8LConvertBGRAToRGB_SSE = Some(convert_bgra_to_rgb_sse2);
         VP8LConvertBGRAToRGBA_SSE = Some(convert_bgra_to_rgba_sse2);
+        VP8LConvertBGRAToBGR_SSE = Some(convert_bgra_to_bgr_sse2);
     }
 }
 

@@ -304,26 +304,31 @@ pub unsafe fn vp8_get_bit(br: *mut VP8BitReader, prob: c_int, label: *const c_ch
     }
     {
         let pos = unsafe { (*br).bits };
-        let split = (range * prob as RangeT) >> 8;
-        let value = (unsafe { (*br).value } >> pos) as RangeT;
+        debug_assert!((0..BitT::BITS as c_int).contains(&pos));
+        let split = range.wrapping_mul(prob as RangeT) >> 8;
+        let value = unsafe { (*br).value }.wrapping_shr(pos as u32) as RangeT;
         let bit = value > split;
         if bit {
-            range -= split;
+            range = range.wrapping_sub(split);
             unsafe {
-                (*br).value -= (split as BitT + 1) << pos;
+                (*br).value = (*br)
+                    .value
+                    .wrapping_sub(((split as BitT).wrapping_add(1)).wrapping_shl(pos as u32));
             }
         } else {
-            range = split + 1;
+            range = split.wrapping_add(1);
         }
         {
-            let shift = 7 ^ BitsLog2Floor(range);
-            range <<= shift;
+            // range >= 1 here, so | 1 doesn't change the result; it lets LLVM skip the zero check
+            // on leading_zeros.
+            let shift = 7 ^ BitsLog2Floor(range | 1);
+            range = range.wrapping_shl(shift as u32);
             unsafe {
-                (*br).bits -= shift;
+                (*br).bits = (*br).bits.wrapping_sub(shift);
             }
         }
         unsafe {
-            (*br).range = range - 1;
+            (*br).range = range.wrapping_sub(1);
         }
         bit_trace(br, label);
         bit as c_int
@@ -340,16 +345,19 @@ pub fn vp8_get_signed(br: *mut VP8BitReader, v: c_int, label: *const c_char) -> 
     }
     {
         let pos = unsafe { (*br).bits };
+        debug_assert!((0..BitT::BITS as c_int).contains(&pos));
         let split = unsafe { (*br).range } >> 1;
-        let value = (unsafe { (*br).value } >> pos) as RangeT;
-        let mask = (split as i32 - value as i32) >> 31; // -1 or 0
+        let value = unsafe { (*br).value }.wrapping_shr(pos as u32) as RangeT;
+        let mask = (split as i32).wrapping_sub(value as i32) >> 31; // -1 or 0
         let umask = mask.cast_unsigned();
         unsafe {
-            (*br).bits -= 1;
+            (*br).bits = (*br).bits.wrapping_sub(1);
             // Doing -1 on u32, this is expected to wrap.
             (*br).range = (*br).range.wrapping_add(umask as RangeT);
             (*br).range |= 1;
-            (*br).value -= (((split + 1) & umask) as BitT) << pos;
+            (*br).value = (*br)
+                .value
+                .wrapping_sub(((split.wrapping_add(1) & umask) as BitT).wrapping_shl(pos as u32));
         }
         bit_trace(br, label);
         return (v ^ mask).wrapping_sub(mask);
@@ -416,7 +424,9 @@ pub fn vp8_bit_reader_set_buffer(br: *mut VP8BitReader, start: *const u8, size: 
 }
 
 /// Initialize the bit reader and the boolean decoder.
-pub unsafe fn vp8_init_bit_reader(br: *mut VP8BitReader, start: *const u8, size: size_t) {
+/// Returns 0 in case of error.
+#[must_use]
+pub unsafe fn vp8_init_bit_reader(br: *mut VP8BitReader, start: *const u8, size: size_t) -> c_int {
     debug_assert!(!br.is_null());
     debug_assert!(!start.is_null());
     debug_assert!(size < (1 << 31)); // limit ensured by format and upstream checks
@@ -428,6 +438,14 @@ pub unsafe fn vp8_init_bit_reader(br: *mut VP8BitReader, start: *const u8, size:
     }
     vp8_bit_reader_set_buffer(br, start, size);
     vp8_load_new_bytes(br);
+    // RFC 6386 Section 7.2:
+    // https://datatracker.ietf.org/doc/html/rfc6386#section-7.2
+    // "the condition Value < Range is maintained at all times by the decoder.
+    // In particular, the bits shifted out of value as it is doubled are always
+    // zero."
+    // Here br->range stores Range - 1 (initially 254), so the initial 8-bit
+    // value must be <= br->range (i.e. start[0] != 0xff).
+    unsafe { (((*br).value >> (*br).bits) <= (*br).range as BitT) as c_int }
 }
 
 /// Update internal pointers to displace the byte buffer by the
@@ -449,7 +467,7 @@ const VP8_LOG2_RANGE: [u8; 128] = [
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
 ];
 
-/// range = ((range - 1) << VP8_LOG2_RANGE[range]) + 1
+/// range = ((range + 1) << VP8_LOG2_RANGE[range]) - 1
 const VP8_NEW_RANGE: [u8; 128] = [
     127, 127, 191, 127, 159, 191, 223, 127, 143, 159, 175, 191, 207, 223, 239, 127, 135, 143, 151,
     159, 167, 175, 183, 191, 199, 207, 215, 223, 231, 239, 247, 127, 131, 135, 139, 143, 147, 151,
@@ -581,9 +599,7 @@ pub unsafe extern "C" fn vp8l_init_bit_reader(
 }
 
 /// Sets a new data buffer.
-pub fn vp8l_bit_reader_set_buffer(br: *mut VP8LBitReader, buffer: *const u8, length: size_t) {
-    debug_assert!(!br.is_null());
-    let br = unsafe { &mut *br };
+pub fn vp8l_bit_reader_set_buffer(br: &mut VP8LBitReader, buffer: *const u8, length: size_t) {
     debug_assert!(buffer != ptr::null());
     debug_assert!(length < 0xfffffff8); // can't happen with a RIFF chunk.
     br.buf = buffer;
@@ -594,8 +610,8 @@ pub fn vp8l_bit_reader_set_buffer(br: *mut VP8LBitReader, buffer: *const u8, len
 
 /// Return the prefetched bits, so they can be looked up.
 #[inline(always)]
-pub fn vp8l_prefetch_bits(br: *mut VP8LBitReader) -> u32 {
-    unsafe { ((*br).val >> ((*br).bit_pos & (VP8L_LBITS as c_int - 1)) as Vp8lValT) as u32 }
+pub fn vp8l_prefetch_bits(br: &VP8LBitReader) -> u32 {
+    (br.val >> (br.bit_pos & (VP8L_LBITS as c_int - 1)) as Vp8lValT) as u32
 }
 
 /// Returns true if there was an attempt at reading bit past the end of
@@ -629,10 +645,8 @@ fn vp8l_shift_bytes(br: &mut VP8LBitReader) {
 /// This function does *not* set br->eos, since it's speed-critical.
 /// Use with extreme care!
 #[inline(always)]
-pub fn vp8l_set_bit_pos(br: *mut VP8LBitReader, val: c_int) {
-    unsafe {
-        (*br).bit_pos = val;
-    }
+pub fn vp8l_set_bit_pos(br: &mut VP8LBitReader, val: c_int) {
+    br.bit_pos = val;
 }
 
 /// Advances the read buffer by 4 bytes to make room for reading next 32 bits.
@@ -678,10 +692,30 @@ pub unsafe extern "C" fn vp8l_read_bits(br: *mut VP8LBitReader, n_bits: c_int) -
     }
 }
 
+/// Advances the read buffer by 4 bytes to make room for reading next 32 bits.
+/// The common fast path is inlined; the near-end-of-buffer fallback is handled
+/// by the non-inlined vp8l_do_fill_bit_window.
+///
+/// # Safety
+///
+/// `br` must be a valid, non-null pointer to an initialized `VP8LBitReader`
+/// that is not aliased for the duration of the call, and `br.buf` must be
+/// valid for reads of `br.len` bytes with `br.pos <= br.len`.
 #[inline(always)]
-pub fn vp8l_fill_bit_window(br: *mut VP8LBitReader) {
+pub unsafe fn vp8l_fill_bit_window(br: *mut VP8LBitReader) {
     unsafe {
-        if (*br).bit_pos >= VP8L_WBITS as c_int {
+        let br = &mut *br;
+        if br.bit_pos >= VP8L_WBITS as c_int {
+            if VP8L_USE_FAST_LOAD {
+                if br.pos + size_of::<Vp8lValT>() < br.len {
+                    br.val = (br.val >> VP8L_WBITS)
+                        | ((webp_mem_to_uint32(br.buf.add(br.pos)).to_le() as Vp8lValT)
+                            << (VP8L_LBITS - VP8L_WBITS));
+                    br.bit_pos -= VP8L_WBITS as c_int;
+                    br.pos += VP8L_LOG8_WBITS;
+                    return;
+                }
+            }
             vp8l_do_fill_bit_window(br);
         }
     }
@@ -734,27 +768,24 @@ mod tests {
         };
 
         // aligned
-        unsafe {
-            vp8_init_bit_reader(&mut br, &buf as *const u8, buf.len());
-        }
+        verify_eq!(unsafe { vp8_init_bit_reader(&mut br, &buf as *const u8, buf.len()) }, 1)?;
 
         verify_eq!(br.range, 254)?;
         verify_eq!(br.buf_end, unsafe { (&buf as *const u8).add(buf.len()) })?;
         verify_eq!(br.eof, 0)?;
 
         // unaligned
-        unsafe {
-            vp8_init_bit_reader(&mut br, (&buf as *const u8).add(1), buf.len() - 1);
-        }
+        verify_eq!(
+            unsafe { vp8_init_bit_reader(&mut br, (&buf as *const u8).add(1), buf.len() - 1) },
+            1
+        )?;
 
         verify_eq!(br.range, 254)?;
         verify_eq!(br.buf_end, unsafe { (&buf as *const u8).add(buf.len()) })?;
         verify_eq!(br.eof, 0)?;
 
         // < 4 bytes buffer always ends up with br.buf_max == buf
-        unsafe {
-            vp8_init_bit_reader(&mut br, &buf as *const u8, 3);
-        }
+        verify_eq!(unsafe { vp8_init_bit_reader(&mut br, &buf as *const u8, 3) }, 1)?;
 
         verify_eq!(br.range, 254)?;
         verify_eq!(br.buf_max, &buf as *const u8)?;
@@ -789,9 +820,7 @@ mod tests {
             eof: 0,
         };
 
-        unsafe {
-            vp8_init_bit_reader(&mut br, &buf1 as *const u8, buf1.len());
-        }
+        verify_eq!(unsafe { vp8_init_bit_reader(&mut br, &buf1 as *const u8, buf1.len()) }, 1)?;
 
         verify_eq!(br.range, 254)?;
         verify_eq!(br.buf_end, unsafe { (&buf1 as *const u8).add(buf1.len()) })?;
@@ -837,9 +866,7 @@ mod tests {
         verify_eq!(br.buf_max, ptr::null())?;
         verify_eq!(br.eof, 0)?;
 
-        unsafe {
-            vp8_init_bit_reader(&mut br, &buf as *const u8, 10);
-        }
+        verify_eq!(unsafe { vp8_init_bit_reader(&mut br, &buf as *const u8, 10) }, 1)?;
 
         verify_eq!(br.range, 254)?;
         verify_eq!(br.buf_end, unsafe { (&buf as *const u8).add(10) })?;

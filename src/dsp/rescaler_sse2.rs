@@ -385,7 +385,7 @@ unsafe fn rescaler_export_row_shrink_sse2(wrk: *mut WebPRescaler) {
         let irow = (*wrk).irow;
         let x_out_max = (*wrk).dst_width * (*wrk).num_channels;
         let frow = (*wrk).frow;
-        let yscale = (*wrk).fy_scale * (-(*wrk).y_accum) as u32;
+        let yscale = (*wrk).fy_scale.wrapping_mul((-(*wrk).y_accum) as u32);
         debug_assert!(!webp_rescaler_output_done(wrk));
         debug_assert!((*wrk).y_accum <= 0);
         debug_assert!((*wrk).y_expand == 0);
@@ -442,8 +442,10 @@ unsafe fn rescaler_export_row_shrink_sse2(wrk: *mut WebPRescaler) {
             }
             while x_out < x_out_max {
                 let frac = mult_fix_floor(*frow.add(x_out as usize), yscale) as c_int;
-                let v =
-                    mult_fix(*irow.add(x_out as usize) - frac as u32, (*wrk).fxy_scale) as c_int;
+                let v = mult_fix(
+                    (*irow.add(x_out as usize)).wrapping_sub(frac as u32),
+                    (*wrk).fxy_scale,
+                ) as c_int;
                 *dst.add(x_out as usize) = if (v > 255) { 255 } else { v as u8 };
                 *irow.add(x_out as usize) = frac as u32; // new fractional start
                 x_out += 1;
@@ -530,6 +532,7 @@ mod tests {
             let rescaler = WebPRescaler {
                 x_expand,
                 y_expand,
+                use_64bit: 0,
                 num_channels,
                 fx_scale: 0,
                 fy_scale: 0,
@@ -549,6 +552,7 @@ mod tests {
                 dst_stride,
                 irow: work_buf.as_mut_ptr(),
                 frow: unsafe { work_buf.as_mut_ptr().add((dst_width * num_channels) as usize) },
+                irow64: std::ptr::null_mut(),
             };
 
             Self { rescaler, dst_buf, work_buf }
@@ -720,6 +724,37 @@ mod tests {
         // Captured values (all 255 due to wrapping/saturation in this specific scenario)
         let expected_dst = [255; 16];
         verify_eq!(dst, &expected_dst[..])?;
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_rescaler_export_row_shrink_sse2_scalar_tail_wrapping() -> Result<()> {
+        let src_width = 10;
+        let dst_width = 5;
+        let num_channels = 4;
+        let mut tr = TestRescaler::new(src_width, 1, dst_width, 1, num_channels, 0, 0);
+        let rescaler = &mut tr.rescaler;
+
+        rescaler.y_expand = 0;
+        rescaler.y_accum = -3;
+        rescaler.fy_scale = webp_rescaler_frac(1, 4);
+        rescaler.fxy_scale = webp_rescaler_frac(1, 8);
+
+        let len = (dst_width * num_channels) as usize;
+        let frow_slice = unsafe { std::slice::from_raw_parts_mut(rescaler.frow, len) };
+        let irow_slice = unsafe { std::slice::from_raw_parts_mut(rescaler.irow, len) };
+        frow_slice.fill(1000);
+        irow_slice.fill(200);
+
+        unsafe {
+            rescaler_export_row_shrink_sse2(rescaler);
+        }
+
+        let dst = unsafe { std::slice::from_raw_parts(rescaler.dst, len) };
+        verify_eq!(dst, &[255; 20][..])?;
+        let irow = unsafe { std::slice::from_raw_parts(rescaler.irow, len) };
+        verify_eq!(irow, &[750; 20][..])?;
 
         Ok(())
     }

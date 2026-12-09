@@ -37,7 +37,7 @@ unsafe fn collect_histogram_sse41(
     pred: *const u8, // WEBP_RESTRICT
     start_block: c_int,
     end_block: c_int,
-    histo: *mut VP8Histogram, // WEBP_RESTRICT
+    histo: &mut VP8Histogram, // WEBP_RESTRICT
 ) {
     unsafe {
         let max_coeff_thresh = _mm_set1_epi16(MAX_COEFF_THRESH as i16);
@@ -94,7 +94,7 @@ unsafe fn t_transform_sse41(in_a: *const u8, in_b: *const u8, w: *const u16) -> 
         let mut sum = [0i32; 4];
 
         // Load and combine inputs.
-        let (mut tmp_0, mut tmp_1, mut tmp_2, mut tmp_3) = {
+        let (tmp_0, tmp_1, tmp_2, tmp_3) = {
             let in_a_0 = _mm_loadu_si128(in_a.add(BPS as usize * 0) as *const __m128i);
             let in_a_1 = _mm_loadu_si128(in_a.add(BPS as usize * 1) as *const __m128i);
             let in_a_2 = _mm_loadu_si128(in_a.add(BPS as usize * 2) as *const __m128i);
@@ -127,7 +127,7 @@ unsafe fn t_transform_sse41(in_a: *const u8, in_b: *const u8, w: *const u16) -> 
 
         // Vertical pass first to avoid a transpose (vertical and horizontal passes
         // are commutative because w/kWeightY is symmetric) and subsequent transpose.
-        {
+        let [tmp_0, tmp_1, tmp_2, tmp_3] = {
             // Calculate a and b (two 4x4 at once).
             let a0 = _mm_add_epi16(tmp_0, tmp_2);
             let a1 = _mm_add_epi16(tmp_1, tmp_3);
@@ -143,10 +143,8 @@ unsafe fn t_transform_sse41(in_a: *const u8, in_b: *const u8, w: *const u16) -> 
             // a30 a31 a32 a33   b30 b31 b32 b33
 
             // Transpose the two 4x4.
-            vp8_transpose_2_4x4_16b(
-                &b0, &b1, &b2, &b3, &mut tmp_0, &mut tmp_1, &mut tmp_2, &mut tmp_3,
-            );
-        }
+            vp8_transpose_2_4x4_16b([b0, b1, b2, b3])
+        };
 
         // Horizontal pass and difference of weighted sums.
         {

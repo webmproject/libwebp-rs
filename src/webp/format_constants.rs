@@ -62,6 +62,13 @@ pub const NUM_LENGTH_CODES: c_int = 24;
 pub const NUM_DISTANCE_CODES: size_t = 40;
 pub const CODE_LENGTH_CODES: size_t = 19;
 
+pub const MAX_LENGTH_BITS: c_int = 12;
+pub const LZ77_WINDOW_SIZE_BITS: c_int = 20;
+/// We want the max value to be attainable and stored in MAX_LENGTH_BITS bits.
+pub const MAX_LENGTH: usize = (1 << MAX_LENGTH_BITS) - 1;
+/// 1M window (4M bytes) minus 120 special codes for short distances.
+pub const LZ77_WINDOW_SIZE: c_int = (1 << LZ77_WINDOW_SIZE_BITS) - 120;
+
 /// Minimum number of Huffman bits.
 pub const MIN_HUFFMAN_BITS: c_int = 2;
 pub const NUM_HUFFMAN_BITS: c_int = 3;

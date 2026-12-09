@@ -20,8 +20,13 @@ pub enum PaletteSorting {
     /// Methods for Improving the Compression of Color-Indexed Images" by Armando
     /// J. Pinho and Antonio J. R. Neves.
     ModifiedZeng = 2,
-    UnusedPalette = 3,
-    PaletteSortingNum = 4,
+    /// Refines kModifiedZeng, resp. kMinimizeDelta, by local search on the linear
+    /// arrangement cost of the co-occurrence graph. Only useful with a spatial
+    /// predictor: without one, index entropy does not depend on the order.
+    MinLAFromZeng = 3,
+    MinLAFromDelta = 4,
+    UnusedPalette = 5,
+    PaletteSortingNum = 6,
 }
 
 impl TryFrom<u8> for PaletteSorting {
@@ -32,8 +37,10 @@ impl TryFrom<u8> for PaletteSorting {
             0 => Ok(Self::SortedDefault),
             1 => Ok(Self::MinimizeDelta),
             2 => Ok(Self::ModifiedZeng),
-            3 => Ok(Self::UnusedPalette),
-            4 => Ok(Self::PaletteSortingNum),
+            3 => Ok(Self::MinLAFromZeng),
+            4 => Ok(Self::MinLAFromDelta),
+            5 => Ok(Self::UnusedPalette),
+            6 => Ok(Self::PaletteSortingNum),
             _ => Err(&"Invalid value for PaletteSorting"),
         }
     }

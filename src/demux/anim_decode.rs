@@ -77,11 +77,9 @@ pub struct WebPAnimDecoder {
     pub next_frame: c_int,
 }
 
-unsafe fn default_decoder_options(dec_options: *mut WebPAnimDecoderOptions) {
-    unsafe {
-        (*dec_options).color_mode = WebpCspMode::MODE_RGBA;
-        (*dec_options).use_threads = 0;
-    }
+fn default_decoder_options(dec_options: &mut WebPAnimDecoderOptions) {
+    dec_options.color_mode = WebpCspMode::MODE_RGBA;
+    dec_options.use_threads = 0;
 }
 
 /// Should always be called to initialize a fresh WebPAnimDecoderOptions
@@ -90,50 +88,74 @@ unsafe fn default_decoder_options(dec_options: *mut WebPAnimDecoderOptions) {
 /// 'dec_options' object.
 ///
 /// Internal, version-checked, entry point.
+///
+/// # Safety
+///
+/// The caller must ensure that `dec_options` is either null or points to a
+/// properly aligned, live allocation valid for writes of
+/// `size_of::<WebPAnimDecoderOptions>()` bytes with no concurrent accesses or
+/// aliasing references for the duration of this call.
 #[unsafe(export_name = prefix!(WebPAnimDecoderOptionsInitInternal))]
-pub extern "C" fn WebPAnimDecoderOptionsInitInternal(
+pub unsafe extern "C" fn WebPAnimDecoderOptionsInitInternal(
     dec_options: *mut WebPAnimDecoderOptions,
     abi_version: c_int,
 ) -> c_int {
-    webp_anim_decoder_options_init_internal(dec_options, abi_version) as c_int
+    // SAFETY: Caller upholds the same alignment, write-validity, and exclusivity
+    // preconditions on `dec_options` required by `webp_anim_decoder_options_init_internal`.
+    unsafe { webp_anim_decoder_options_init_internal(dec_options, abi_version) as c_int }
 }
 
-pub fn webp_anim_decoder_options_init_internal(
+/// # Safety
+///
+/// The caller must ensure that `dec_options` is either null or points to a
+/// properly aligned, live allocation valid for writes of
+/// `size_of::<WebPAnimDecoderOptions>()` bytes with no concurrent accesses or
+/// aliasing references for the duration of this call.
+pub unsafe fn webp_anim_decoder_options_init_internal(
     dec_options: *mut WebPAnimDecoderOptions,
     abi_version: c_int,
 ) -> bool {
     if dec_options.is_null() || webp_abi_is_incompatible(abi_version, WEBP_DEMUX_ABI_VERSION) {
         return false;
     }
-    unsafe { default_decoder_options(dec_options) };
+    // SAFETY: `dec_options` is non-null (checked above) and, per the `# Safety` contract,
+    // is properly aligned (`align_of::<WebPAnimDecoderOptions>() == 4`), valid for writes
+    // of `size_of::<WebPAnimDecoderOptions>()` bytes, and exclusively accessed (no aliasing
+    // references or concurrent accesses) for this call. Zero-initializing writes valid bit
+    // patterns to all fields (`WebpCspMode::MODE_RGB == 0`, integer `use_threads` and `pad`)
+    // before forming `&mut WebPAnimDecoderOptions`.
+    let dec_options = unsafe {
+        ptr::write_bytes(dec_options, 0, 1);
+        &mut *dec_options
+    };
+    default_decoder_options(dec_options);
     true
 }
 
 #[must_use]
 fn apply_decoder_options(
-    dec_options: *const WebPAnimDecoderOptions,
-    dec: *mut WebPAnimDecoder,
+    dec_options: Option<&WebPAnimDecoderOptions>,
+    dec: &mut WebPAnimDecoder,
 ) -> bool {
-    debug_assert!(!dec_options.is_null());
-
-    let mode = unsafe { (*dec_options).color_mode };
+    let (mode, use_threads) = match dec_options {
+        Some(opts) => (opts.color_mode, opts.use_threads),
+        None => (WebpCspMode::MODE_RGBA, 0),
+    };
     match mode {
-        WebpCspMode::MODE_RGBA | WebpCspMode::MODE_BGRA => unsafe {
-            (*dec).blend_func = blend_pixel_row_non_premult
-        },
-        WebpCspMode::MODE_rgbA | WebpCspMode::MODE_bgrA => unsafe {
-            (*dec).blend_func = blend_pixel_row_premult
-        },
+        WebpCspMode::MODE_RGBA | WebpCspMode::MODE_BGRA => {
+            dec.blend_func = blend_pixel_row_non_premult;
+        }
+        WebpCspMode::MODE_rgbA | WebpCspMode::MODE_bgrA => {
+            dec.blend_func = blend_pixel_row_premult;
+        }
         _ => return false,
     }
-    if unsafe { webp_init_decoder_config(&raw mut (*dec).config) } == 0 {
+    if webp_init_decoder_config(&mut dec.config) == 0 {
         return false;
     }
-    unsafe {
-        (*dec).config.output.colorspace = mode;
-        (*dec).config.output.is_external_memory = 1;
-        (*dec).config.options.use_threads = (*dec_options).use_threads;
-    }
+    dec.config.output.colorspace = mode;
+    dec.config.output.is_external_memory = 1;
+    dec.config.options.use_threads = use_threads;
     // Note: config->output.u.RGBA is set at the time of decoding each frame.
     true
 }
@@ -150,16 +172,39 @@ fn apply_decoder_options(
 ///   parsing error, invalid option or memory error.
 ///
 /// Internal, version-checked, entry point.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `webp_data` is either null or points to a properly aligned, initialized `WebPData`
+///   dereferenceable for `size_of::<WebPData>()` bytes whose `bytes` pointer is valid for
+///   reads of `size` bytes (or `size == 0`) and remains unmutated for the lifetime of the
+///   returned `WebPAnimDecoder` (and for the duration of this call if null is returned).
+/// - `dec_options` is either null or points to a properly aligned, initialized
+///   `WebPAnimDecoderOptions` dereferenceable for `size_of::<WebPAnimDecoderOptions>()`
+///   bytes that is not mutated through any alias for the duration of this call.
 #[unsafe(export_name = prefix!(WebPAnimDecoderNewInternal))]
-pub extern "C" fn WebPAnimDecoderNewInternal(
+pub unsafe extern "C" fn WebPAnimDecoderNewInternal(
     webp_data: *const WebPData,
     dec_options: *const WebPAnimDecoderOptions,
     abi_version: c_int,
 ) -> *mut WebPAnimDecoder {
-    webp_anim_decoder_new_internal(webp_data, dec_options, abi_version)
+    // SAFETY: Caller upholds the identical `webp_data` and `dec_options` preconditions
+    // required by `webp_anim_decoder_new_internal`.
+    unsafe { webp_anim_decoder_new_internal(webp_data, dec_options, abi_version) }
 }
 
-pub fn webp_anim_decoder_new_internal(
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `webp_data` is either null or points to a properly aligned, initialized `WebPData`
+///   dereferenceable for `size_of::<WebPData>()` bytes whose `bytes` pointer is valid for
+///   reads of `size` bytes (or `size == 0`) and remains unmutated for the lifetime of the
+///   returned `WebPAnimDecoder` (and for the duration of this call if null is returned).
+/// - `dec_options` is either null or points to a properly aligned, initialized
+///   `WebPAnimDecoderOptions` dereferenceable for `size_of::<WebPAnimDecoderOptions>()`
+///   bytes that is not mutated through any alias for the duration of this call.
+pub unsafe fn webp_anim_decoder_new_internal(
     webp_data: *const WebPData,
     dec_options: *const WebPAnimDecoderOptions,
     abi_version: c_int,
@@ -184,18 +229,18 @@ pub fn webp_anim_decoder_new_internal(
         return goto_err(dec);
     }
 
-    let mut options = mem::MaybeUninit::<WebPAnimDecoderOptions>::uninit();
-    if !dec_options.is_null() {
-        options.write(unsafe { *dec_options });
-    } else {
-        unsafe { default_decoder_options(options.as_mut_ptr()) };
+    // SAFETY: `dec` is a freshly calloc'd, aligned, non-aliasing `WebPAnimDecoder`;
+    // initialize non-null `blend_func` before forming `&mut WebPAnimDecoder`.
+    let dec = unsafe {
+        ptr::write(&raw mut (*dec).blend_func, blend_pixel_row_non_premult);
+        &mut *dec
     };
-    let options = unsafe { options.assume_init() };
-    if !apply_decoder_options(&raw const options, dec) {
+    // SAFETY: Per the `# Safety` contract, `dec_options` is either null or properly
+    // aligned, initialized, dereferenceable for `size_of::<WebPAnimDecoderOptions>()`
+    // bytes, and not mutated through any alias for the duration of `apply_decoder_options`.
+    if !apply_decoder_options(unsafe { dec_options.as_ref() }, dec) {
         return goto_err(dec);
     }
-
-    let dec = unsafe { dec.as_mut_unchecked() };
     dec.demux = webp_demux(webp_data);
     if dec.demux.is_null() {
         return goto_err(dec);
@@ -314,25 +359,24 @@ fn copy_canvas(src: *const u8, dst: *mut u8, width: u32, height: u32) -> bool {
 
 /// Returns true if the current frame is a key-frame.
 fn is_key_frame(
-    curr: *const WebPIterator,
-    prev: *const WebPIterator,
+    curr: &WebPIterator,
+    prev: Option<&WebPIterator>,
     prev_frame_was_key_frame: bool,
     canvas_width: c_int,
     canvas_height: c_int,
 ) -> bool {
-    if unsafe { (*curr).frame_num } == 1 {
+    if curr.frame_num == 1 {
         true
-    } else if unsafe {
-        ((*curr).has_alpha == 0 || (*curr).blend_method == WebPMuxAnimBlend::WebpMuxNoBlend)
-            && is_full_frame((*curr).width, (*curr).height, canvas_width, canvas_height)
-    } {
+    } else if (curr.has_alpha == 0 || curr.blend_method == WebPMuxAnimBlend::WebpMuxNoBlend)
+        && is_full_frame(curr.width, curr.height, canvas_width, canvas_height)
+    {
         true
+    } else if let Some(prev) = prev {
+        prev.dispose_method == WebPMuxAnimDispose::WebpMuxDisposeBackground
+            && (is_full_frame(prev.width, prev.height, canvas_width, canvas_height)
+                || prev_frame_was_key_frame)
     } else {
-        unsafe {
-            (*prev).dispose_method == WebPMuxAnimDispose::WebpMuxDisposeBackground
-                && (is_full_frame((*prev).width, (*prev).height, canvas_width, canvas_height)
-                    || prev_frame_was_key_frame)
-        }
+        false
     }
 }
 
@@ -473,17 +517,35 @@ fn find_blend_range_at_row(
 /// Returns:
 ///   False if any of the arguments are NULL, or if there is a parsing or
 ///   decoding error, or if there are no more frames. Otherwise, returns true.
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `dec` is either null or points to a live, properly aligned `WebPAnimDecoder`
+///   created by `WebPAnimDecoderNewInternal` with exclusive access (no aliasing
+///   references or concurrent accesses) for the duration of this call.
+/// - `buf_ptr` and `timestamp_ptr` are each either null or properly aligned, valid
+///   for writes, and non-aliasing with `dec` and with each other.
 #[must_use]
 #[unsafe(export_name = prefix!(WebPAnimDecoderGetNext))]
-pub extern "C" fn WebPAnimDecoderGetNext(
+pub unsafe extern "C" fn WebPAnimDecoderGetNext(
     dec: *mut WebPAnimDecoder,
     buf_ptr: *mut *mut u8,
     timestamp_ptr: *mut c_int,
 ) -> c_int {
-    webp_anim_decoder_get_next(dec, buf_ptr, timestamp_ptr) as c_int
+    // SAFETY: Caller upholds the identical `dec`, `buf_ptr`, and `timestamp_ptr`
+    // preconditions required by `webp_anim_decoder_get_next`.
+    unsafe { webp_anim_decoder_get_next(dec, buf_ptr, timestamp_ptr) as c_int }
 }
 
-pub fn webp_anim_decoder_get_next(
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `dec` is either null or points to a live, properly aligned `WebPAnimDecoder`
+///   created by `WebPAnimDecoderNewInternal` with exclusive access (no aliasing
+///   references or concurrent accesses) for the duration of this call.
+/// - `buf_ptr` and `timestamp_ptr` are each either null or properly aligned, valid
+///   for writes, and non-aliasing with `dec` and with each other.
+pub unsafe fn webp_anim_decoder_get_next(
     dec: *mut WebPAnimDecoder,
     buf_ptr: *mut *mut u8,
     timestamp_ptr: *mut c_int,
@@ -504,12 +566,19 @@ pub fn webp_anim_decoder_get_next(
         return false;
     }
     let iter = unsafe { iter.assume_init() };
-    let timestamp = unsafe { (*dec).prev_frame_timestamp } + iter.duration;
+    let timestamp = ((unsafe { (*dec).prev_frame_timestamp } as u32)
+        .wrapping_add(iter.duration as u32)) as c_int;
 
     // Initialize.
     let is_key_frame = is_key_frame(
-        &raw const iter,
-        unsafe { &raw const (*dec).prev_iter },
+        &iter,
+        // SAFETY: `dec` is non-null (checked above) and, per the `# Safety` contract, is
+        // properly aligned and dereferenceable for a live `WebPAnimDecoder` with exclusive
+        // access (no mutable reference or concurrent mutation aliases `(*dec).prev_iter`
+        // during `is_key_frame`). `prev_iter` is always initialized: zero-initialized on
+        // decoder creation/reset and populated from initialized `WebPDemuxGetFrame` output
+        // on prior frames.
+        Some(unsafe { &(*dec).prev_iter }),
         unsafe { (*dec).prev_frame_was_keyframe } != 0,
         width as c_int,
         height as c_int,
@@ -622,7 +691,7 @@ pub fn webp_anim_decoder_get_next(
     unsafe { (*dec).prev_iter = iter };
     unsafe { (*dec).prev_frame_was_keyframe = is_key_frame as c_int };
     if unsafe { !copy_canvas((*dec).curr_frame, (*dec).prev_frame_disposed, width, height) } {
-        return false;
+        return goto_err(iter);
     }
     if unsafe { (*dec).prev_iter.dispose_method == WebPMuxAnimDispose::WebpMuxDisposeBackground } {
         zero_fill_frame_rect(
@@ -760,30 +829,36 @@ mod tests {
 
     #[gtest]
     fn test_default_decoder_options() {
-        let mut options = mem::MaybeUninit::<WebPAnimDecoderOptions>::uninit();
-        unsafe {
-            default_decoder_options(options.as_mut_ptr());
-        };
-        let options = unsafe { options.assume_init() };
+        // SAFETY: All-zeroes is a valid bit pattern for `WebPAnimDecoderOptions`.
+        let mut options =
+            unsafe { mem::MaybeUninit::<WebPAnimDecoderOptions>::zeroed().assume_init() };
+        default_decoder_options(&mut options);
         expect_eq!(options.color_mode, WebpCspMode::MODE_RGBA);
         expect_eq!(options.use_threads, 0);
     }
 
     #[gtest]
     fn test_webp_anim_decoder_options_init_internal() -> Result<()> {
-        let result =
-            webp_anim_decoder_options_init_internal(ptr::null_mut(), WEBP_DEMUX_ABI_VERSION);
+        // SAFETY: Null pointer is explicitly permitted by the `# Safety` contract.
+        let result = unsafe {
+            webp_anim_decoder_options_init_internal(ptr::null_mut(), WEBP_DEMUX_ABI_VERSION)
+        };
         expect_false!(result);
 
         let mut options = mem::MaybeUninit::<WebPAnimDecoderOptions>::uninit();
-        let result = webp_anim_decoder_options_init_internal(
-            options.as_mut_ptr(),
-            WEBP_DEMUX_ABI_VERSION - (1 << 8), // lower major version
-        );
+        // SAFETY: `options` is a properly aligned, exclusively owned stack allocation.
+        let result = unsafe {
+            webp_anim_decoder_options_init_internal(
+                options.as_mut_ptr(),
+                WEBP_DEMUX_ABI_VERSION - (1 << 8), // lower major version
+            )
+        };
         expect_false!(result);
 
-        let result =
-            webp_anim_decoder_options_init_internal(options.as_mut_ptr(), WEBP_DEMUX_ABI_VERSION);
+        // SAFETY: `options` is a properly aligned, exclusively owned stack allocation.
+        let result = unsafe {
+            webp_anim_decoder_options_init_internal(options.as_mut_ptr(), WEBP_DEMUX_ABI_VERSION)
+        };
         verify_true!(result)?;
         let options = unsafe { options.assume_init() };
         expect_eq!(options.color_mode, WebpCspMode::MODE_RGBA);
@@ -812,25 +887,27 @@ mod tests {
     #[gtest]
     fn test_apply_decoder_options() -> Result<()> {
         let mut options = mem::MaybeUninit::<WebPAnimDecoderOptions>::uninit();
-        let result =
-            webp_anim_decoder_options_init_internal(options.as_mut_ptr(), WEBP_DEMUX_ABI_VERSION);
+        // SAFETY: `options` is a properly aligned, exclusively owned stack allocation.
+        let result = unsafe {
+            webp_anim_decoder_options_init_internal(options.as_mut_ptr(), WEBP_DEMUX_ABI_VERSION)
+        };
         verify_true!(result)?;
         let mut options = unsafe { options.assume_init() };
 
         let mut dec = dummy_decoder();
 
         options.color_mode = WebpCspMode::MODE_RGBA;
-        let result = apply_decoder_options(&raw const options, &raw mut dec);
+        let result = apply_decoder_options(Some(&options), &mut dec);
         expect_true!(result);
         expect_eq!(dec.config.output.colorspace, WebpCspMode::MODE_RGBA);
 
         options.use_threads = 1;
-        let result = apply_decoder_options(&raw const options, &raw mut dec);
+        let result = apply_decoder_options(Some(&options), &mut dec);
         expect_true!(result);
         expect_eq!(dec.config.options.use_threads, 1);
 
         options.color_mode = WebpCspMode::MODE_YUV;
-        let result = apply_decoder_options(&raw const options, &raw mut dec);
+        let result = apply_decoder_options(Some(&options), &mut dec);
         expect_false!(result);
         Ok(())
     }
@@ -922,39 +999,53 @@ mod tests {
 
     #[gtest]
     fn test_webp_anim_decoder_new_internal_invalid() -> Result<()> {
-        let dec = webp_anim_decoder_new_internal(ptr::null(), ptr::null(), WEBP_DEMUX_ABI_VERSION);
+        // SAFETY: Null arguments are explicitly permitted by the `# Safety` contract.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(ptr::null(), ptr::null(), WEBP_DEMUX_ABI_VERSION)
+        };
         expect_true!(dec.is_null());
 
         let webp_data = WebPData { bytes: WEBP_1X1_LL.as_ptr(), size: WEBP_1X1_LL.len() };
 
-        let dec = webp_anim_decoder_new_internal(
-            &raw const webp_data,
-            ptr::null(),
-            WEBP_DEMUX_ABI_VERSION - (1 << 8),
-        );
+        // SAFETY: `webp_data` is valid and `dec_options` is null.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(
+                &raw const webp_data,
+                ptr::null(),
+                WEBP_DEMUX_ABI_VERSION - (1 << 8),
+            )
+        };
         expect_true!(dec.is_null());
 
         let invalid_bytes = [0u8; 32];
         let invalid_webp_data =
             WebPData { bytes: invalid_bytes.as_ptr(), size: invalid_bytes.len() };
-        let dec = webp_anim_decoder_new_internal(
-            &raw const invalid_webp_data,
-            ptr::null(),
-            WEBP_DEMUX_ABI_VERSION,
-        );
+        // SAFETY: `invalid_webp_data` points to `invalid_bytes` and `dec_options` is null.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(
+                &raw const invalid_webp_data,
+                ptr::null(),
+                WEBP_DEMUX_ABI_VERSION,
+            )
+        };
         expect_true!(dec.is_null());
 
         let mut options = mem::MaybeUninit::<WebPAnimDecoderOptions>::uninit();
-        let result =
-            webp_anim_decoder_options_init_internal(options.as_mut_ptr(), WEBP_DEMUX_ABI_VERSION);
+        // SAFETY: `options` is a properly aligned, exclusively owned stack allocation.
+        let result = unsafe {
+            webp_anim_decoder_options_init_internal(options.as_mut_ptr(), WEBP_DEMUX_ABI_VERSION)
+        };
         verify_that!(result, eq(true))?;
         let mut options = unsafe { options.assume_init() };
         options.color_mode = WebpCspMode::MODE_YUV;
-        let dec = webp_anim_decoder_new_internal(
-            &raw const webp_data,
-            &raw const options,
-            WEBP_DEMUX_ABI_VERSION,
-        );
+        // SAFETY: `webp_data` and `options` are initialized and valid for this call.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(
+                &raw const webp_data,
+                &raw const options,
+                WEBP_DEMUX_ABI_VERSION,
+            )
+        };
         expect_true!(dec.is_null());
         Ok(())
     }
@@ -963,11 +1054,14 @@ mod tests {
     fn test_webp_anim_decoder_new_internal_valid() -> Result<()> {
         let webp_data = WebPData { bytes: WEBP_1X1_LL.as_ptr(), size: WEBP_1X1_LL.len() };
 
-        let dec = webp_anim_decoder_new_internal(
-            &raw const webp_data,
-            ptr::null(),
-            WEBP_DEMUX_ABI_VERSION,
-        );
+        // SAFETY: `webp_data` is backed by static `WEBP_1X1_LL` and `dec_options` is null.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(
+                &raw const webp_data,
+                ptr::null(),
+                WEBP_DEMUX_ABI_VERSION,
+            )
+        };
         verify_true!(!dec.is_null())?;
 
         let dec_ref = unsafe { &*dec };
@@ -984,11 +1078,14 @@ mod tests {
     fn test_webp_anim_decoder_reset() -> Result<()> {
         let webp_data = WebPData { bytes: WEBP_1X1_LL.as_ptr(), size: WEBP_1X1_LL.len() };
 
-        let dec = webp_anim_decoder_new_internal(
-            &raw const webp_data,
-            ptr::null(),
-            WEBP_DEMUX_ABI_VERSION,
-        );
+        // SAFETY: `webp_data` is backed by static `WEBP_1X1_LL` and `dec_options` is null.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(
+                &raw const webp_data,
+                ptr::null(),
+                WEBP_DEMUX_ABI_VERSION,
+            )
+        };
         verify_true!(!dec.is_null())?;
 
         unsafe {
@@ -1119,7 +1216,7 @@ mod tests {
         let mut curr: WebPIterator = unsafe { std::mem::zeroed() };
         curr.frame_num = 1;
         let prev: WebPIterator = unsafe { std::mem::zeroed() };
-        expect_true!(is_key_frame(&curr, &prev, false, canvas_width, canvas_height));
+        expect_true!(is_key_frame(&curr, Some(&prev), false, canvas_width, canvas_height));
 
         // Case 2: curr.frame_num > 1, !curr.has_alpha, is_full_frame
         let mut curr: WebPIterator = unsafe { std::mem::zeroed() };
@@ -1128,7 +1225,7 @@ mod tests {
         curr.width = canvas_width;
         curr.height = canvas_height;
         let prev: WebPIterator = unsafe { std::mem::zeroed() };
-        expect_true!(is_key_frame(&curr, &prev, false, canvas_width, canvas_height));
+        expect_true!(is_key_frame(&curr, Some(&prev), false, canvas_width, canvas_height));
 
         // Case 3: curr.frame_num > 1, curr.blend_method == WebpMuxNoBlend, is_full_frame
         let mut curr: WebPIterator = unsafe { std::mem::zeroed() };
@@ -1138,7 +1235,7 @@ mod tests {
         curr.width = canvas_width;
         curr.height = canvas_height;
         let prev: WebPIterator = unsafe { std::mem::zeroed() };
-        expect_true!(is_key_frame(&curr, &prev, false, canvas_width, canvas_height));
+        expect_true!(is_key_frame(&curr, Some(&prev), false, canvas_width, canvas_height));
 
         // Case 4: Not full frame, depends on prev
         let mut curr: WebPIterator = unsafe { std::mem::zeroed() };
@@ -1153,7 +1250,7 @@ mod tests {
         prev.dispose_method = WebPMuxAnimDispose::WebpMuxDisposeBackground;
         prev.width = canvas_width;
         prev.height = canvas_height;
-        expect_true!(is_key_frame(&curr, &prev, false, canvas_width, canvas_height));
+        expect_true!(is_key_frame(&curr, Some(&prev), false, canvas_width, canvas_height));
 
         // Subcase 4b: prev.dispose_method == WebpMuxDisposeBackground, !is_full_frame(prev),
         // prev_frame_was_key_frame = true
@@ -1161,7 +1258,7 @@ mod tests {
         prev.dispose_method = WebPMuxAnimDispose::WebpMuxDisposeBackground;
         prev.width = canvas_width - 10;
         prev.height = canvas_height;
-        expect_true!(is_key_frame(&curr, &prev, true, canvas_width, canvas_height));
+        expect_true!(is_key_frame(&curr, Some(&prev), true, canvas_width, canvas_height));
 
         // Subcase 4c: prev.dispose_method == WebpMuxDisposeBackground, !is_full_frame(prev),
         // prev_frame_was_key_frame = false
@@ -1169,14 +1266,14 @@ mod tests {
         prev.dispose_method = WebPMuxAnimDispose::WebpMuxDisposeBackground;
         prev.width = canvas_width - 10;
         prev.height = canvas_height;
-        expect_false!(is_key_frame(&curr, &prev, false, canvas_width, canvas_height));
+        expect_false!(is_key_frame(&curr, Some(&prev), false, canvas_width, canvas_height));
 
         // Subcase 4d: prev.dispose_method == WebpMuxDisposeNone
         let mut prev: WebPIterator = unsafe { std::mem::zeroed() };
         prev.dispose_method = WebPMuxAnimDispose::WebpMuxDisposeNone;
         prev.width = canvas_width;
         prev.height = canvas_height;
-        expect_false!(is_key_frame(&curr, &prev, true, canvas_width, canvas_height));
+        expect_false!(is_key_frame(&curr, Some(&prev), true, canvas_width, canvas_height));
     }
 
     #[gtest]
@@ -1184,11 +1281,14 @@ mod tests {
         expect_true!(webp_anim_decoder_get_demuxer(ptr::null()).is_null());
 
         let webp_data = WebPData { bytes: WEBP_1X1_LL.as_ptr(), size: WEBP_1X1_LL.len() };
-        let dec = webp_anim_decoder_new_internal(
-            &raw const webp_data,
-            ptr::null(),
-            WEBP_DEMUX_ABI_VERSION,
-        );
+        // SAFETY: `webp_data` is backed by static `WEBP_1X1_LL` and `dec_options` is null.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(
+                &raw const webp_data,
+                ptr::null(),
+                WEBP_DEMUX_ABI_VERSION,
+            )
+        };
         verify_true!(!dec.is_null())?;
 
         let demux = webp_anim_decoder_get_demuxer(dec);
@@ -1204,11 +1304,14 @@ mod tests {
         expect_false!(webp_anim_decoder_has_more_frames(ptr::null()));
 
         let webp_data = WebPData { bytes: WEBP_1X1_LL.as_ptr(), size: WEBP_1X1_LL.len() };
-        let dec = webp_anim_decoder_new_internal(
-            &raw const webp_data,
-            ptr::null(),
-            WEBP_DEMUX_ABI_VERSION,
-        );
+        // SAFETY: `webp_data` is backed by static `WEBP_1X1_LL` and `dec_options` is null.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(
+                &raw const webp_data,
+                ptr::null(),
+                WEBP_DEMUX_ABI_VERSION,
+            )
+        };
         verify_true!(!dec.is_null())?;
 
         // WEBP_1X1_LL has 1 frame.
@@ -1272,27 +1375,37 @@ mod tests {
         let mut timestamp: c_int = 0;
 
         // Null arguments
-        expect_false!((webp_anim_decoder_get_next(ptr::null_mut(), &mut buf, &mut timestamp)));
+        // SAFETY: Null decoder is explicitly permitted; `buf` and `timestamp` are valid locals.
+        expect_false!(unsafe {
+            webp_anim_decoder_get_next(ptr::null_mut(), &mut buf, &mut timestamp)
+        });
 
         let webp_data = WebPData { bytes: WEBP_1X1_LL.as_ptr(), size: WEBP_1X1_LL.len() };
-        let dec = webp_anim_decoder_new_internal(
-            &raw const webp_data,
-            ptr::null(),
-            WEBP_DEMUX_ABI_VERSION,
-        );
+        // SAFETY: `webp_data` is backed by static `WEBP_1X1_LL` and `dec_options` is null.
+        let dec = unsafe {
+            webp_anim_decoder_new_internal(
+                &raw const webp_data,
+                ptr::null(),
+                WEBP_DEMUX_ABI_VERSION,
+            )
+        };
         verify_true!(!dec.is_null())?;
 
-        expect_false!((webp_anim_decoder_get_next(dec, ptr::null_mut(), &mut timestamp)));
-        expect_false!((webp_anim_decoder_get_next(dec, &mut buf, ptr::null_mut())));
+        // SAFETY: `dec` is a live decoder; null out-pointers are explicitly permitted.
+        expect_false!(unsafe { webp_anim_decoder_get_next(dec, ptr::null_mut(), &mut timestamp) });
+        // SAFETY: `dec` is a live decoder; null out-pointers are explicitly permitted.
+        expect_false!(unsafe { webp_anim_decoder_get_next(dec, &mut buf, ptr::null_mut()) });
 
         // First frame
-        expect_true!((webp_anim_decoder_get_next(dec, &mut buf, &mut timestamp)));
+        // SAFETY: `dec` is a live decoder and `buf`/`timestamp` are valid non-aliasing locals.
+        expect_true!(unsafe { webp_anim_decoder_get_next(dec, &mut buf, &mut timestamp) });
         expect_true!(!buf.is_null());
         expect_eq!(timestamp, 0);
 
         // No more frames
         let mut buf2: *mut u8 = ptr::null_mut();
-        expect_false!((webp_anim_decoder_get_next(dec, &mut buf2, &mut timestamp)));
+        // SAFETY: `dec` is a live decoder and `buf2`/`timestamp` are valid non-aliasing locals.
+        expect_false!(unsafe { webp_anim_decoder_get_next(dec, &mut buf2, &mut timestamp) });
 
         webp_anim_decoder_delete(dec);
         Ok(())

@@ -14,6 +14,8 @@ use crate::webp::decode::{VP8StatusCode, WebPDecBuffer};
 use crate::webp::format_constants::{VP8LImageTransformType, NUM_TRANSFORMS};
 use libc::{c_int, size_t};
 
+pub const NUM_ARGB_CACHE_ROWS: c_int = 16;
+
 #[derive(PartialEq, Clone, Copy)]
 #[repr(C)]
 pub enum VP8LDecodeState {
@@ -71,7 +73,9 @@ pub struct VP8LDecoder {
     pub last_pixel: c_int, // last pixel decoded so far. However, it may
     // not be transformed, scaled and
     // color-converted yet.
-    pub last_out_row: c_int, // last row output so far.
+    pub last_out_row: c_int,     // last row output so far.
+    pub num_window_rows: c_int,  // number of rows allocated in dec->pixels.
+    pub window_start_row: c_int, // first image row currently stored in dec->pixels.
 
     pub hdr: VP8LMetadata,
 

@@ -13,9 +13,9 @@ use crate::dsp::{
     VP8LCombinedShannonEntropy, VP8LMultipliers, VP8LPredictors, VP8LPredictorsSub,
     VP8LShannonEntropy, VP8LTransformColor, LOG_2_PRECISION_BITS,
 };
-use crate::enc::{webp_report_progress, MAX_TRANSFORM_BITS};
+use crate::enc::{webp_encoding_set_error, webp_report_progress, MAX_TRANSFORM_BITS};
 use crate::utils::try_vec_filled;
-use crate::webp::encode::WebPPicture;
+use crate::webp::encode::{WebPEncodingError, WebPPicture};
 use crate::webp::format_constants::ARGB_BLACK;
 use libc::{c_int, memcmp, memcpy, memset};
 use std::mem::MaybeUninit;
@@ -51,27 +51,32 @@ fn prediction_cost_spatial_histogram(
     mode: c_int,
     left_mode: c_int,
     above_mode: c_int,
+    diff_mask: u32,
 ) -> i64 {
     let mut retval: i64 = 0;
     for i in 0..4 {
-        const EXP_VALUE: u64 = 94;
-        retval += prediction_cost_bias(
-            tile[i * 256..(i * 256 + 256)].try_into().expect("We should always have 256 elements"),
-            1,
-            EXP_VALUE,
-        );
-        unsafe {
-            // Compute the new cost if 'tile' is added to 'accumulate' but also add the
-            // cost of the current histogram to guide the spatial predictor selection.
-            // Basically, favor low entropy, locally and globally.
-            retval += VP8LCombinedShannonEntropy.expect("VP8LCombinedShannonEntropy not set")(
+        if ((diff_mask >> i) & 1) != 0 {
+            const EXP_VALUE: u64 = 94;
+            retval += prediction_cost_bias(
                 tile[i * 256..(i * 256 + 256)]
                     .try_into()
                     .expect("We should always have 256 elements"),
-                accumulated[i * 256..(i * 256 + 256)]
-                    .try_into()
-                    .expect("We should always have 256 elements"),
-            ) as i64;
+                1,
+                EXP_VALUE,
+            );
+            unsafe {
+                // Compute the new cost if 'tile' is added to 'accumulate' but also add
+                // the cost of the current histogram to guide the spatial predictor
+                // selection. Basically, favor low entropy, locally and globally.
+                retval += VP8LCombinedShannonEntropy.expect("VP8LCombinedShannonEntropy not set")(
+                    tile[i * 256..(i * 256 + 256)]
+                        .try_into()
+                        .expect("We should always have 256 elements"),
+                    accumulated[i * 256..(i * 256 + 256)]
+                        .try_into()
+                        .expect("We should always have 256 elements"),
+                ) as i64;
+            }
         }
     }
     // Favor keeping the areas locally similar.
@@ -85,16 +90,94 @@ fn prediction_cost_spatial_histogram(
 }
 
 #[inline(always)]
-unsafe fn update_histo(histo_argb: *mut u32, argb: u32) {
+unsafe fn update_histo(histo_argb: *mut u32, residuals: *const u32, max_x: c_int, diff_mask: u32) {
     unsafe {
-        let p1 = histo_argb.add(0 * 256 + (argb >> 24) as usize);
-        *p1 = (*p1).wrapping_add(1);
-        let p2 = histo_argb.add(1 * 256 + ((argb >> 16) & 0xff) as usize);
-        *p2 = (*p2).wrapping_add(1);
-        let p3 = histo_argb.add(2 * 256 + ((argb >> 8) & 0xff) as usize);
-        *p3 = (*p3).wrapping_add(1);
-        let p4 = histo_argb.add(3 * 256 + (argb & 0xff) as usize);
-        *p4 = (*p4).wrapping_add(1);
+        for plane in 0..4 {
+            if ((diff_mask >> plane) & 1) != 0 {
+                let histo = histo_argb.add(plane * 256);
+                let shift = (3 - plane) * 8;
+                for x in 0..max_x {
+                    let p = histo.add(((*residuals.add(x as usize) >> shift) & 0xff) as usize);
+                    *p = (*p).wrapping_add(1);
+                }
+            }
+        }
+    }
+}
+
+/// Returns a 4-bit mask (bit 0 = Alpha, 1 = Red, 2 = Green, 3 = Blue) where bit
+/// i is set if plane i is non-constant and must be included in residual
+/// histograms and entropy calculations.
+/// Sets *min_mode to 1 if predictor mode 0 (ARGB_BLACK) must be skipped, or 0
+/// otherwise.
+// TODO(skal): could be SIMD'd
+unsafe fn get_plane_diff_mask(
+    argb: *const u32,
+    width: c_int,
+    height: c_int,
+    max_quantization: c_int,
+    exact: c_int,
+    min_mode: &mut c_int,
+) -> u32 {
+    unsafe {
+        let n = width * height;
+        let mut has_diff = 0u32;
+        let mut diff_mask = 0u32;
+        *min_mode = 0;
+        // In near-lossless mode, GetResidual() modifies pixels in-place based on
+        // local smoothness, so an initially constant plane may not remain constant.
+        if max_quantization > 1 {
+            return 0xf;
+        }
+        let first = *argb;
+        for i in 1..n {
+            has_diff |= *argb.add(i as usize) ^ first;
+        }
+        if exact == 0 {
+            // When !exact, GetResidual() zeroes RGB residuals on transparent pixels
+            // (alpha == 0) and overwrites their RGB values with the prediction.
+            if (has_diff & 0xff000000) == 0 {
+                if (first & 0xff000000) == 0 {
+                    // Alpha is constantly 0: all RGB residuals are forced to 0 and alpha
+                    // is constant. Skip mode 0 (which predicts alpha = 0xff) and all
+                    // planes.
+                    *min_mode = 1;
+                    return 0;
+                }
+            } else {
+                // Alpha varies, so some pixels have alpha == 0 and others have
+                // alpha != 0. A constant RGB channel remains constant after transparent
+                // pixel cleanup only if its constant value is 0 (and mode 0 is also
+                // fine since ARGB_BLACK has RGB == 0).
+                has_diff |= first & 0x00ffffff;
+            }
+        }
+        if (has_diff & 0xff000000) != 0 {
+            diff_mask |= 1;
+        }
+        if (has_diff & 0x00ff0000) != 0 {
+            diff_mask |= 2;
+        }
+        if (has_diff & 0x0000ff00) != 0 {
+            diff_mask |= 4;
+        }
+        if (has_diff & 0x000000ff) != 0 {
+            diff_mask |= 8;
+        }
+        // For a constant plane i, predictors 1..13 predict from neighboring pixels
+        // and yield 0 residuals everywhere (except at (0, 0)), whereas mode 0
+        // predicts ARGB_BLACK on interior pixels (x > 0, y > 0). If the constant
+        // plane value differs from ARGB_BLACK, skip mode 0 so it cannot be selected
+        // and pollute the constant plane with non-zero residuals.
+        for i in 0..4 {
+            if ((diff_mask >> i) & 1) == 0 {
+                let mask = 0xff000000u32 >> (8 * i);
+                if (first & mask) != (ARGB_BLACK & mask) {
+                    *min_mode = 1;
+                }
+            }
+        }
+        diff_mask
     }
 }
 
@@ -450,6 +533,8 @@ unsafe fn get_best_predictor_for_tile(
     all_accumulated_argb: *mut u32,
     all_modes: *mut *mut u32,
     all_pred_histos: *mut u32,
+    min_mode: c_int,
+    diff_mask: u32,
 ) {
     unsafe {
         let accumulated_argb = get_accumulated_histo(all_accumulated_argb, subsampling_index);
@@ -467,10 +552,9 @@ unsafe fn get_best_predictor_for_tile(
             0xff
         };
         let mut best_diff = i64::MAX;
-        let mut best_mode = 0;
-        let mut best_histo =
-            get_histo_argb_const(all_argb, /* subsampling_index= */ 0, best_mode as c_int);
-        for mode in 0..NUM_PRED_MODES {
+        let mut best_mode = min_mode as usize;
+        let mut best_histo = get_histo_argb_const(all_argb, subsampling_index, best_mode as c_int);
+        for mode in (min_mode as usize)..NUM_PRED_MODES {
             let histo_argb = get_histo_argb_const(all_argb, subsampling_index, mode as c_int);
             let cur_diff = prediction_cost_spatial_histogram(
                 std::slice::from_raw_parts(accumulated_argb, HISTO_SIZE)
@@ -482,6 +566,7 @@ unsafe fn get_best_predictor_for_tile(
                 mode as c_int,
                 left_mode as c_int,
                 above_mode as c_int,
+                diff_mask,
             );
 
             if cur_diff < best_diff {
@@ -491,11 +576,15 @@ unsafe fn get_best_predictor_for_tile(
             }
         }
         // Update the accumulated histogram.
-        VP8LAddVectorEq.expect("VP8LAddVectorEq not set")(
-            best_histo,
-            accumulated_argb,
-            HISTO_SIZE as c_int,
-        );
+        for plane in 0..4 {
+            if ((diff_mask >> plane) & 1) != 0 {
+                VP8LAddVectorEq.expect("VP8LAddVectorEq not set")(
+                    best_histo.add(plane * 256),
+                    accumulated_argb.add(plane * 256),
+                    256,
+                );
+            }
+        }
         *modes.offset((tile_y * tiles_per_row + tile_x) as isize) =
             ARGB_BLACK | ((best_mode as u32) << 8);
         *pred_histos.add(best_mode) += 1;
@@ -521,6 +610,8 @@ unsafe fn compute_residuals_for_tile(
     max_quantization: c_int,
     exact: c_int,
     used_subtract_green: c_int,
+    min_mode: c_int,
+    diff_mask: u32,
 ) {
     unsafe {
         let start_x = tile_x.wrapping_shl(min_bits as u32);
@@ -549,9 +640,9 @@ unsafe fn compute_residuals_for_tile(
         // Need pointers to be able to swap arrays.
         let mut residuals: MaybeUninit<[u32; 1 << MAX_TRANSFORM_BITS]> = MaybeUninit::uninit();
         debug_assert!(max_x <= (1 << MAX_TRANSFORM_BITS));
-
-        for mode in 0..NUM_PRED_MODES {
-            let histo_argb = get_histo_argb(all_argb, 0, mode as c_int);
+        for mode in (min_mode as usize)..NUM_PRED_MODES {
+            let histo_argb =
+                get_histo_argb(all_argb, /* subsampling_index= */ 0, mode as c_int);
             if start_y > 0 {
                 // Read the row above the tile which will become the first upper_row.
                 // Include a pixel to the left if it exists; include a pixel to the right
@@ -614,17 +705,13 @@ unsafe fn compute_residuals_for_tile(
                     used_subtract_green,
                     residuals.as_mut_ptr() as *mut u32,
                 );
-                let residuals_ptr = residuals.assume_init_ref().as_ptr();
-                for relative_x in 0..max_x {
-                    update_histo(histo_argb, *residuals_ptr.add(relative_x as usize));
-                }
+                let residuals_ptr = residuals.as_ptr().cast::<u32>();
+                update_histo(histo_argb, residuals_ptr, max_x, diff_mask);
                 if update_up_to_index > 0 {
                     for subsampling_index in 1..=update_up_to_index {
                         let super_histo =
                             get_histo_argb(all_argb, subsampling_index as c_int, mode as c_int);
-                        for relative_x in 0..max_x {
-                            update_histo(super_histo, *residuals_ptr.add(relative_x as usize));
-                        }
+                        update_histo(super_histo, residuals_ptr, max_x, diff_mask);
                     }
                 }
             }
@@ -841,6 +928,13 @@ pub unsafe fn vp8l_optimize_sampling(
 /// When computing the residuals for a tile, the histogram of the above
 /// super-tile is updated. If this super-tile is finished, its histogram is used
 /// to update the histogram of the next super-tile and so on up to the max-tile.
+/// # Safety
+/// - `min_bits <= max_bits`, `width > 0`, `height > 0`, `argb`/`argb_scratch`/`all_modes`/
+///   `best_bits`/`best_mode`/`pic`/`percent` must satisfy the tile residual and mode buffer
+///   preconditions of `get_best_predictors_and_sub_sampling`.
+/// - `VP8LEncDspInit()` must have completed before this call, and no thread may concurrently
+///   execute DSP initialization (`VP8LEncDspInit()` / `replace_vp8_cpu_info()`) or mutate
+///   `VP8LShannonEntropy` for the duration of this call.
 unsafe fn get_best_predictors_and_sub_sampling(
     width: c_int,
     height: c_int,
@@ -851,6 +945,8 @@ unsafe fn get_best_predictors_and_sub_sampling(
     max_quantization: c_int,
     exact: c_int,
     used_subtract_green: c_int,
+    min_mode: c_int,
+    diff_mask: u32,
     pic: *const WebPPicture,
     percent_range: c_int,
     percent: *mut c_int,
@@ -891,6 +987,7 @@ unsafe fn get_best_predictors_and_sub_sampling(
         *best_bits = 0;
         *best_mode = ptr::null_mut();
         let Some(mut raw_data) = try_vec_filled(raw_data_size, 0) else {
+            webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
             return;
         };
         let all_argb = raw_data.as_mut_ptr();
@@ -911,6 +1008,8 @@ unsafe fn get_best_predictors_and_sub_sampling(
                 max_quantization,
                 exact,
                 used_subtract_green,
+                min_mode,
+                diff_mask,
             );
 
             // Update all the super-tiles that are complete.
@@ -931,6 +1030,8 @@ unsafe fn get_best_predictors_and_sub_sampling(
                     all_accumulated_argb,
                     all_modes,
                     all_pred_histos,
+                    min_mode,
+                    diff_mask,
                 );
                 if subsampling_index == max_subsampling_index {
                     break;
@@ -942,11 +1043,24 @@ unsafe fn get_best_predictors_and_sub_sampling(
                 if subsampling_index > update_up_to_index
                     && subsampling_index <= max_subsampling_index
                 {
-                    VP8LAddVectorEq.expect("VP8LAddVectorEq not set")(
-                        get_histo_argb_const(all_argb, (subsampling_index - 1) as c_int, 0),
-                        get_histo_argb(all_argb, subsampling_index as c_int, 0),
-                        (HISTO_SIZE * NUM_PRED_MODES) as c_int,
-                    );
+                    for mode in (min_mode as usize)..NUM_PRED_MODES {
+                        let src = get_histo_argb_const(
+                            all_argb,
+                            (subsampling_index - 1) as c_int,
+                            mode as c_int,
+                        );
+                        let dst =
+                            get_histo_argb(all_argb, subsampling_index as c_int, mode as c_int);
+                        for plane in 0..4 {
+                            if ((diff_mask >> plane) & 1) != 0 {
+                                VP8LAddVectorEq.expect("VP8LAddVectorEq not set")(
+                                    src.add(plane * 256),
+                                    dst.add(plane * 256),
+                                    256,
+                                );
+                            }
+                        }
+                    }
                 }
                 // Check whether the super-tile is not complete (if the smallest tile
                 // is not at the end of a line/column or at the beginning of a super-tile
@@ -962,11 +1076,28 @@ unsafe fn get_best_predictors_and_sub_sampling(
                 }
             }
             // Reset all the histograms belonging to finished tiles.
-            memset(
-                all_argb.cast(),
-                0,
-                HISTO_SIZE * NUM_PRED_MODES * (subsampling_index as usize + 1) * size_of::<u32>(),
-            );
+            if diff_mask == 0xf {
+                // If all planes are used, we can just zero the whole buffer.
+                memset(
+                    all_argb.cast(),
+                    0,
+                    HISTO_SIZE
+                        * NUM_PRED_MODES
+                        * (subsampling_index as usize + 1)
+                        * size_of::<u32>(),
+                );
+            } else {
+                for s in 0..=subsampling_index {
+                    for mode in (min_mode as usize)..NUM_PRED_MODES {
+                        let histo = get_histo_argb(all_argb, s as c_int, mode as c_int);
+                        for plane in 0..4 {
+                            if ((diff_mask >> plane) & 1) != 0 {
+                                memset(histo.add(plane * 256).cast(), 0, 256 * size_of::<u32>());
+                            }
+                        }
+                    }
+                }
+            }
 
             if subsampling_index == max_subsampling_index {
                 // If a new max-tile is started.
@@ -1012,19 +1143,24 @@ unsafe fn get_best_predictors_and_sub_sampling(
         }
 
         // Figure out the best sampling.
+        let (_, tail) = raw_data.split_at(num_argb);
+        let (all_accumulated_slice, all_pred_slice) = tail.split_at(num_accumulated_rgb);
+        // SAFETY: By `# Safety`, `VP8LEncDspInit()` has already initialized
+        // `VP8LShannonEntropy` and no thread concurrently mutates or re-initializes DSP
+        // pointers; copying the `Option<fn(...)>` by value avoids creating a reference to
+        // `static mut`.
+        let shannon_entropy = VP8LShannonEntropy.expect("VP8LShannonEntropy not set");
         let mut best_cost = i64::MAX;
         for subsampling_index in 0..=max_subsampling_index {
-            let accumulated =
-                get_accumulated_histo(all_accumulated_argb, subsampling_index as c_int);
-            let mut cost = VP8LShannonEntropy.expect("VP8LShannonEntropy not set")(
-                all_pred_histos.add(subsampling_index as usize * NUM_PRED_MODES),
-                NUM_PRED_MODES as c_int,
-            ) as i64;
+            let pred_offset = subsampling_index as usize * NUM_PRED_MODES;
+            let mut cost =
+                shannon_entropy(&all_pred_slice[pred_offset..pred_offset + NUM_PRED_MODES]) as i64;
+            let acc_offset = subsampling_index as usize * HISTO_SIZE;
+            let accumulated = &all_accumulated_slice[acc_offset..acc_offset + HISTO_SIZE];
             for plane in 0..4 {
-                cost += VP8LShannonEntropy.expect("VP8LShannonEntropy not set")(
-                    accumulated.add(plane * 256),
-                    256,
-                ) as i64;
+                if ((diff_mask >> plane) & 1) != 0 {
+                    cost += shannon_entropy(&accumulated[plane * 256..(plane + 1) * 256]) as i64;
+                }
             }
             if cost < best_cost {
                 best_cost = cost;
@@ -1052,6 +1188,7 @@ unsafe fn get_best_predictors_and_sub_sampling(
 /// qualities.
 /// pic and percent are for progress.
 /// Returns false in case of error (stored in pic->error_code).
+#[must_use]
 pub unsafe fn vp8l_residual_image(
     width: c_int,
     height: c_int,
@@ -1081,10 +1218,13 @@ pub unsafe fn vp8l_residual_image(
             *best_bits = max_bits;
         } else {
             // Allocate data to try all samplings from min_bits to max_bits.
+            let mut min_mode = 0;
             let mut sum_num_pixels = 0u32;
             let mut best_mode: *mut u32 = ptr::null_mut();
             let mut modes = [ptr::null_mut::<u32>(); MAX_TRANSFORM_BITS + 1];
             let mut num_pixels = [0u32; MAX_TRANSFORM_BITS + 1];
+            let diff_mask =
+                get_plane_diff_mask(argb, width, height, max_quantization, exact, &mut min_mode);
             for bits in min_bits..=max_bits {
                 let tiles_per_row = vp8l_sub_sample_size(width as u32, bits as u32) as c_int;
                 let tiles_per_col = vp8l_sub_sample_size(height as u32, bits as u32) as c_int;
@@ -1092,7 +1232,7 @@ pub unsafe fn vp8l_residual_image(
                 sum_num_pixels += num_pixels[bits as usize];
             }
             let Some(mut modes_raw) = try_vec_filled(sum_num_pixels as usize, 0) else {
-                return 0;
+                return webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
             };
             // Have modes point to the right global memory modes_raw.
             modes[min_bits as usize] = modes_raw.as_mut_ptr();
@@ -1111,6 +1251,8 @@ pub unsafe fn vp8l_residual_image(
                 max_quantization,
                 exact,
                 used_subtract_green,
+                min_mode,
+                diff_mask,
                 pic,
                 percent_range,
                 percent,
@@ -1343,6 +1485,8 @@ unsafe fn get_best_green_red_to_blue(
         const K_GREEN_RED_TO_BLUE_MAX_ITERS: usize = 7;
         let offset: [[i8; 2]; K_GREEN_RED_TO_BLUE_NUM_AXIS] =
             [[0, -1], [0, 1], [-1, 0], [1, 0], [-1, -1], [-1, 1], [1, -1], [1, 1]];
+        // Must stay positive and non-increasing: skip_delta below assumes a value
+        // never recurs once a smaller one has been tried, and uses -1 as "none".
         let delta_lut: [i8; K_GREEN_RED_TO_BLUE_MAX_ITERS] = [16, 16, 8, 4, 2, 2, 2];
         // Only axis aligned diffs for lower quality.
         let iters = if quality < 25 {
@@ -1354,6 +1498,9 @@ unsafe fn get_best_green_red_to_blue(
         };
         let mut green_to_blue_best = 0;
         let mut red_to_blue_best = 0;
+        // The delta that just found nothing, if any: repeating it would re-probe
+        // the same eight points around the same centre for the same result.
+        let mut skip_delta = -1;
         // Initial value at origin:
         let mut best_diff = get_prediction_cost_cross_color_blue(
             argb,
@@ -1368,6 +1515,10 @@ unsafe fn get_best_green_red_to_blue(
         );
         for iter in 0..iters {
             let delta = delta_lut[iter] as c_int;
+            if delta == skip_delta {
+                continue;
+            }
+            skip_delta = delta;
             for axis in 0..K_GREEN_RED_TO_BLUE_NUM_AXIS {
                 let green_to_blue_cur = offset[axis][0] as c_int * delta + green_to_blue_best;
                 let red_to_blue_cur = offset[axis][1] as c_int * delta + red_to_blue_best;
@@ -1386,6 +1537,7 @@ unsafe fn get_best_green_red_to_blue(
                     best_diff = cur_diff;
                     green_to_blue_best = green_to_blue_cur;
                     red_to_blue_best = red_to_blue_cur;
+                    skip_delta = -1;
                 }
             }
             if delta == 2 && green_to_blue_best == 0 && red_to_blue_best == 0 {
@@ -1470,6 +1622,7 @@ unsafe fn copy_tile_with_color_transform(
     }
 }
 
+#[must_use]
 pub unsafe fn vp8l_color_space_transform(
     width: c_int,
     height: c_int,

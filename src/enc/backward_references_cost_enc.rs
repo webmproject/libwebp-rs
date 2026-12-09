@@ -67,6 +67,7 @@ fn convert_population_count_table_to_bit_estimates(
     }
 }
 
+#[must_use]
 fn cost_model_build(
     m: *mut CostModel,
     xsize: c_int,
@@ -317,6 +318,7 @@ fn cost_manager_clear(manager: *mut CostManager) {
     cost_manager_init_free_list(manager);
 }
 
+#[must_use]
 unsafe fn cost_manager_init(
     manager: &mut CostManager,
     dist_array: *mut u16,
@@ -701,6 +703,7 @@ unsafe fn push_interval(
     }
 }
 
+#[must_use]
 unsafe fn backward_references_hash_chain_distance_only(
     xsize: c_int,
     ysize: c_int,
@@ -886,6 +889,7 @@ fn trace_backwards(dist_array: &mut [u16]) -> usize {
     path_idx
 }
 
+#[must_use]
 unsafe fn backward_references_hash_chain_follow_chosen_path(
     argb: *const u32,
     cache_bits: c_int,
@@ -964,6 +968,7 @@ unsafe fn backward_references_hash_chain_follow_chosen_path(
 /// - `hash_chain`, `refs_src`, and `refs_dst` must be valid, properly aligned, non-null pointers to
 ///   initialized structures (with `refs_dst` writable and not aliasing `refs_src`).
 /// - `cache_bits` must be a valid color cache bit count (`0..=MAX_CACHE_BITS`).
+#[must_use]
 pub unsafe fn vp8l_backward_references_trace_backwards(
     xsize: c_int,
     ysize: c_int,

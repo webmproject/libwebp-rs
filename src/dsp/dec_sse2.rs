@@ -10,12 +10,7 @@
 use crate::dec::VP8Decoder;
 #[cfg(target_feature = "sse2")]
 use crate::dsp::vp8_transpose_2_4x4_16b;
-use crate::dsp::{
-    webp_transform_ac3_mul1, webp_transform_ac3_mul2, VP8DspInit, VP8HFilter16, VP8HFilter16i,
-    VP8HFilter8, VP8HFilter8i, VP8PredChroma8, VP8PredLuma16, VP8PredLuma4, VP8SimpleHFilter16,
-    VP8SimpleHFilter16i, VP8SimpleVFilter16, VP8SimpleVFilter16i, VP8Transform, VP8TransformAC3,
-    VP8VFilter16, VP8VFilter16i, VP8VFilter8, VP8VFilter8i, BPS,
-};
+use crate::dsp::{webp_transform_ac3_mul1, webp_transform_ac3_mul2, Vp8DecDsp, BPS};
 use crate::utils::{WebPInt32ToMem, WebPMemToInt32};
 use libc::{c_int, c_void};
 use std::ptr;
@@ -54,21 +49,14 @@ unsafe fn transform_sse2(
         //
         // To be able to use signed 16-bit integers, we use the following trick to
         // have constants within range:
-        // - Associated constants are obtained by subtracting the 16-bit fixed point
-        //   version of one:
-        //      k = K - (1 << 16)  =>  K = k + (1 << 16)
-        //      K1 = 85267  =>  k1 =  20091
-        //      K2 = 35468  =>  k2 = -30068
-        // - The multiplication of a variable by a constant become the sum of the
-        //   variable and the multiplication of that variable by the associated
-        //   constant:
-        //      (x * K) >> 16 = (x * (k + (1 << 16))) >> 16 = ((x * k ) >> 16) + x
+        // - Associated constants are obtained by subtracting the 16-bit fixed point version of one:
+        //   k = K - (1 << 16)  =>  K = k + (1 << 16) K1 = 85627  =>  k1 =  20091 K2 = 35468  =>  k2
+        //   = -30068
+        // - The multiplication of a variable by a constant become the sum of the variable and the
+        //   multiplication of that variable by the associated constant: (x * K) >> 16 = (x * (k +
+        //   (1 << 16))) >> 16 = ((x * k ) >> 16) + x
         let k1 = _mm_set1_epi16(20091);
         let k2 = _mm_set1_epi16(-30068);
-        let mut t0 = _mm_setzero_si128();
-        let mut t1 = _mm_setzero_si128();
-        let mut t2 = _mm_setzero_si128();
-        let mut t3 = _mm_setzero_si128();
 
         // Load and concatenate the transform coefficients (we'll do two transforms
         // in parallel). In the case of only one transform, the second half of the
@@ -103,7 +91,7 @@ unsafe fn transform_sse2(
         };
 
         // Vertical pass and subsequent transpose.
-        {
+        let [t0, t1, t2, t3] = {
             // First pass, c and d calculations are longer because of the "trick"
             // multiplications.
             let a = _mm_add_epi16(in0, in2);
@@ -128,11 +116,11 @@ unsafe fn transform_sse2(
             let tmp3 = _mm_sub_epi16(a, d);
 
             // Transpose the two 4x4.
-            vp8_transpose_2_4x4_16b(&tmp0, &tmp1, &tmp2, &tmp3, &mut t0, &mut t1, &mut t2, &mut t3);
-        }
+            vp8_transpose_2_4x4_16b([tmp0, tmp1, tmp2, tmp3])
+        };
 
         // Horizontal pass and subsequent transpose.
-        {
+        let [t0, t1, t2, t3] = {
             // First pass, c and d calculations are longer because of the "trick"
             // multiplications.
             let four = _mm_set1_epi16(4);
@@ -163,10 +151,8 @@ unsafe fn transform_sse2(
             let shifted3 = _mm_srai_epi16(tmp3, 3);
 
             // Transpose the two 4x4.
-            vp8_transpose_2_4x4_16b(
-                &shifted0, &shifted1, &shifted2, &shifted3, &mut t0, &mut t1, &mut t2, &mut t3,
-            );
-        }
+            vp8_transpose_2_4x4_16b([shifted0, shifted1, shifted2, shifted3])
+        };
 
         // Add inverse transform to 'dst' and store.
         {
@@ -1580,77 +1566,75 @@ unsafe fn dc8_uv_no_top_left_sse2(dst: *mut u8) {
 //------------------------------------------------------------------------------
 // Entry point
 
+/// Installs SSE2 VP8 decoder DSP kernels into `dsp`.
 #[cfg(target_feature = "sse2")]
-pub unsafe fn VP8DspInitSSE2() {
-    unsafe {
-        VP8Transform = Some(transform_sse2);
-        if USE_TRANSFORM_AC3 {
-            VP8TransformAC3 = Some(transform_ac3_sse2);
-        }
-
-        VP8VFilter16 = Some(vfilter16_sse2);
-        VP8HFilter16 = Some(hfilter16_sse2);
-        VP8VFilter8 = Some(vfilter8_sse2);
-        VP8HFilter8 = Some(hfilter8_sse2);
-        VP8VFilter16i = Some(vfilter16i_sse2);
-        VP8HFilter16i = Some(hfilter16i_sse2);
-        VP8VFilter8i = Some(vfilter8i_sse2);
-        VP8HFilter8i = Some(hfilter8i_sse2);
-
-        VP8SimpleVFilter16 = Some(simple_vfilter16_sse2);
-        VP8SimpleHFilter16 = Some(simple_hfilter16_sse2);
-        VP8SimpleVFilter16i = Some(simple_vfilter16i_sse2);
-        VP8SimpleHFilter16i = Some(simple_hfilter16i_sse2);
-
-        VP8PredLuma4[1] = Some(tm4_sse2);
-        VP8PredLuma4[2] = Some(ve4_sse2);
-        VP8PredLuma4[4] = Some(rd4_sse2);
-        VP8PredLuma4[5] = Some(vr4_sse2);
-        VP8PredLuma4[6] = Some(ld4_sse2);
-        VP8PredLuma4[7] = Some(vl4_sse2);
-
-        VP8PredLuma16[0] = Some(dc16_sse2);
-        VP8PredLuma16[1] = Some(tm16_sse2);
-        VP8PredLuma16[2] = Some(ve16_sse2);
-        VP8PredLuma16[3] = Some(he16_sse2);
-        VP8PredLuma16[4] = Some(dc16_no_top_sse2);
-        VP8PredLuma16[5] = Some(dc16_no_left_sse2);
-        VP8PredLuma16[6] = Some(dc16_no_top_left_sse2);
-
-        VP8PredChroma8[0] = Some(dc8_uv_sse2);
-        VP8PredChroma8[1] = Some(tm8_uv_sse2);
-        VP8PredChroma8[2] = Some(ve8_uv_sse2);
-        VP8PredChroma8[4] = Some(dc8_uv_no_top_sse2);
-        VP8PredChroma8[5] = Some(dc8_uv_no_left_sse2);
-        VP8PredChroma8[6] = Some(dc8_uv_no_top_left_sse2);
+pub(crate) fn VP8DspInitSSE2(dsp: &mut Vp8DecDsp) {
+    dsp.transform = Some(transform_sse2);
+    if USE_TRANSFORM_AC3 {
+        dsp.transform_ac3 = Some(transform_ac3_sse2);
     }
+
+    dsp.vfilter16 = Some(vfilter16_sse2);
+    dsp.hfilter16 = Some(hfilter16_sse2);
+    dsp.vfilter8 = Some(vfilter8_sse2);
+    dsp.hfilter8 = Some(hfilter8_sse2);
+    dsp.vfilter16i = Some(vfilter16i_sse2);
+    dsp.hfilter16i = Some(hfilter16i_sse2);
+    dsp.vfilter8i = Some(vfilter8i_sse2);
+    dsp.hfilter8i = Some(hfilter8i_sse2);
+
+    dsp.simple_vfilter16 = Some(simple_vfilter16_sse2);
+    dsp.simple_hfilter16 = Some(simple_hfilter16_sse2);
+    dsp.simple_vfilter16i = Some(simple_vfilter16i_sse2);
+    dsp.simple_hfilter16i = Some(simple_hfilter16i_sse2);
+
+    dsp.pred_luma4[1] = Some(tm4_sse2);
+    dsp.pred_luma4[2] = Some(ve4_sse2);
+    dsp.pred_luma4[4] = Some(rd4_sse2);
+    dsp.pred_luma4[5] = Some(vr4_sse2);
+    dsp.pred_luma4[6] = Some(ld4_sse2);
+    dsp.pred_luma4[7] = Some(vl4_sse2);
+
+    dsp.pred_luma16 = [
+        Some(dc16_sse2),
+        Some(tm16_sse2),
+        Some(ve16_sse2),
+        Some(he16_sse2),
+        Some(dc16_no_top_sse2),
+        Some(dc16_no_left_sse2),
+        Some(dc16_no_top_left_sse2),
+    ];
+
+    dsp.pred_chroma8[0] = Some(dc8_uv_sse2);
+    dsp.pred_chroma8[1] = Some(tm8_uv_sse2);
+    dsp.pred_chroma8[2] = Some(ve8_uv_sse2);
+    dsp.pred_chroma8[4] = Some(dc8_uv_no_top_sse2);
+    dsp.pred_chroma8[5] = Some(dc8_uv_no_left_sse2);
+    dsp.pred_chroma8[6] = Some(dc8_uv_no_top_left_sse2);
 }
 
+/// No-op SSE2 DSP initializer when SSE2 is not enabled at compile time.
 #[cfg(not(target_feature = "sse2"))]
-pub fn VP8DspInitSSE2() {}
+pub(crate) fn VP8DspInitSSE2(_dsp: &mut Vp8DecDsp) {}
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
 #[cfg(target_feature = "sse2")]
 mod tests {
     use super::*;
-    use crate::dsp::{
-        VP8PredChroma8, VP8PredLuma16, VP8PredLuma4, VP8SimpleVFilter16, VP8Transform,
-        VP8VFilter16, BPS,
-    };
+    use crate::dsp::BPS;
     use googletest::prelude::*;
 
     #[gtest]
     fn test_vp8_dsp_init_sse2() -> Result<()> {
-        unsafe {
-            VP8DspInitSSE2();
-            verify_true!(VP8Transform == Some(transform_sse2))?;
-            verify_true!(VP8VFilter16 == Some(vfilter16_sse2))?;
-            verify_true!(VP8SimpleVFilter16 == Some(simple_vfilter16_sse2))?;
-            verify_true!(VP8PredLuma4[1] == Some(tm4_sse2))?;
-            verify_true!(VP8PredLuma16[0] == Some(dc16_sse2))?;
-            verify_true!(VP8PredChroma8[0] == Some(dc8_uv_sse2))?;
-        }
+        let mut dsp = Vp8DecDsp::new_empty();
+        VP8DspInitSSE2(&mut dsp);
+        verify_true!(dsp.transform == Some(transform_sse2))?;
+        verify_true!(dsp.vfilter16 == Some(vfilter16_sse2))?;
+        verify_true!(dsp.simple_vfilter16 == Some(simple_vfilter16_sse2))?;
+        verify_true!(dsp.pred_luma4[1] == Some(tm4_sse2))?;
+        verify_true!(dsp.pred_luma16[0] == Some(dc16_sse2))?;
+        verify_true!(dsp.pred_chroma8[0] == Some(dc8_uv_sse2))?;
         Ok(())
     }
 

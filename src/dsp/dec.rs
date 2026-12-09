@@ -9,16 +9,18 @@
 
 use crate::dec::{NUM_BMODES, NUM_B_DC_MODES};
 use crate::dsp::{
-    webp_transform_ac3_mul1, webp_transform_ac3_mul2, CPUFeature, VP8ChromaFilterFunc, VP8DecIdct,
-    VP8DecIdct2, VP8DspInitNEON, VP8DspInitSSE2, VP8DspInitSSE41, VP8GetCPUInfo, VP8InitClipTables,
-    VP8LumaFilterFunc, VP8PredFunc, VP8SimpleFilterFunc, VP8kabs0, VP8kclip1, VP8ksclip1,
-    VP8ksclip2, BPS, VP8WHT, VP8_DITHER_AMP_CENTER, VP8_DITHER_DESCALE, VP8_DITHER_DESCALE_ROUNDER,
-    WEBP_NEON_OMIT_C_CODE, WEBP_USE_NEON, WEBP_USE_SSE2, WEBP_USE_SSE41,
+    get_vp8_cpu_info, vp8_kabs0, vp8_kclip1, vp8_ksclip1, vp8_ksclip2, webp_transform_ac3_mul1,
+    webp_transform_ac3_mul2, CPUFeature, VP8ChromaFilterFunc, VP8DecIdct, VP8DecIdct2,
+    VP8DspInitNEON, VP8DspInitSSE2, VP8DspInitSSE41, VP8LumaFilterFunc, VP8PredFunc,
+    VP8SimpleFilterFunc, BPS, VP8WHT, VP8_DITHER_AMP_CENTER, VP8_DITHER_DESCALE,
+    VP8_DITHER_DESCALE_ROUNDER, WEBP_NEON_OMIT_C_CODE, WEBP_USE_NEON, WEBP_USE_SSE2,
+    WEBP_USE_SSE41,
 };
 use crate::utils::{webp_u32_to_mem, WebPInt32ToMem, WebPMemToInt32};
 use crate::webp_dsp_init_func;
 use libc::{c_int, c_void, memcpy, memset};
-use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 //------------------------------------------------------------------------------
 
@@ -128,20 +130,6 @@ unsafe fn transform_two_rust(
     }
 }
 
-unsafe fn transform_uv_rust(
-    in_: *const i16, // WEBP_RESTRICT
-    dst: *mut u8,    // WEBP_RESTRICT
-) {
-    unsafe {
-        VP8Transform.expect("VP8Transform must be set")(in_.add(0 * 16), dst, 1);
-        VP8Transform.expect("VP8Transform must be set")(
-            in_.add(2 * 16),
-            dst.add(4 * (BPS as usize)),
-            1,
-        );
-    }
-}
-
 unsafe fn transform_dc_rust(
     in_: *const i16, // WEBP_RESTRICT
     dst: *mut u8,    // WEBP_RESTRICT
@@ -152,32 +140,6 @@ unsafe fn transform_dc_rust(
             for i in 0..4 {
                 store(dst, i, j, dc);
             }
-        }
-    }
-}
-
-unsafe fn transform_dcuv_rust(
-    in_: *const i16, // WEBP_RESTRICT
-    dst: *mut u8,    // WEBP_RESTRICT
-) {
-    unsafe {
-        if *in_.add(0 * 16) != 0 {
-            VP8TransformDC.expect("VP8TransformDC must be set")(in_.add(0 * 16), dst);
-        }
-        if *in_.add(1 * 16) != 0 {
-            VP8TransformDC.expect("VP8TransformDC must be set")(in_.add(1 * 16), dst.add(4));
-        }
-        if *in_.add(2 * 16) != 0 {
-            VP8TransformDC.expect("VP8TransformDC must be set")(
-                in_.add(2 * 16),
-                dst.add(4 * (BPS as usize)),
-            );
-        }
-        if *in_.add(3 * 16) != 0 {
-            VP8TransformDC.expect("VP8TransformDC must be set")(
-                in_.add(3 * 16),
-                dst.add(4 * (BPS as usize) + 4),
-            );
         }
     }
 }
@@ -215,7 +177,6 @@ unsafe fn transform_wht_rust(
         }
     }
 }
-pub static mut VP8TransformWHT: VP8WHT = None;
 
 //------------------------------------------------------------------------------
 // Intra predictions
@@ -228,11 +189,11 @@ unsafe fn dst_func(dst: *mut u8, x: usize, y: usize) -> *mut u8 {
 unsafe fn true_motion(mut dst: *mut u8, size: c_int) {
     unsafe {
         let top = dst.offset(-(BPS as isize));
-        let clip0 = VP8kclip1.offset(-(*top.offset(-1) as isize));
+        let top_left = *top.offset(-1) as c_int;
         for _ in 0..size {
-            let clip = clip0.offset(*dst.offset(-1) as isize);
+            let base = *dst.offset(-1) as c_int - top_left;
             for x in 0..size {
-                *dst.add(x as usize) = *clip.offset(*top.add(x as usize) as isize);
+                *dst.add(x as usize) = vp8_kclip1(base + *top.add(x as usize) as c_int);
             }
             dst = dst.add(BPS as usize);
         }
@@ -320,8 +281,6 @@ unsafe fn dc16_no_top_left_rust(dst: *mut u8) {
         put16(0x80, dst);
     }
 }
-pub static mut VP8PredLuma16: [VP8PredFunc; NUM_B_DC_MODES as usize] =
-    [None; NUM_B_DC_MODES as usize];
 
 //------------------------------------------------------------------------------
 // 4x4
@@ -561,7 +520,6 @@ unsafe fn hd4_rust(dst: *mut u8) {
         *dst_func(dst, 1, 3) = avg3(l, k, j);
     }
 }
-pub static mut VP8PredLuma4: [VP8PredFunc; NUM_BMODES as usize] = [None; NUM_BMODES as usize];
 
 //------------------------------------------------------------------------------
 // Chroma
@@ -633,8 +591,6 @@ unsafe fn dc8uv_no_top_rust(dst: *mut u8) {
 unsafe fn dc8uv_no_top_left_rust(dst: *mut u8) {
     unsafe { put8x8uv(0x80, dst) }
 }
-pub static mut VP8PredChroma8: [VP8PredFunc; NUM_B_DC_MODES as usize] =
-    [None; NUM_B_DC_MODES as usize];
 
 //------------------------------------------------------------------------------
 // Edge filtering functions
@@ -647,12 +603,11 @@ unsafe fn do_filter2_rust(p: *mut u8, step: isize) {
         let p0 = *p.offset(-step) as c_int;
         let q0 = *p.offset(0) as c_int;
         let q1 = *p.offset(step) as c_int;
-        let idx_sclip1 = p1 - q1;
-        let a = 3 * (q0 - p0) + *VP8ksclip1.offset(idx_sclip1 as isize) as c_int; // in [-893,892]
-        let a1 = *VP8ksclip2.offset(((a + 4) >> 3) as isize) as c_int; // in [-16,15]
-        let a2 = *VP8ksclip2.offset(((a + 3) >> 3) as isize) as c_int;
-        *p.offset(-step) = *VP8kclip1.offset((p0 + a2) as isize);
-        *p.offset(0) = *VP8kclip1.offset((q0 - a1) as isize);
+        let a = 3 * (q0 - p0) + vp8_ksclip1(p1 - q1) as c_int; // in [-893,892]
+        let a1 = vp8_ksclip2((a + 4) >> 3) as c_int; // in [-16,15]
+        let a2 = vp8_ksclip2((a + 3) >> 3) as c_int;
+        *p.offset(-step) = vp8_kclip1(p0 + a2);
+        *p.offset(0) = vp8_kclip1(q0 - a1);
     }
 }
 
@@ -665,13 +620,13 @@ unsafe fn do_filter4_rust(p: *mut u8, step: isize) {
         let q0 = *p.offset(0) as c_int;
         let q1 = *p.offset(step) as c_int;
         let a = 3 * (q0 - p0);
-        let a1 = *VP8ksclip2.offset(((a + 4) >> 3) as isize) as c_int;
-        let a2 = *VP8ksclip2.offset(((a + 3) >> 3) as isize) as c_int;
+        let a1 = vp8_ksclip2((a + 4) >> 3) as c_int;
+        let a2 = vp8_ksclip2((a + 3) >> 3) as c_int;
         let a3 = (a1 + 1) >> 1;
-        *p.offset(-2 * step) = *VP8kclip1.offset((p1 + a3) as isize);
-        *p.offset(-step) = *VP8kclip1.offset((p0 + a2) as isize);
-        *p.offset(0) = *VP8kclip1.offset((q0 - a1) as isize);
-        *p.offset(step) = *VP8kclip1.offset((q1 - a3) as isize);
+        *p.offset(-2 * step) = vp8_kclip1(p1 + a3);
+        *p.offset(-step) = vp8_kclip1(p0 + a2);
+        *p.offset(0) = vp8_kclip1(q0 - a1);
+        *p.offset(step) = vp8_kclip1(q1 - a3);
     }
 }
 
@@ -685,65 +640,62 @@ unsafe fn do_filter6_rust(p: *mut u8, step: isize) {
         let q0 = *p.offset(0) as c_int;
         let q1 = *p.offset(step) as c_int;
         let q2 = *p.offset(2 * step) as c_int;
-        let a = *VP8ksclip1
-            .offset(3 * (q0 - p0) as isize + *VP8ksclip1.offset(p1 as isize - q1 as isize) as isize)
-            as c_int;
+        let a = vp8_ksclip1(3 * (q0 - p0) + vp8_ksclip1(p1 - q1) as c_int) as c_int;
         // a is in [-128,127], a1 in [-27,27], a2 in [-18,18] and a3 in [-9,9]
         let a1 = (27 * a + 63) >> 7; // eq. to ((3 * a + 7) * 9) >> 7
         let a2 = (18 * a + 63) >> 7; // eq. to ((2 * a + 7) * 9) >> 7
         let a3 = (9 * a + 63) >> 7; // eq. to ((1 * a + 7) * 9) >> 7
-        *p.offset(-3 * step) = *VP8kclip1.offset((p2 + a3) as isize);
-        *p.offset(-2 * step) = *VP8kclip1.offset((p1 + a2) as isize);
-        *p.offset(-step) = *VP8kclip1.offset((p0 + a1) as isize);
-        *p.offset(0) = *VP8kclip1.offset((q0 - a1) as isize);
-        *p.offset(step) = *VP8kclip1.offset((q1 - a2) as isize);
-        *p.offset(2 * step) = *VP8kclip1.offset((q2 - a3) as isize);
+        *p.offset(-3 * step) = vp8_kclip1(p2 + a3);
+        *p.offset(-2 * step) = vp8_kclip1(p1 + a2);
+        *p.offset(-step) = vp8_kclip1(p0 + a1);
+        *p.offset(0) = vp8_kclip1(q0 - a1);
+        *p.offset(step) = vp8_kclip1(q1 - a2);
+        *p.offset(2 * step) = vp8_kclip1(q2 - a3);
     }
 }
 
 #[inline(always)]
 unsafe fn hev(p: *const u8, step: isize, thresh: c_int) -> bool {
     unsafe {
-        let p1 = *p.offset(-2 * step) as isize;
-        let p0 = *p.offset(-step) as isize;
-        let q0 = *p.offset(0) as isize;
-        let q1 = *p.offset(step) as isize;
-        (*VP8kabs0.offset(p1 - p0) as c_int > thresh)
-            || (*VP8kabs0.offset(q1 - q0) as c_int > thresh)
+        let p1 = *p.offset(-2 * step) as c_int;
+        let p0 = *p.offset(-step) as c_int;
+        let q0 = *p.offset(0) as c_int;
+        let q1 = *p.offset(step) as c_int;
+        (vp8_kabs0(p1 - p0) as c_int > thresh) || (vp8_kabs0(q1 - q0) as c_int > thresh)
     }
 }
 
 #[inline(always)]
 unsafe fn needs_filter_rust(p: *const u8, step: isize, t: c_int) -> bool {
     unsafe {
-        let p1 = *p.offset(-2 * step) as isize;
-        let p0 = *p.offset(-step) as isize;
-        let q0 = *p.offset(0) as isize;
-        let q1 = *p.offset(step) as isize;
-        (4 * *VP8kabs0.offset(p0 - q0) as c_int + *VP8kabs0.offset(p1 - q1) as c_int) <= t
+        let p1 = *p.offset(-2 * step) as c_int;
+        let p0 = *p.offset(-step) as c_int;
+        let q0 = *p.offset(0) as c_int;
+        let q1 = *p.offset(step) as c_int;
+        (4 * vp8_kabs0(p0 - q0) as c_int + vp8_kabs0(p1 - q1) as c_int) <= t
     }
 }
 
 #[inline(always)]
 unsafe fn needs_filter2_rust(p: *const u8, step: isize, t: c_int, it: c_int) -> bool {
     unsafe {
-        let p3 = *p.offset(-4 * step) as isize;
-        let p2 = *p.offset(-3 * step) as isize;
-        let p1 = *p.offset(-2 * step) as isize;
-        let p0 = *p.offset(-step) as isize;
-        let q0 = *p.offset(0) as isize;
-        let q1 = *p.offset(step) as isize;
-        let q2 = *p.offset(2 * step) as isize;
-        let q3 = *p.offset(3 * step) as isize;
-        if (4 * *VP8kabs0.offset(p0 - q0) as c_int + *VP8kabs0.offset(p1 - q1) as c_int) > t {
+        let p3 = *p.offset(-4 * step) as c_int;
+        let p2 = *p.offset(-3 * step) as c_int;
+        let p1 = *p.offset(-2 * step) as c_int;
+        let p0 = *p.offset(-step) as c_int;
+        let q0 = *p.offset(0) as c_int;
+        let q1 = *p.offset(step) as c_int;
+        let q2 = *p.offset(2 * step) as c_int;
+        let q3 = *p.offset(3 * step) as c_int;
+        if (4 * vp8_kabs0(p0 - q0) as c_int + vp8_kabs0(p1 - q1) as c_int) > t {
             return false;
         }
-        *VP8kabs0.offset(p3 - p2) as c_int <= it
-            && *VP8kabs0.offset(p2 - p1) as c_int <= it
-            && *VP8kabs0.offset(p1 - p0) as c_int <= it
-            && *VP8kabs0.offset(q3 - q2) as c_int <= it
-            && *VP8kabs0.offset(q2 - q1) as c_int <= it
-            && *VP8kabs0.offset(q1 - q0) as c_int <= it
+        vp8_kabs0(p3 - p2) as c_int <= it
+            && vp8_kabs0(p2 - p1) as c_int <= it
+            && vp8_kabs0(p1 - p0) as c_int <= it
+            && vp8_kabs0(q3 - q2) as c_int <= it
+            && vp8_kabs0(q2 - q1) as c_int <= it
+            && vp8_kabs0(q1 - q0) as c_int <= it
     }
 }
 
@@ -990,155 +942,278 @@ unsafe fn dither_combine8x8_rust(
 
 //------------------------------------------------------------------------------
 
-pub static mut VP8Transform: VP8DecIdct2 = None;
-pub static mut VP8TransformAC3: VP8DecIdct = None;
-pub static mut VP8TransformUV: VP8DecIdct = None;
-pub static mut VP8TransformDC: VP8DecIdct = None;
-pub static mut VP8TransformDCUV: VP8DecIdct = None;
+/// Function-pointer dispatch table for VP8 decoder DSP kernels.
+#[derive(Clone, Copy)]
+pub struct Vp8DecDsp {
+    /// Inverse 4x4 DCT transform (1 or 2 blocks).
+    pub transform: VP8DecIdct2,
+    /// Simplified inverse transform when only `in[0]`, `in[1]`, and `in[4]` are non-zero.
+    pub transform_ac3: VP8DecIdct,
+    /// Inverse DC-only 4x4 transform.
+    pub transform_dc: VP8DecIdct,
+    /// Inverse Walsh-Hadamard transform for 16x16 luma DC coefficients.
+    pub transform_wht: VP8WHT,
+    /// 16x16 luma intra-prediction kernels indexed by mode.
+    pub pred_luma16: [VP8PredFunc; NUM_B_DC_MODES as usize],
+    /// 4x4 luma intra-prediction kernels indexed by mode.
+    pub pred_luma4: [VP8PredFunc; NUM_BMODES as usize],
+    /// 8x8 chroma intra-prediction kernels indexed by mode.
+    pub pred_chroma8: [VP8PredFunc; NUM_B_DC_MODES as usize],
+    /// Outer-edge vertical complex loop filter for 16-pixel luma macroblock edges.
+    pub vfilter16: VP8LumaFilterFunc,
+    /// Outer-edge horizontal complex loop filter for 16-pixel luma macroblock edges.
+    pub hfilter16: VP8LumaFilterFunc,
+    /// Outer-edge vertical complex loop filter for 8-pixel chroma macroblock edges.
+    pub vfilter8: VP8ChromaFilterFunc,
+    /// Outer-edge horizontal complex loop filter for 8-pixel chroma macroblock edges.
+    pub hfilter8: VP8ChromaFilterFunc,
+    /// Filtering 3 inner edges altogether (vertical luma).
+    pub vfilter16i: VP8LumaFilterFunc,
+    /// Filtering 3 inner edges altogether (horizontal luma).
+    pub hfilter16i: VP8LumaFilterFunc,
+    /// Filtering U and V altogether (vertical chroma inner edge).
+    pub vfilter8i: VP8ChromaFilterFunc,
+    /// Filtering U and V altogether (horizontal chroma inner edge).
+    pub hfilter8i: VP8ChromaFilterFunc,
+    /// Outer-edge vertical simple loop filter for 16-pixel luma edges.
+    pub simple_vfilter16: VP8SimpleFilterFunc,
+    /// Outer-edge horizontal simple loop filter for 16-pixel luma edges.
+    pub simple_hfilter16: VP8SimpleFilterFunc,
+    /// Filter 3 inner edges (vertical simple luma).
+    pub simple_vfilter16i: VP8SimpleFilterFunc,
+    /// Filter 3 inner edges (horizontal simple luma).
+    pub simple_hfilter16i: VP8SimpleFilterFunc,
+    /// Combines an 8x8 dithering block with `dst`.
+    pub dither_combine8x8: Option<
+        unsafe fn(
+            dither: *const u8, // WEBP_RESTRICT
+            dst: *mut u8,      // WEBP_RESTRICT
+            dst_stride: c_int,
+        ),
+    >,
+}
 
-pub static mut VP8VFilter16: VP8LumaFilterFunc = None;
-pub static mut VP8HFilter16: VP8LumaFilterFunc = None;
-pub static mut VP8VFilter8: VP8ChromaFilterFunc = None;
-pub static mut VP8HFilter8: VP8ChromaFilterFunc = None;
-/// filtering 3 inner edges altogether
-pub static mut VP8VFilter16i: VP8LumaFilterFunc = None;
-pub static mut VP8HFilter16i: VP8LumaFilterFunc = None;
-/// filtering u and v altogether
-pub static mut VP8VFilter8i: VP8ChromaFilterFunc = None;
-pub static mut VP8HFilter8i: VP8ChromaFilterFunc = None;
-pub static mut VP8SimpleVFilter16: VP8SimpleFilterFunc = None;
-pub static mut VP8SimpleHFilter16: VP8SimpleFilterFunc = None;
-/// filter 3 inner edges
-pub static mut VP8SimpleVFilter16i: VP8SimpleFilterFunc = None;
-pub static mut VP8SimpleHFilter16i: VP8SimpleFilterFunc = None;
+impl Vp8DecDsp {
+    /// Creates an empty dispatch table with all kernel slots set to `None`.
+    pub const fn new_empty() -> Self {
+        Self {
+            transform: None,
+            transform_ac3: None,
+            transform_dc: None,
+            transform_wht: None,
+            pred_luma16: [None; NUM_B_DC_MODES as usize],
+            pred_luma4: [None; NUM_BMODES as usize],
+            pred_chroma8: [None; NUM_B_DC_MODES as usize],
+            vfilter16: None,
+            hfilter16: None,
+            vfilter8: None,
+            hfilter8: None,
+            vfilter16i: None,
+            hfilter16i: None,
+            vfilter8i: None,
+            hfilter8i: None,
+            simple_vfilter16: None,
+            simple_hfilter16: None,
+            simple_vfilter16i: None,
+            simple_hfilter16i: None,
+            dither_combine8x8: None,
+        }
+    }
 
-pub static mut VP8DitherCombine8x8: Option<
-    unsafe fn(
-        dither: *const u8, // WEBP_RESTRICT
-        dst: *mut u8,      // WEBP_RESTRICT
-        dst_stride: c_int,
-    ),
-> = None;
+    fn with_rust_defaults() -> Self {
+        let mut dsp = Self::new_empty();
+        dsp.dither_combine8x8 = Some(dither_combine8x8_rust);
+        dsp.pred_luma4 = if !WEBP_NEON_OMIT_C_CODE {
+            [
+                Some(dc4_rust),
+                Some(tm4_rust),
+                Some(ve4_rust),
+                Some(he4_rust),
+                Some(rd4_rust),
+                Some(vr4_rust),
+                Some(ld4_rust),
+                Some(vl4_rust),
+                Some(hd4_rust),
+                Some(hu4_rust),
+            ]
+        } else {
+            [
+                None,
+                None,
+                None,
+                Some(he4_rust),
+                None,
+                Some(vr4_rust),
+                None,
+                Some(vl4_rust),
+                Some(hd4_rust),
+                Some(hu4_rust),
+            ]
+        };
 
-/// must be called before anything using the above
-pub unsafe fn VP8DspInit() {
+        if !WEBP_NEON_OMIT_C_CODE {
+            dsp.transform_wht = Some(transform_wht_rust);
+            dsp.transform = Some(transform_two_rust);
+            dsp.transform_dc = Some(transform_dc_rust);
+            dsp.transform_ac3 = Some(transform_ac3_rust);
+            dsp.vfilter16 = Some(vfilter16_rust);
+            dsp.vfilter16i = Some(vfilter16i_rust);
+            dsp.hfilter16 = Some(hfilter16_rust);
+            // C: !WEBP_NEON_OMIT_C_CODE || WEBP_NEON_WORK_AROUND_GCC (dec.c:778)
+            dsp.hfilter16i = Some(hfilter16i_rust);
+            dsp.vfilter8 = Some(vfilter8_rust);
+            dsp.vfilter8i = Some(v_filter8i_rust);
+            // C: !WEBP_NEON_OMIT_C_CODE || WEBP_NEON_WORK_AROUND_GCC (dec.c:778)
+            dsp.hfilter8 = Some(hfilter8_rust);
+            // C: !WEBP_NEON_OMIT_C_CODE || WEBP_NEON_WORK_AROUND_GCC (dec.c:778)
+            dsp.hfilter8i = Some(h_filter8i_rust);
+            dsp.simple_vfilter16 = Some(simple_vfilter16_rust);
+            dsp.simple_hfilter16 = Some(simple_hfilter16_rust);
+            dsp.simple_vfilter16i = Some(simple_vfilter16i_rust);
+            dsp.simple_hfilter16i = Some(simple_hfilter16i_rust);
+            dsp.pred_luma16 = [
+                Some(dc16_rust),
+                Some(tm16_rust),
+                Some(ve16_rust),
+                Some(he16_rust),
+                Some(dc16_no_top_rust),
+                Some(dc16_no_left_rust),
+                Some(dc16_no_top_left_rust),
+            ];
+            dsp.pred_chroma8 = [
+                Some(dc8uv_rust),
+                Some(tm8uv_rust),
+                Some(ve8uv_rust),
+                Some(he8uv_rust),
+                Some(dc8uv_no_top_rust),
+                Some(dc8uv_no_left_rust),
+                Some(dc8uv_no_top_left_rust),
+            ];
+        }
+        dsp
+    }
+
+    /// Returns `true` when every kernel slot in this dispatch table is populated.
+    pub fn is_complete(&self) -> bool {
+        self.transform_wht.is_some()
+            && self.transform.is_some()
+            && self.transform_dc.is_some()
+            && self.transform_ac3.is_some()
+            && self.vfilter16.is_some()
+            && self.hfilter16.is_some()
+            && self.vfilter8.is_some()
+            && self.hfilter8.is_some()
+            && self.vfilter16i.is_some()
+            && self.hfilter16i.is_some()
+            && self.vfilter8i.is_some()
+            && self.hfilter8i.is_some()
+            && self.simple_vfilter16.is_some()
+            && self.simple_hfilter16.is_some()
+            && self.simple_vfilter16i.is_some()
+            && self.simple_hfilter16i.is_some()
+            && self.pred_luma4.iter().all(Option::is_some)
+            && self.pred_luma16.iter().all(Option::is_some)
+            && self.pred_chroma8.iter().all(Option::is_some)
+            && self.dither_combine8x8.is_some()
+    }
+}
+
+const VP8_DEC_DSP_TABLE_COUNT: usize = 8;
+static VP8_DEC_DSP_TABLES: [OnceLock<Vp8DecDsp>; VP8_DEC_DSP_TABLE_COUNT] =
+    [const { OnceLock::new() }; VP8_DEC_DSP_TABLE_COUNT];
+// Stores `table_index + 1`, with `0` meaning uninitialized.
+static ACTIVE_VP8_DEC_DSP_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+#[cold]
+#[inline(never)]
+fn init_and_get_vp8_dec_dsp() -> &'static Vp8DecDsp {
+    VP8DspInit();
+    let idx = ACTIVE_VP8_DEC_DSP_SLOT
+        .load(Ordering::Acquire)
+        .checked_sub(1)
+        .expect("VP8DspInit must publish an active dispatch slot");
+    VP8_DEC_DSP_TABLES[idx]
+        .get()
+        .expect("VP8DspInit must initialize the active dispatch table")
+}
+
+/// Returns a shared reference to the active VP8 decoder DSP dispatch table,
+/// initializing it first if [`VP8DspInit`] has not yet been called.
+#[inline]
+pub fn vp8_dec_dsp() -> &'static Vp8DecDsp {
+    let slot = ACTIVE_VP8_DEC_DSP_SLOT.load(Ordering::Acquire);
+    if let Some(dsp) = slot
+        .checked_sub(1)
+        .and_then(|idx| VP8_DEC_DSP_TABLES.get(idx))
+        .and_then(OnceLock::get)
+    {
+        return dsp;
+    }
+    init_and_get_vp8_dec_dsp()
+}
+
+/// Initializes (or refreshes) the VP8 decoder DSP dispatch table for the active
+/// CPU features. [`vp8_dec_dsp`] initializes the table lazily on first use, so
+/// calling `VP8DspInit` explicitly is only needed to apply CPU-feature overrides
+/// (such as `VP8GetCPUInfo` changes in tests).
+pub fn VP8DspInit() {
     vp8_dsp_init();
 }
 
 webp_dsp_init_func!(vp8_dsp_init, {
-    unsafe {
-        VP8InitClipTables();
+    let vp8_cpu_info = get_vp8_cpu_info();
+    let has_feature = |feat: CPUFeature| vp8_cpu_info.is_some_and(|f| f(feat) != 0);
+    let use_sse2 = WEBP_USE_SSE2 && has_feature(CPUFeature::Sse2);
+    let use_sse41 = use_sse2 && WEBP_USE_SSE41 && has_feature(CPUFeature::Sse4_1);
+    let use_neon = WEBP_USE_NEON && (WEBP_NEON_OMIT_C_CODE || has_feature(CPUFeature::Neon));
+    let idx = (use_sse2 as usize) | ((use_sse41 as usize) << 1) | ((use_neon as usize) << 2);
 
-        if !WEBP_NEON_OMIT_C_CODE {
-            VP8TransformWHT = Some(transform_wht_rust);
-            VP8Transform = Some(transform_two_rust);
-            VP8TransformDC = Some(transform_dc_rust);
-            VP8TransformAC3 = Some(transform_ac3_rust);
-        }
-        VP8TransformUV = Some(transform_uv_rust);
-        VP8TransformDCUV = Some(transform_dcuv_rust);
-
-        if !WEBP_NEON_OMIT_C_CODE {
-            VP8VFilter16 = Some(vfilter16_rust);
-            VP8VFilter16i = Some(vfilter16i_rust);
-            VP8HFilter16 = Some(hfilter16_rust);
-            VP8VFilter8 = Some(vfilter8_rust);
-            VP8VFilter8i = Some(v_filter8i_rust);
-            VP8SimpleVFilter16 = Some(simple_vfilter16_rust);
-            VP8SimpleHFilter16 = Some(simple_hfilter16_rust);
-            VP8SimpleVFilter16i = Some(simple_vfilter16i_rust);
-            VP8SimpleHFilter16i = Some(simple_hfilter16i_rust);
-        }
-
-        if !WEBP_NEON_OMIT_C_CODE
-        /* || WEBP_NEON_WORK_AROUND_GCC */
-        {
-            VP8HFilter16i = Some(hfilter16i_rust);
-            VP8HFilter8 = Some(hfilter8_rust);
-            VP8HFilter8i = Some(h_filter8i_rust);
-        }
-
-        if !WEBP_NEON_OMIT_C_CODE {
-            VP8PredLuma4[0] = Some(dc4_rust);
-            VP8PredLuma4[1] = Some(tm4_rust);
-            VP8PredLuma4[2] = Some(ve4_rust);
-            VP8PredLuma4[4] = Some(rd4_rust);
-            VP8PredLuma4[6] = Some(ld4_rust);
-        }
-
-        VP8PredLuma4[3] = Some(he4_rust);
-        VP8PredLuma4[5] = Some(vr4_rust);
-        VP8PredLuma4[7] = Some(vl4_rust);
-        VP8PredLuma4[8] = Some(hd4_rust);
-        VP8PredLuma4[9] = Some(hu4_rust);
-
-        if !WEBP_NEON_OMIT_C_CODE {
-            VP8PredLuma16[0] = Some(dc16_rust);
-            VP8PredLuma16[1] = Some(tm16_rust);
-            VP8PredLuma16[2] = Some(ve16_rust);
-            VP8PredLuma16[3] = Some(he16_rust);
-            VP8PredLuma16[4] = Some(dc16_no_top_rust);
-            VP8PredLuma16[5] = Some(dc16_no_left_rust);
-            VP8PredLuma16[6] = Some(dc16_no_top_left_rust);
-
-            VP8PredChroma8[0] = Some(dc8uv_rust);
-            VP8PredChroma8[1] = Some(tm8uv_rust);
-            VP8PredChroma8[2] = Some(ve8uv_rust);
-            VP8PredChroma8[3] = Some(he8uv_rust);
-            VP8PredChroma8[4] = Some(dc8uv_no_top_rust);
-            VP8PredChroma8[5] = Some(dc8uv_no_left_rust);
-            VP8PredChroma8[6] = Some(dc8uv_no_top_left_rust);
-        }
-
-        VP8DitherCombine8x8 = Some(dither_combine8x8_rust);
-
-        // If defined, use CPUInfo() to overwrite some pointers with faster versions.
-        if let Some(cpu_info_func) = VP8GetCPUInfo {
-            if WEBP_USE_SSE2 {
-                if cpu_info_func(CPUFeature::Sse2) != 0 {
-                    VP8DspInitSSE2();
-                    if WEBP_USE_SSE41 {
-                        if cpu_info_func(CPUFeature::Sse4_1) != 0 {
-                            VP8DspInitSSE41();
-                        }
-                    }
-                }
+    VP8_DEC_DSP_TABLES[idx].get_or_init(|| {
+        let mut dsp = Vp8DecDsp::with_rust_defaults();
+        if use_sse2 {
+            VP8DspInitSSE2(&mut dsp);
+            if use_sse41 {
+                VP8DspInitSSE41(&mut dsp);
             }
         }
+        if use_neon {
+            VP8DspInitNEON(&mut dsp);
+        }
+        debug_assert!(dsp.is_complete());
+        dsp
+    });
 
-        if WEBP_USE_NEON {
-            if WEBP_NEON_OMIT_C_CODE
-                || VP8GetCPUInfo.map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0)
-            {
-                VP8DspInitNEON();
-            }
-        }
-
-        debug_assert!(ptr::read(&raw const VP8TransformWHT).is_some());
-        debug_assert!(ptr::read(&raw const VP8Transform).is_some());
-        debug_assert!(ptr::read(&raw const VP8TransformDC).is_some());
-        debug_assert!(ptr::read(&raw const VP8TransformAC3).is_some());
-        debug_assert!(ptr::read(&raw const VP8TransformUV).is_some());
-        debug_assert!(ptr::read(&raw const VP8TransformDCUV).is_some());
-        debug_assert!(ptr::read(&raw const VP8VFilter16).is_some());
-        debug_assert!(ptr::read(&raw const VP8HFilter16).is_some());
-        debug_assert!(ptr::read(&raw const VP8VFilter8).is_some());
-        debug_assert!(ptr::read(&raw const VP8HFilter8).is_some());
-        debug_assert!(ptr::read(&raw const VP8VFilter16i).is_some());
-        debug_assert!(ptr::read(&raw const VP8HFilter16i).is_some());
-        debug_assert!(ptr::read(&raw const VP8VFilter8i).is_some());
-        debug_assert!(ptr::read(&raw const VP8HFilter8i).is_some());
-        debug_assert!(ptr::read(&raw const VP8SimpleVFilter16).is_some());
-        debug_assert!(ptr::read(&raw const VP8SimpleHFilter16).is_some());
-        debug_assert!(ptr::read(&raw const VP8SimpleVFilter16i).is_some());
-        debug_assert!(ptr::read(&raw const VP8SimpleHFilter16i).is_some());
-        for i in 0..(NUM_BMODES as usize) {
-            debug_assert!(VP8PredLuma4[i].is_some());
-        }
-        for i in 0..(NUM_B_DC_MODES as usize) {
-            debug_assert!(VP8PredLuma16[i].is_some());
-            debug_assert!(VP8PredChroma8[i].is_some());
-        }
-        debug_assert!(ptr::read(&raw const VP8DitherCombine8x8).is_some());
-    }
+    ACTIVE_VP8_DEC_DSP_SLOT.store(idx + 1, Ordering::Release);
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_vp8_dsp_init_populates_complete_dispatch_table() -> Result<()> {
+        verify_false!(Vp8DecDsp::new_empty().is_complete())?;
+        VP8DspInit();
+        verify_true!(vp8_dec_dsp().is_complete())?;
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gtest]
+    fn test_vp8_dsp_init_concurrent() -> Result<()> {
+        const NUM_THREADS: usize = 4;
+        let barrier = std::sync::Barrier::new(NUM_THREADS);
+        std::thread::scope(|s| {
+            for _ in 0..NUM_THREADS {
+                s.spawn(|| {
+                    barrier.wait();
+                    VP8DspInit();
+                    assert!(vp8_dec_dsp().is_complete());
+                });
+            }
+        });
+        verify_true!(vp8_dec_dsp().is_complete())?;
+        Ok(())
+    }
+}

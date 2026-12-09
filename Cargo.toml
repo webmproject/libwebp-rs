@@ -23,7 +23,7 @@ libc = "0.2"
 libsharpyuv-rs = { path = "sharpyuv", default-features = false }
 
 [features]
-default = ["capi_prefix", "fancy_upsampling", "webp_use_thread", "webp_near_lossless", "use_static_tables", "use_gamma_compression", "use_inverse_alpha_table", "have_png", "have_jpeg", "have_tiff", "webp_have_gif"]
+default = ["capi_prefix", "fancy_upsampling", "webp_use_thread", "webp_near_lossless", "use_static_tables", "use_gamma_compression", "use_inverse_alpha_table", "webp_have_gif"]
 capi_prefix = ["libsharpyuv-rs/capi_prefix"]
 fancy_upsampling = []
 webp_use_thread = ["libsharpyuv-rs/webp_use_thread"]
@@ -49,7 +49,6 @@ webp_disable_token_buffer = []
 webp_have_slow_clz_ctz = []
 webp_have_neon_rtcd = ["libsharpyuv-rs/webp_have_neon_rtcd"]
 webp_max_allocable_memory_53m = []
-chrome = []
 fast_unsafe = ["libsharpyuv-rs/fast_unsafe"]
 webp_msan = ["libsharpyuv-rs/webp_msan"]
 have_png = []

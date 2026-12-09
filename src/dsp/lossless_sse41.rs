@@ -9,8 +9,8 @@
 
 use crate::dsp::{
     vp8l_convert_bgra_to_bgr_rust, vp8l_convert_bgra_to_rgb_rust,
-    vp8l_transform_color_inverse_rust, VP8LConvertBGRAToBGR, VP8LConvertBGRAToRGB,
-    VP8LConvertBGRAToRGB_SSE, VP8LMultipliers, VP8LTransformColorInverse,
+    vp8l_transform_color_inverse_rust, VP8LConvertBGRAToBGR, VP8LConvertBGRAToBGR_SSE,
+    VP8LConvertBGRAToRGB, VP8LConvertBGRAToRGB_SSE, VP8LMultipliers, VP8LTransformColorInverse,
     VP8LTransformColorInverse_SSE,
 };
 use libc::c_int;
@@ -75,8 +75,8 @@ unsafe fn transform_color_inverse_sse41(
 #[inline(always)]
 #[cfg(target_feature = "sse4.1")]
 unsafe fn argb_to_rgb_sse41(
-    in_: &mut *const __m128i,
-    out: &mut *mut __m128i,
+    src: &mut *const u32,
+    dst: &mut *mut u8,
     num_pixels: &mut c_int,
     perm0: __m128i,
     perm1: __m128i,
@@ -85,10 +85,10 @@ unsafe fn argb_to_rgb_sse41(
 ) {
     unsafe {
         while *num_pixels >= 16 {
-            let in0 = _mm_loadu_si128((*in_).add(0));
-            let in1 = _mm_loadu_si128((*in_).add(1));
-            let in2 = _mm_loadu_si128((*in_).add(2));
-            let in3 = _mm_loadu_si128((*in_).add(3));
+            let in0 = _mm_loadu_si128((*src).add(0) as *const __m128i);
+            let in1 = _mm_loadu_si128((*src).add(4) as *const __m128i);
+            let in2 = _mm_loadu_si128((*src).add(8) as *const __m128i);
+            let in3 = _mm_loadu_si128((*src).add(12) as *const __m128i);
             let a0 = _mm_shuffle_epi8(in0, perm0);
             let a1 = _mm_shuffle_epi8(in1, perm1);
             let a2 = _mm_shuffle_epi8(in2, perm2);
@@ -96,11 +96,11 @@ unsafe fn argb_to_rgb_sse41(
             let b0 = _mm_blend_epi16(a0, a1, 0xc0);
             let b1 = _mm_blend_epi16(a1, a2, 0xf0);
             let b2 = _mm_blend_epi16(a2, a3, 0xfc);
-            _mm_storeu_si128((*out).add(0), b0);
-            _mm_storeu_si128((*out).add(1), b1);
-            _mm_storeu_si128((*out).add(2), b2);
-            *in_ = (*in_).add(4);
-            *out = (*out).add(3);
+            _mm_storeu_si128((*dst).add(0) as *mut __m128i, b0);
+            _mm_storeu_si128((*dst).add(16) as *mut __m128i, b1);
+            _mm_storeu_si128((*dst).add(32) as *mut __m128i, b2);
+            *src = (*src).add(16);
+            *dst = (*dst).add(48);
             *num_pixels -= 16;
         }
     }
@@ -108,46 +108,42 @@ unsafe fn argb_to_rgb_sse41(
 
 #[cfg(target_feature = "sse4.1")]
 unsafe fn convert_bgra_to_rgb_sse41(
-    src: *const u32, // WEBP_RESTRICT
+    mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
-    dst: *mut u8, // WEBP_RESTRICT
+    mut dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
-        let mut in_ = src as *const __m128i;
-        let mut out = dst as *mut __m128i;
         let perm0 = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
         let perm1 = _mm_shuffle_epi32(perm0, 0x39);
         let perm2 = _mm_shuffle_epi32(perm0, 0x4e);
         let perm3 = _mm_shuffle_epi32(perm0, 0x93);
 
-        argb_to_rgb_sse41(&mut in_, &mut out, &mut num_pixels, perm0, perm1, perm2, perm3);
+        argb_to_rgb_sse41(&mut src, &mut dst, &mut num_pixels, perm0, perm1, perm2, perm3);
 
         // left-overs
         if num_pixels > 0 {
-            vp8l_convert_bgra_to_rgb_rust(in_.cast(), num_pixels, out.cast());
+            vp8l_convert_bgra_to_rgb_rust(src, num_pixels, dst);
         }
     }
 }
 
 #[cfg(target_feature = "sse4.1")]
 unsafe fn convert_bgra_to_bgr_sse41(
-    src: *const u32, // WEBP_RESTRICT
+    mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
-    dst: *mut u8, // WEBP_RESTRICT
+    mut dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
-        let mut in_ = src as *const __m128i;
-        let mut out = dst as *mut __m128i;
         let perm0 = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
         let perm1 = _mm_shuffle_epi32(perm0, 0x39);
         let perm2 = _mm_shuffle_epi32(perm0, 0x4e);
         let perm3 = _mm_shuffle_epi32(perm0, 0x93);
 
-        argb_to_rgb_sse41(&mut in_, &mut out, &mut num_pixels, perm0, perm1, perm2, perm3);
+        argb_to_rgb_sse41(&mut src, &mut dst, &mut num_pixels, perm0, perm1, perm2, perm3);
 
         // left-overs
         if num_pixels > 0 {
-            vp8l_convert_bgra_to_bgr_rust(in_.cast(), num_pixels, out.cast());
+            vp8l_convert_bgra_to_bgr_rust(src, num_pixels, dst);
         }
     }
 }
@@ -165,6 +161,7 @@ pub unsafe fn VP8LDspInitSSE41() {
         // SSE exports for AVX and above.
         VP8LTransformColorInverse_SSE = Some(transform_color_inverse_sse41);
         VP8LConvertBGRAToRGB_SSE = Some(convert_bgra_to_rgb_sse41);
+        VP8LConvertBGRAToBGR_SSE = Some(convert_bgra_to_bgr_sse41);
     }
 }
 

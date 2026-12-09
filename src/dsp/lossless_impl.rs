@@ -9,8 +9,8 @@
 
 use crate::dec::VP8LTransform;
 use crate::dsp::{
-    vp8_get_alpha_index, vp8_get_alpha_value, vp8_get_argb_index, vp8_get_argb_value,
-    vp8l_add_pixels, vp8l_sub_sample_size, CPUFeature, VP8GetCPUInfo, VP8LConvertFunc,
+    get_vp8_cpu_info, vp8_get_alpha_index, vp8_get_alpha_value, vp8_get_argb_index,
+    vp8_get_argb_value, vp8l_add_pixels, vp8l_sub_sample_size, CPUFeature, VP8LConvertFunc,
     VP8LDspInitAVX2, VP8LDspInitNEON, VP8LDspInitSSE2, VP8LDspInitSSE41, VP8LMapARGBFunc,
     VP8LMapAlphaFunc, VP8LMultipliers, VP8LPredictorAddSubFunc, VP8LPredictorFunc,
     VP8LProcessDecBlueAndRedFunc, VP8LTransformColorInverseFunc, WebPApplyAlphaMultiply,
@@ -433,24 +433,71 @@ macro_rules! color_index_inverse {
 
                 if bits_per_pixel < 8 {
                     let pixels_per_byte = 1 << (*transform).bits;
-                    let count_mask = pixels_per_byte - 1;
                     let bit_mask = (1 << bits_per_pixel) - 1;
 
                     for _y in y_start..y_end {
-                        let mut packed_pixels: u32 = 0;
-                        for x in 0..width {
-                            /* We need to load fresh 'packed_pixels' once every                */
-                            /* 'pixels_per_byte' increments of x. Fortunately, pixels_per_byte */
-                            /* is a power of 2, so can just use a mask for that, instead of    */
-                            /* decrementing a counter.                                         */
-                            if (x & count_mask) == 0 {
-                                packed_pixels = $get_index(*src) as u32;
-                                src = src.add(1);
+                        let mut x = 0;
+                        while x + pixels_per_byte <= width {
+                            let mut packed = $get_index(*src) as u32;
+                            src = src.add(1);
+                            match bits_per_pixel {
+                                1 => {
+                                    *dst = $get_value(*color_map.add((packed & 1) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 1;
+                                    *dst = $get_value(*color_map.add((packed & 1) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 1;
+                                    *dst = $get_value(*color_map.add((packed & 1) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 1;
+                                    *dst = $get_value(*color_map.add((packed & 1) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 1;
+                                    *dst = $get_value(*color_map.add((packed & 1) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 1;
+                                    *dst = $get_value(*color_map.add((packed & 1) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 1;
+                                    *dst = $get_value(*color_map.add((packed & 1) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 1;
+                                    *dst = $get_value(*color_map.add((packed & 1) as usize));
+                                    dst = dst.add(1);
+                                }
+                                2 => {
+                                    *dst = $get_value(*color_map.add((packed & 3) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 2;
+                                    *dst = $get_value(*color_map.add((packed & 3) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 2;
+                                    *dst = $get_value(*color_map.add((packed & 3) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 2;
+                                    *dst = $get_value(*color_map.add((packed & 3) as usize));
+                                    dst = dst.add(1);
+                                }
+                                _ => {
+                                    *dst = $get_value(*color_map.add((packed & 15) as usize));
+                                    dst = dst.add(1);
+                                    packed >>= 4;
+                                    *dst = $get_value(*color_map.add((packed & 15) as usize));
+                                    dst = dst.add(1);
+                                }
                             }
-
-                            *dst = $get_value(*color_map.add((packed_pixels & bit_mask) as usize));
-                            dst = dst.add(1);
-                            packed_pixels >>= bits_per_pixel;
+                            x += pixels_per_byte;
+                        }
+                        if x < width {
+                            let mut packed = $get_index(*src) as u32;
+                            src = src.add(1);
+                            while x < width {
+                                *dst = $get_value(*color_map.add((packed & bit_mask) as usize));
+                                dst = dst.add(1);
+                                packed >>= bits_per_pixel;
+                                x += 1;
+                            }
                         }
                     }
                 } else {
@@ -760,6 +807,7 @@ pub static mut VP8LConvertBGRAToRGBA_SSE: VP8LConvertFunc = None;
 pub static mut VP8LConvertBGRAToRGBA4444: VP8LConvertFunc = None;
 pub static mut VP8LConvertBGRAToRGB565: VP8LConvertFunc = None;
 pub static mut VP8LConvertBGRAToBGR: VP8LConvertFunc = None;
+pub static mut VP8LConvertBGRAToBGR_SSE: VP8LConvertFunc = None;
 
 pub static mut VP8LMapColor32b: VP8LMapARGBFunc = None;
 pub static mut VP8LMapColor8b: VP8LMapAlphaFunc = None;
@@ -849,7 +897,8 @@ webp_dsp_init_func!(vp8l_dsp_init, {
         VP8LMapColor8b = Some(map_alpha_rust);
 
         // If defined, use CPUInfo() to overwrite some pointers with faster versions.
-        if let Some(cpu_info) = VP8GetCPUInfo {
+        let vp8_cpu_info = get_vp8_cpu_info();
+        if let Some(cpu_info) = vp8_cpu_info {
             if WEBP_USE_SSE2 {
                 if cpu_info(CPUFeature::Sse2) != 0 {
                     VP8LDspInitSSE2();
@@ -867,7 +916,7 @@ webp_dsp_init_func!(vp8l_dsp_init, {
 
         if WEBP_USE_NEON {
             if WEBP_NEON_OMIT_C_CODE
-                || VP8GetCPUInfo.map_or(false, |cpu_info| cpu_info(CPUFeature::Neon) != 0)
+                || vp8_cpu_info.map_or(false, |cpu_info| cpu_info(CPUFeature::Neon) != 0)
             {
                 VP8LDspInitNEON();
             }

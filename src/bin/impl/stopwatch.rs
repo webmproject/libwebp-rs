@@ -7,35 +7,16 @@
 //
 //! Helper functions to measure elapsed time.
 
+#![deny(unsafe_code)]
+
 use std::time::Instant;
 
 /// Monotonic stopwatch for measuring elapsed wall-clock time in seconds.
 #[derive(Debug, Copy, Clone, Default)]
 pub struct Stopwatch(Option<Instant>);
 
-/// Resets `watch` to the current monotonic timestamp.
-#[inline]
-#[allow(non_snake_case)]
-pub fn StopwatchReset(watch: &mut Stopwatch) {
-    watch.reset();
-}
-
-/// Returns elapsed seconds since the previous reset and resets `watch` to now.
-///
-/// Returns `0.0` if `watch` has not been reset yet.
-#[inline]
-#[allow(non_snake_case)]
-pub fn StopwatchReadAndReset(watch: &mut Stopwatch) -> f64 {
-    watch.read_and_reset()
-}
-
-// -----------------------------------------------------------------------------
-// ==== RUST PORT ====
-// -----------------------------------------------------------------------------
-
 impl Stopwatch {
-    /// Creates an unstarted stopwatch. Call [`Stopwatch::reset`] or
-    /// [`StopwatchReset`] to start timing.
+    /// Creates an unstarted stopwatch. Call [`Stopwatch::reset`] to start timing.
     #[must_use]
     #[inline]
     pub const fn new() -> Self {

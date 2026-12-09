@@ -177,10 +177,7 @@ fn compare_background_color(bg1: u32, bg2: u32, premultiply: c_int) -> bool {
         }
     }
     if bg1 != bg2 {
-        let _ = writeln!(
-            io::stderr(),
-            "Background color mismatch: 0x{bg1:08x} vs 0x{bg2:08x}"
-        );
+        let _ = writeln!(io::stderr(), "Background color mismatch: 0x{bg1:08x} vs 0x{bg2:08x}");
         return false;
     }
     true
@@ -202,16 +199,8 @@ unsafe fn compare_animated_image_pair(
     let mut ok = true;
     let is_multi_frame_image = img1.num_frames > 1;
 
-    ok &= compare_values(
-        img1.canvas_width,
-        img2.canvas_width,
-        "Canvas width mismatch",
-    );
-    ok &= compare_values(
-        img1.canvas_height,
-        img2.canvas_height,
-        "Canvas height mismatch",
-    );
+    ok &= compare_values(img1.canvas_width, img2.canvas_width, "Canvas width mismatch");
+    ok &= compare_values(img1.canvas_height, img2.canvas_height, "Canvas height mismatch");
     ok &= compare_values(img1.num_frames, img2.num_frames, "Frame count mismatch");
     if !ok {
         return false; // These are fatal failures, can't proceed.
@@ -284,11 +273,7 @@ unsafe fn compare_animated_image_pair(
                 ok = false;
             }
         } else if max_diff != 0 {
-            let _ = writeln!(
-                io::stderr(),
-                "Frame #{}, max pixel diff: {max_diff}",
-                i as i32
-            );
+            let _ = writeln!(io::stderr(), "Frame #{}, max pixel diff: {max_diff}", i as i32);
             ok = false;
         }
     }
@@ -296,33 +281,19 @@ unsafe fn compare_animated_image_pair(
 }
 
 fn help() {
-    write_stdout(format_args!(
-        "Usage: anim_diff <image1> <image2> [options]\n"
-    ));
+    write_stdout(format_args!("Usage: anim_diff <image1> <image2> [options]\n"));
     write_stdout(format_args!("\nOptions:\n"));
-    write_stdout(format_args!(
-        "  -dump_frames <folder> dump decoded frames in PAM format\n"
-    ));
-    write_stdout(format_args!(
-        "  -min_psnr <float> ... minimum per-frame PSNR\n"
-    ));
-    write_stdout(format_args!(
-        "  -raw_comparison ..... if this flag is not used, RGB is\n"
-    ));
-    write_stdout(format_args!(
-        "                        premultiplied before comparison\n"
-    ));
-    write_stdout(format_args!(
-        "  -max_diff <int> ..... maximum allowed difference per channel\n"
-    ));
+    write_stdout(format_args!("  -dump_frames <folder> dump decoded frames in PAM format\n"));
+    write_stdout(format_args!("  -min_psnr <float> ... minimum per-frame PSNR\n"));
+    write_stdout(format_args!("  -raw_comparison ..... if this flag is not used, RGB is\n"));
+    write_stdout(format_args!("                        premultiplied before comparison\n"));
+    write_stdout(format_args!("  -max_diff <int> ..... maximum allowed difference per channel\n"));
     write_stdout(format_args!(
         "                        between corresponding pixels in subsequent\n"
     ));
     write_stdout(format_args!("                        frames\n"));
     write_stdout(format_args!("  -h .................. this help\n"));
-    write_stdout(format_args!(
-        "  -version ............ print version number and exit\n"
-    ));
+    write_stdout(format_args!("  -version ............ print version number and exit\n"));
 }
 
 /// Entry point matching C `main(int argc, const char* argv[])`.
@@ -455,9 +426,8 @@ pub unsafe fn anim_diff_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     let dump_folder_wide =
         (!dump_folder.is_null()).then(|| unsafe { cstr_to_wide_nul(dump_folder) });
     #[cfg(target_os = "windows")]
-    let dump_folder_platform: *const c_char = dump_folder_wide
-        .as_ref()
-        .map_or(ptr::null(), |w| w.as_ptr().cast::<c_char>());
+    let dump_folder_platform: *const c_char =
+        dump_folder_wide.as_ref().map_or(ptr::null(), |w| w.as_ptr().cast::<c_char>());
     #[cfg(not(target_os = "windows"))]
     let dump_folder_platform: *const c_char = dump_folder;
 
@@ -503,12 +473,8 @@ pub unsafe fn anim_diff_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     }
 
     // SAFETY: `files[0]` and `files[1]` are valid C strings.
-    let (file0_bytes, file1_bytes) = unsafe {
-        (
-            CStr::from_ptr(files[0]).to_bytes(),
-            CStr::from_ptr(files[1]).to_bytes(),
-        )
-    };
+    let (file0_bytes, file1_bytes) =
+        unsafe { (CStr::from_ptr(files[0]).to_bytes(), CStr::from_ptr(files[1]).to_bytes()) };
     // SAFETY: `images.0[0]` and `images.0[1]` were populated by `ReadAnimatedImage` and only
     // compacted in-place by `minimize_animation_frames`.
     if !unsafe { compare_animated_image_pair(&images.0[0], &images.0[1], premultiply, min_psnr) } {
@@ -543,9 +509,7 @@ fn main() -> std::process::ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let c_args: Vec<CString> = std::env::args_os()
-        .map(|arg| os_str_to_cstring(&arg))
-        .collect();
+    let c_args: Vec<CString> = std::env::args_os().map(|arg| os_str_to_cstring(&arg)).collect();
     let mut c_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
     // SAFETY: `c_ptrs` has length `c_args.len()`, and every element points to a NUL-terminated
     // `CString` kept alive in `c_args` for the duration of `anim_diff_main`.
@@ -622,11 +586,7 @@ fn flush_stdio() {
 #[cfg(target_os = "windows")]
 unsafe fn cstr_to_wide_nul(ptr: *const c_char) -> Vec<u16> {
     // SAFETY: Caller guarantees `ptr` points to a valid NUL-terminated C string.
-    unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().encode_utf16().chain(Some(0)).collect()
 }
 
 /// Converts a command-line [`OsStr`] argument into a NUL-terminated [`CString`].
@@ -679,26 +639,10 @@ mod tests {
         let mut buf2 = [9_u8, 8, 7, 255];
         let mut buf3 = [9_u8, 8, 7, 255];
         let mut frames = [
-            DecodedFrame {
-                rgba: buf0.as_mut_ptr(),
-                duration: 50,
-                is_key_frame: 1,
-            },
-            DecodedFrame {
-                rgba: buf1.as_mut_ptr(),
-                duration: 70,
-                is_key_frame: 0,
-            },
-            DecodedFrame {
-                rgba: buf2.as_mut_ptr(),
-                duration: c_int::MAX - 10,
-                is_key_frame: 0,
-            },
-            DecodedFrame {
-                rgba: buf3.as_mut_ptr(),
-                duration: 20,
-                is_key_frame: 0,
-            },
+            DecodedFrame { rgba: buf0.as_mut_ptr(), duration: 50, is_key_frame: 1 },
+            DecodedFrame { rgba: buf1.as_mut_ptr(), duration: 70, is_key_frame: 0 },
+            DecodedFrame { rgba: buf2.as_mut_ptr(), duration: c_int::MAX - 10, is_key_frame: 0 },
+            DecodedFrame { rgba: buf3.as_mut_ptr(), duration: 20, is_key_frame: 0 },
         ];
         let mut img = AnimatedImage {
             format: AnimatedFileFormat::ANIM_WEBP,
@@ -735,31 +679,17 @@ mod tests {
 
     #[gtest]
     fn compare_animated_image_pair_handles_gif_max_loop_count_workaround() {
-        let mut px1 = [10_u8, 20, 30, 255];
-        let mut px2 = [40_u8, 50, 60, 255];
+        let mut gif_px1 = [10_u8, 20, 30, 255];
+        let mut gif_px2 = [40_u8, 50, 60, 255];
+        let mut webp_px1 = [10_u8, 20, 30, 255];
+        let mut webp_px2 = [40_u8, 50, 60, 255];
         let mut frames1 = [
-            DecodedFrame {
-                rgba: px1.as_mut_ptr(),
-                duration: 100,
-                is_key_frame: 1,
-            },
-            DecodedFrame {
-                rgba: px2.as_mut_ptr(),
-                duration: 100,
-                is_key_frame: 1,
-            },
+            DecodedFrame { rgba: gif_px1.as_mut_ptr(), duration: 100, is_key_frame: 1 },
+            DecodedFrame { rgba: gif_px2.as_mut_ptr(), duration: 100, is_key_frame: 1 },
         ];
         let mut frames2 = [
-            DecodedFrame {
-                rgba: px1.as_mut_ptr(),
-                duration: 100,
-                is_key_frame: 1,
-            },
-            DecodedFrame {
-                rgba: px2.as_mut_ptr(),
-                duration: 100,
-                is_key_frame: 1,
-            },
+            DecodedFrame { rgba: webp_px1.as_mut_ptr(), duration: 100, is_key_frame: 1 },
+            DecodedFrame { rgba: webp_px2.as_mut_ptr(), duration: 100, is_key_frame: 1 },
         ];
         let gif_img = AnimatedImage {
             format: AnimatedFileFormat::ANIM_GIF,
@@ -781,17 +711,15 @@ mod tests {
             num_frames: 2,
             raw_mem: ptr::null_mut(),
         };
-        // SAFETY: `gif_img` and `webp_img` have `num_frames == 2` valid `DecodedFrame` entries,
-        // each with a 4-byte (`1 * 4 * 1`) initialized `rgba` buffer.
-        expect_eq!(
-            unsafe { compare_animated_image_pair(&gif_img, &webp_img, 1, 0.0) },
-            true
-        );
-        // SAFETY: Same as above.
-        expect_eq!(
-            unsafe { compare_animated_image_pair(&webp_img, &gif_img, 1, 0.0) },
-            true
-        );
+        // SAFETY: `frames1` and `frames2` are live, aligned arrays of 2 initialized `DecodedFrame`
+        // entries, and each `rgba` points to a distinct, live, 4-byte (`1 * 4 * 1`) initialized
+        // buffer (`gif_px1`, `gif_px2`, `webp_px1`, `webp_px2`) with no mutation during the call.
+        let forward_match = unsafe { compare_animated_image_pair(&gif_img, &webp_img, 1, 0.0) };
+        expect_eq!(forward_match, true);
+        // SAFETY: `frames1`, `frames2`, and all four 4-byte `rgba` buffers remain live and
+        // unmodified after the first read-only comparison.
+        let reverse_match = unsafe { compare_animated_image_pair(&webp_img, &gif_img, 1, 0.0) };
+        expect_eq!(reverse_match, true);
     }
 
     #[gtest]
@@ -801,10 +729,7 @@ mod tests {
         expect_eq!(code_h, 0);
         expect_eq!(code_help, 0);
         expect_eq!(out_h, out_help);
-        expect_eq!(
-            out_h.contains("Usage: anim_diff <image1> <image2> [options]"),
-            true
-        );
+        expect_eq!(out_h.contains("Usage: anim_diff <image1> <image2> [options]"), true);
         for opt in [
             "-dump_frames <folder>",
             "-min_psnr <float>",
@@ -839,10 +764,7 @@ mod tests {
     // Test Utilities
 
     fn run_cli(args: &[&str]) -> c_int {
-        let c_args: Vec<CString> = args
-            .iter()
-            .map(|s| os_str_to_cstring(OsStr::new(*s)))
-            .collect();
+        let c_args: Vec<CString> = args.iter().map(|s| os_str_to_cstring(OsStr::new(*s))).collect();
         let mut c_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         // SAFETY: `c_ptrs` has length `c_args.len()`, and every element points to a NUL-terminated
         // `CString` kept alive in `c_args` for the duration of `anim_diff_main`.

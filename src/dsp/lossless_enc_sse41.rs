@@ -28,36 +28,48 @@ use std::arch::x86_64::{
 
 #[inline(always)]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn horizontal_sum_sse41(mut cost: __m128i) -> u32 {
-    unsafe {
-        cost = _mm_add_epi32(cost, _mm_srli_si128(cost, 8));
-        cost = _mm_add_epi32(cost, _mm_srli_si128(cost, 4));
-        _mm_cvtsi128_si32(cost) as u32
-    }
+fn horizontal_sum_sse41(mut cost: __m128i) -> u32 {
+    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    let hi = unsafe { _mm_srli_si128(cost, 8) };
+    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    cost = unsafe { _mm_add_epi32(cost, hi) };
+    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    let hi4 = unsafe { _mm_srli_si128(cost, 4) };
+    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    cost = unsafe { _mm_add_epi32(cost, hi4) };
+    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    unsafe { _mm_cvtsi128_si32(cost) as u32 }
 }
 
 #[cfg(target_feature = "sse4.1")]
-unsafe fn extra_cost_sse41(a: *const u32, length: c_int) -> u32 {
-    unsafe {
-        let mut cost = _mm_set_epi32(
-            (2 * *a.add(7)) as i32,
-            (2 * *a.add(6)) as i32,
-            *a.add(5) as i32,
-            *a.add(4) as i32,
-        );
-        debug_assert!(length % 8 == 0);
+fn extra_cost_sse41(a: &[u32]) -> u32 {
+    debug_assert!(a.len().is_multiple_of(8));
+    let Some(&[a4, a5, a6, a7]) = a.get(4..8) else {
+        return 0;
+    };
+    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    let mut cost = unsafe {
+        _mm_set_epi32(a7.wrapping_mul(2) as i32, a6.wrapping_mul(2) as i32, a5 as i32, a4 as i32)
+    };
 
-        for i in (8..=(length - 8)).step_by(8) {
-            let j = (i - 2) >> 1;
-            let a0 = _mm_loadu_si128(a.add(i as usize) as *const __m128i);
-            let a1 = _mm_loadu_si128(a.add(i as usize + 4) as *const __m128i);
-            let w = _mm_set_epi32(j + 3, j + 2, j + 1, j);
-            let a2 = _mm_hadd_epi32(a0, a1);
-            let mul = _mm_mullo_epi32(a2, w);
-            cost = _mm_add_epi32(mul, cost);
-        }
-        horizontal_sum_sse41(cost)
+    for (idx, chunk) in a[8..].chunks_exact(8).enumerate() {
+        let j = (idx as c_int) * 4 + 3;
+        // SAFETY: `chunks_exact(8)` yields 8 `u32` elements (32 valid, readable bytes), so reading
+        // 16 bytes from the start of `chunk` is within bounds for `_mm_loadu_si128`.
+        let a0 = unsafe { _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>()) };
+        // SAFETY: `chunk` has 8 `u32` elements, so `chunk[4..]` has 4 `u32` elements (16 valid,
+        // readable bytes) within the same slice allocation for `_mm_loadu_si128`.
+        let a1 = unsafe { _mm_loadu_si128(chunk[4..].as_ptr().cast::<__m128i>()) };
+        // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+        let w = unsafe { _mm_set_epi32(j + 3, j + 2, j + 1, j) };
+        // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSSE3 support.
+        let a2 = unsafe { _mm_hadd_epi32(a0, a1) };
+        // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which enables SSE4.1.
+        let mul = unsafe { _mm_mullo_epi32(a2, w) };
+        // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+        cost = unsafe { _mm_add_epi32(mul, cost) };
     }
+    horizontal_sum_sse41(cost)
 }
 
 //------------------------------------------------------------------------------
@@ -114,7 +126,7 @@ unsafe fn collect_color_blue_transforms_sse41(
         let perm = _mm_setr_epi8(-1, 1, -1, 2, -1, 5, -1, 6, -1, 9, -1, 10, -1, 13, -1, 14);
         if tile_width >= 4 {
             for y in 0..tile_height {
-                let src = argb.add((y * stride) as usize);
+                let src = argb.offset(y as isize * stride as isize);
                 let a1 = _mm_loadu_si128(src as *const __m128i);
                 let b1 = _mm_shuffle_epi8(a1, perm);
                 let c1 = _mm_mulhi_epi16(b1, mult);
@@ -168,7 +180,7 @@ unsafe fn collect_color_red_transforms_sse41(
         let mask_g = _mm_set1_epi32(0x0000ff00);
         if tile_width >= 4 {
             for y in 0..tile_height {
-                let src = argb.add((y * stride) as usize);
+                let src = argb.offset(y as isize * stride as isize);
                 let a1 = _mm_loadu_si128(src as *const __m128i);
                 let b1 = _mm_and_si128(a1, mask_g);
                 let c1 = _mm_madd_epi16(b1, mult);
@@ -226,3 +238,21 @@ pub unsafe fn VP8LEncDspInitSSE41() {
 
 #[cfg(not(target_feature = "sse4.1"))]
 pub unsafe fn VP8LEncDspInitSSE41() {}
+
+#[cfg(test)]
+#[cfg(target_feature = "sse4.1")]
+mod tests {
+    use super::*;
+    use crate::dsp::extra_cost_rust;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_extra_cost_sse41_matches_rust() -> Result<()> {
+        verify_eq!(extra_cost_sse41(&[]), 0)?;
+        let pop24: Vec<u32> = (1..=24).collect();
+        verify_eq!(extra_cost_sse41(&pop24), extra_cost_rust(&pop24))?;
+        let pop40: Vec<u32> = (10..50).collect();
+        verify_eq!(extra_cost_sse41(&pop40), extra_cost_rust(&pop40))?;
+        Ok(())
+    }
+}

@@ -15,7 +15,7 @@ use crate::dec::{
     DEC_REV_VERSION, MB_FEATURE_TREE_PROBS, NUM_MB_SEGMENTS, NUM_MODE_LF_DELTAS, NUM_REF_LF_DELTAS,
     VP8MB,
 };
-use crate::dsp::{CPUFeature, VP8GetCPUInfo, VP8TransformWHT};
+use crate::dsp::{get_vp8_cpu_info, vp8_dec_dsp, CPUFeature, VP8WHT};
 use crate::utils::{
     vp8_get, vp8_get_bit, vp8_get_bit_alt, vp8_get_signed, vp8_get_signed_value, vp8_get_value,
     vp8_init_bit_reader, VP8BitReader, WebPGetWorkerInterface,
@@ -42,22 +42,22 @@ pub extern "C" fn WebPGetDecoderVersion() -> c_int {
 
 type GetCoeffsFunc = Option<
     unsafe fn(
-        br: *mut VP8BitReader,
+        /* WEBP_RESTRICT */ br: *mut VP8BitReader,
         prob: *const *const VP8BandProbas,
         ctx: c_int,
         // TODO: b/425837989 - Use the original type `const QuantT dq` after porting C code.
         dq: *const c_int,
         n: c_int,
-        out: *mut i16,
+        /* WEBP_RESTRICT */ out: *mut i16,
     ) -> c_int,
 >;
 
 static mut GET_COEFFS: GetCoeffsFunc = None;
 
 webp_dsp_init_func!(init_get_coeffs, {
-    let func = if unsafe {
-        VP8GetCPUInfo.map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::SlowSSSE3) == 1)
-    } {
+    let func = if get_vp8_cpu_info()
+        .map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::SlowSSSE3) != 0)
+    {
         get_coeffs_alt
     } else {
         get_coeffs_fast
@@ -166,6 +166,7 @@ pub unsafe fn vp8_set_error(
 // Miscellaneous VP8/VP8L bitstream probing functions.
 
 /// Returns true if the next 3 bytes in data contain the VP8 signature.
+#[must_use]
 pub unsafe fn vp8_check_signature(data: *const u8, data_size: size_t) -> c_int {
     unsafe {
         if data_size >= 3 && (*data) == 0x9d && (*data.add(1)) == 0x01 && (*data.add(2)) == 0x2a {
@@ -179,6 +180,7 @@ pub unsafe fn vp8_check_signature(data: *const u8, data_size: size_t) -> c_int {
 /// Validates the VP8 data-header and retrieves basic header information viz
 /// width and height. Returns 0 in case of formatting error. *width/*height
 /// can be passed NULL.
+#[must_use]
 pub unsafe fn vp8_get_info(
     data: *const u8,
     data_size: size_t,
@@ -216,7 +218,7 @@ pub unsafe fn vp8_get_info(
                 return 0; // inconsistent size information.
             }
             if w == 0 || h == 0 {
-                return 0; // We don't support both width and height to be zero.
+                return 0; // We don't support a zero width or height.
             }
 
             if !width.is_null() {
@@ -234,18 +236,16 @@ pub unsafe fn vp8_get_info(
 //------------------------------------------------------------------------------
 // Header parsing
 
-fn reset_segment_header(hdr: *mut VP8SegmentHeader) {
-    debug_assert!(!hdr.is_null());
-    unsafe {
-        (*hdr).use_segment = false;
-        (*hdr).update_map = false;
-        (*hdr).absolute_delta = true;
-        (*hdr).quantizer = [0; NUM_MB_SEGMENTS as usize];
-        (*hdr).filter_strength = [0; NUM_MB_SEGMENTS as usize];
-    }
+fn reset_segment_header(hdr: &mut VP8SegmentHeader) {
+    hdr.use_segment = false;
+    hdr.update_map = false;
+    hdr.absolute_delta = true;
+    hdr.quantizer = [0; NUM_MB_SEGMENTS as usize];
+    hdr.filter_strength = [0; NUM_MB_SEGMENTS as usize];
 }
 
 /// Paragraph 9.3
+#[must_use]
 unsafe fn parse_segment_header(
     br: *mut VP8BitReader,
     hdr: *mut VP8SegmentHeader,
@@ -322,12 +322,17 @@ unsafe fn parse_partitions(dec: *mut VP8Decoder, buf: *const u8, size: size_t) -
             if (psize > size_left) {
                 psize = size_left;
             }
-            vp8_init_bit_reader((*dec).parts.as_mut_ptr().add(p), part_start, psize);
+            if vp8_init_bit_reader((*dec).parts.as_mut_ptr().add(p), part_start, psize) == 0 {
+                return VP8StatusCode::Vp8StatusBitstreamError;
+            }
             part_start = part_start.add(psize);
             size_left -= psize;
             sz = sz.add(3);
         }
-        vp8_init_bit_reader((*dec).parts.as_mut_ptr().add(last_part), part_start, size_left);
+        if vp8_init_bit_reader((*dec).parts.as_mut_ptr().add(last_part), part_start, size_left) == 0
+        {
+            return VP8StatusCode::Vp8StatusBitstreamError;
+        }
         if (part_start < buf_end) {
             return VP8StatusCode::Vp8StatusOk;
         }
@@ -341,6 +346,7 @@ unsafe fn parse_partitions(dec: *mut VP8Decoder, buf: *const u8, size: size_t) -
 }
 
 /// Paragraph 9.4
+#[must_use]
 unsafe fn parse_filter_header(br: *mut VP8BitReader, dec: *mut VP8Decoder) -> bool {
     unsafe {
         let hdr = &mut (*dec).filter_hdr;
@@ -490,7 +496,13 @@ pub unsafe extern "C" fn vp8_get_headers(dec: *mut VP8Decoder, io: *mut VP8Io) -
         }
 
         let br = &raw mut (*dec).br;
-        vp8_init_bit_reader(br, buf, (*frm_hdr).partition_length as usize);
+        if vp8_init_bit_reader(br, buf, (*frm_hdr).partition_length as usize) == 0 {
+            return vp8_set_error(
+                dec,
+                VP8StatusCode::Vp8StatusBitstreamError,
+                c"cannot initialize bitreader".as_ptr(),
+            );
+        }
         buf = buf.add((*frm_hdr).partition_length as usize);
         buf_size -= (*frm_hdr).partition_length as usize;
 
@@ -551,7 +563,11 @@ const CAT3456: [&'static [u8]; 4] = [&CAT3, &CAT4, &CAT5, &CAT6];
 const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 /// See section 13-2: https://datatracker.ietf.org/doc/html/rfc6386#section-13.2
-unsafe fn get_large_value(br: *mut VP8BitReader, p: *const u8) -> c_int {
+#[inline(always)]
+unsafe fn get_large_value(
+    /* WEBP_RESTRICT */ br: *mut VP8BitReader,
+    /* WEBP_RESTRICT */ p: *const u8,
+) -> c_int {
     unsafe {
         let mut v: c_int = 0;
         if vp8_get_bit(br, *p.add(3) as c_int, c"coeffs".as_ptr()) == 0 {
@@ -589,13 +605,13 @@ unsafe fn get_large_value(br: *mut VP8BitReader, p: *const u8) -> c_int {
 
 /// Returns the position of the last non-zero coeff plus one
 unsafe fn get_coeffs_fast(
-    br: *mut VP8BitReader,
+    /* WEBP_RESTRICT */ br: *mut VP8BitReader,
     prob: *const *const VP8BandProbas,
     ctx: c_int,
     // dq: QuantT, // TODO: b/425837989 - Use QuantT after refactoring
     dq: *const c_int,
     mut n: c_int,
-    out: *mut i16,
+    /* WEBP_RESTRICT */ out: *mut i16,
 ) -> c_int {
     unsafe {
         let mut p = (**prob.offset(n as isize)).probas[ctx as usize].as_ptr();
@@ -637,13 +653,13 @@ unsafe fn get_coeffs_fast(
 /// This version of GetCoeffs() uses VP8GetBitAlt() which is an alternate version
 /// of VP8GetBitAlt() targeting specific platforms.
 unsafe fn get_coeffs_alt(
-    br: *mut VP8BitReader,
+    /* WEBP_RESTRICT */ br: *mut VP8BitReader,
     prob: *const *const VP8BandProbas,
     ctx: c_int,
     // dq: QuantT, // TODO: b/425837989 - Use QuantT after refactoring
     dq: *const c_int,
     mut n: c_int,
-    out: *mut i16,
+    /* WEBP_RESTRICT */ out: *mut i16,
 ) -> c_int {
     unsafe {
         let mut p = (**prob.offset(n as isize)).probas[ctx as usize].as_ptr();
@@ -694,10 +710,12 @@ fn nz_code_bits(mut nz_coeffs: u32, nz: c_int, dc_nz: c_int) -> u32 {
     nz_coeffs
 }
 
+#[must_use]
 unsafe fn parse_residuals(
     dec: *mut VP8Decoder,
     mb: *mut VP8MB,
     token_br: *mut VP8BitReader,
+    transform_wht: VP8WHT,
 ) -> bool {
     unsafe {
         let bands = &(*dec).proba.bands_ptr;
@@ -726,7 +744,7 @@ unsafe fn parse_residuals(
             (*mb).nz_dc = (*left_mb).nz_dc;
             if nz > 1 {
                 // more than just the DC -> perform the full transform
-                (VP8TransformWHT.expect("VP8TransformWHT is not available"))(dc.as_ptr(), dst);
+                (transform_wht.expect("VP8TransformWHT is not available"))(dc.as_ptr(), dst);
             } else {
                 // only DC is non-zero -> inlined simplified transform
                 let dc0 = ((dc[0] as c_int + 3) >> 3) as i16;
@@ -815,9 +833,31 @@ unsafe fn parse_residuals(
 //------------------------------------------------------------------------------
 // Main loop
 
-/// Decode one macroblock. Returns false if there is not enough data.
+/// Decode one macroblock with an explicit WHT kernel. Returns false if there is not enough data.
+///
+/// # Safety
+///
+/// - `dec` must be non-null, aligned, and point to a valid, initialized `VP8Decoder` with
+///   exclusive mutable access for the macroblock state accessed by this call and no concurrent
+///   mutation of any read fields.
+/// - `(*dec).mb_x` must be in bounds such that `(*dec).mb_info.offset(-1)`,
+///   `(*dec).mb_info.add((*dec).mb_x as usize)`, and `(*dec).mb_data.add((*dec).mb_x as usize)`
+///   point to valid, aligned, initialized `VP8MB` / `VP8MBData` entries (with `(*block).segment`
+///   `< NUM_MB_SEGMENTS` and `(*block).is_i4x4` in `0..=1`), and if `(*dec).filter_type > 0`,
+///   `(*dec).f_info.add((*dec).mb_x as usize)` points to a valid, aligned, writable `VP8FInfo`.
+/// - All decoder tables and coefficient buffers required by `parse_residuals` (`proba.bands_ptr`,
+///   `dqm`, and `(*block).coeffs`) must be valid and initialized when `!skip`.
+/// - `token_br` must be non-null, aligned, and point to a valid, initialized `VP8BitReader`
+///   with exclusive access, not aliasing any `VP8Decoder` field accessed here or in
+///   `parse_residuals`.
+/// - `transform_wht` must be `Some(f)` where `f` is safe to invoke on a 16-`i16` DC block and
+///   the 384-`i16` `(*block).coeffs` buffer.
 #[must_use]
-pub unsafe fn vp8_decode_mb(dec: *mut VP8Decoder, token_br: *mut VP8BitReader) -> c_int {
+pub(crate) unsafe fn decode_mb_with_wht(
+    dec: *mut VP8Decoder,
+    token_br: *mut VP8BitReader,
+    transform_wht: VP8WHT,
+) -> c_int {
     unsafe {
         let left = (*dec).mb_info.offset(-1);
         let mb = (*dec).mb_info.add((*dec).mb_x as usize);
@@ -825,7 +865,7 @@ pub unsafe fn vp8_decode_mb(dec: *mut VP8Decoder, token_br: *mut VP8BitReader) -
         let mut skip = (*dec).use_skip_proba && ((*block).skip != 0);
 
         if !skip {
-            skip = parse_residuals(dec, mb, token_br);
+            skip = parse_residuals(dec, mb, token_br, transform_wht);
         } else {
             (*mb).nz = 0;
             (*left).nz = 0;
@@ -854,6 +894,20 @@ pub unsafe fn vp8_decode_mb(dec: *mut VP8Decoder, token_br: *mut VP8BitReader) -
     }
 }
 
+/// Decode one macroblock. Returns false if there is not enough data.
+///
+/// # Safety
+///
+/// `dec` and `token_br` must satisfy all `VP8Decoder` and `VP8BitReader` preconditions required
+/// by `decode_mb_with_wht`.
+#[must_use]
+pub unsafe fn vp8_decode_mb(dec: *mut VP8Decoder, token_br: *mut VP8BitReader) -> c_int {
+    // SAFETY: Caller upholds all `dec` and `token_br` preconditions of `vp8_decode_mb` (which
+    // match those of `decode_mb_with_wht`), and `vp8_dec_dsp().transform_wht` is populated with
+    // a valid WHT kernel safe for a 16-`i16` DC input and 384-`i16` coefficient output buffer.
+    unsafe { decode_mb_with_wht(dec, token_br, vp8_dec_dsp().transform_wht) }
+}
+
 /// To be called at the start of a new scanline, to initialize predictors.
 pub unsafe fn vp8_init_scanline(dec: *mut VP8Decoder) {
     unsafe {
@@ -865,7 +919,9 @@ pub unsafe fn vp8_init_scanline(dec: *mut VP8Decoder) {
     }
 }
 
+#[must_use]
 unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
+    let transform_wht = vp8_dec_dsp().transform_wht;
     unsafe {
         (*dec).mb_y = 0;
         while (*dec).mb_y < (*dec).br_mb_y {
@@ -873,6 +929,27 @@ unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
             let token_br =
                 &mut (*dec).parts[(*dec).mb_y as usize & (*dec).num_parts_minus_one as usize];
             if vp8_parse_intra_mode_row(&mut (*dec).br, dec) == 0 {
+                // Not in C: idle the row worker first, since finish_row() may call vp8_set_error()
+                // concurrently (b/577089369).
+                // SAFETY: `dec` is valid and aligned (`parse_frame` precondition) and `mt_method`
+                // is immutable during frame parsing. `WebPGetWorkerInterface()` returns a non-null,
+                // aligned, `'static` pointer immutable during decoding, and `.sync` is copied by
+                // value without holding a reference across the call. When `mt_method > 0`,
+                // `(*dec).worker` was initialized in `vp8_init_frame`, `&raw mut` avoids creating
+                // an aliasing `&mut` while the worker may be running, and `sync` waits on the
+                // worker mutex so the worker is idle (giving exclusive access to `dec`'s error
+                // fields) before `vp8_set_error` runs on either exit path.
+                if (*dec).mt_method > 0
+                    && ((*WebPGetWorkerInterface()).sync.expect("sync hook is not available"))(
+                        &raw mut (*dec).worker,
+                    ) == 0
+                {
+                    return vp8_set_error(
+                        dec,
+                        VP8StatusCode::Vp8StatusUserAbort,
+                        c"Output aborted.".as_ptr(),
+                    );
+                }
                 return vp8_set_error(
                     dec,
                     VP8StatusCode::Vp8StatusNotEnoughData,
@@ -880,7 +957,22 @@ unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
                 );
             }
             while (*dec).mb_x < (*dec).mb_w {
-                if vp8_decode_mb(dec, token_br) == 0 {
+                if decode_mb_with_wht(dec, token_br, transform_wht) == 0 {
+                    // Not in C: idle the row worker first, since finish_row() may call
+                    // vp8_set_error() concurrently (b/577089369).
+                    // SAFETY: Same invariants and worker-idling postcondition as the `sync` +
+                    // `vp8_set_error` path in the intra-mode check above.
+                    if (*dec).mt_method > 0
+                        && ((*WebPGetWorkerInterface()).sync.expect("sync hook is not available"))(
+                            &raw mut (*dec).worker,
+                        ) == 0
+                    {
+                        return vp8_set_error(
+                            dec,
+                            VP8StatusCode::Vp8StatusUserAbort,
+                            c"Output aborted.".as_ptr(),
+                        );
+                    }
                     return vp8_set_error(
                         dec,
                         VP8StatusCode::Vp8StatusNotEnoughData,
@@ -904,11 +996,20 @@ unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
             (*dec).mb_y += 1;
         }
         if ((*dec).mt_method > 0) {
+            // Collect the last row's put(), which may have aborted.
+            // SAFETY: Same invariants and worker-idling postcondition as the `sync` +
+            // `vp8_set_error` path above (`dec` is valid, `WebPGetWorkerInterface().sync` is
+            // copied by value, `&raw mut (*dec).worker` avoids aliasing while running, and
+            // `sync` idles the worker before `vp8_set_error`).
             if ((*WebPGetWorkerInterface()).sync.expect("sync hook is not available"))(
-                &mut (*dec).worker,
+                &raw mut (*dec).worker,
             ) == 0
             {
-                return 0;
+                return vp8_set_error(
+                    dec,
+                    VP8StatusCode::Vp8StatusUserAbort,
+                    c"Output aborted.".as_ptr(),
+                );
             }
         }
 
@@ -947,9 +1048,7 @@ pub unsafe extern "C" fn vp8_decode(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_i
         if ok != 0 {
             // good to go.
             // Will allocate memory and prepare everything.
-            if ok != 0 {
-                ok = vp8_init_frame(dec, io);
-            }
+            ok = vp8_init_frame(dec, io);
 
             // Main decoding loop
             if ok != 0 {

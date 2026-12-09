@@ -61,10 +61,9 @@ struct PNMInfo {
 const MAX_LINE_SIZE: usize = 1024;
 const MIN_PNM_HEADER_SIZE: size_t = 3;
 
-unsafe fn read_line(
-    data: *const u8,
+fn read_line(
+    data: &[u8],
     mut off: size_t,
-    data_size: size_t,
     out: &mut [c_char; MAX_LINE_SIZE + 1],
     out_size: &mut size_t,
 ) -> size_t {
@@ -73,23 +72,30 @@ unsafe fn read_line(
     loop {
         // To allow breaking early out of the loop.
         i = 0;
-        while i < MAX_LINE_SIZE && off < data_size {
-            out[i] = unsafe { *data.add(off) as c_char };
+        while i < MAX_LINE_SIZE && off < data.len() {
+            out[i] = data[off] as c_char;
             off += 1;
             if out[i] == '\n' as c_char {
                 break;
             }
             i += 1;
         }
-        if off < data_size {
-            if i == 0 {
-                // empty line
-                continue;
+        if i > 0 && out[0] == '#' as c_char {
+            while off < data.len() && data[off - 1] != b'\n' {
+                off += 1;
             }
-            if out[0] == '#' as c_char {
+            if off < data.len() {
                 // skip comment
                 continue;
             }
+            return 0;
+        }
+        if i == 0 {
+            if off < data.len() {
+                // empty line
+                continue;
+            }
+            return 0;
         }
         break;
     }
@@ -104,15 +110,29 @@ unsafe fn flag_error(flag: &str) -> size_t {
 }
 
 /// inspired from http://netpbm.sourceforge.net/doc/pam.html
+///
+/// # Safety
+/// - `info` must be non-null, aligned for `PNMInfo`, and valid for reads and writes of `PNMInfo`
+///   for the duration of the call.
+/// - `(*info).data` must be non-null, valid for reads of `(*info).data_size` initialized `u8`
+///   bytes within a single live allocation (`(*info).data_size <= isize::MAX as usize`), and not
+///   mutated (in particular, disjoint from `info`) for the duration of the call.
 unsafe fn read_pam_fields(info: *mut PNMInfo, mut off: size_t) -> size_t {
     let mut out: [c_char; MAX_LINE_SIZE + 1] = [0; MAX_LINE_SIZE + 1];
     let mut out_size: size_t = 0;
     let mut tmp: c_int = 0;
     let mut expected_depth: c_int = -1;
     debug_assert!(!info.is_null());
+    // SAFETY: By `# Safety`, `info` is non-null, aligned, and valid for reads/writes of `PNMInfo`,
+    // and `(*info).data` is non-null, disjoint from `info`, and valid for reads of
+    // `(*info).data_size <= isize::MAX as usize` initialized `u8` bytes for the call duration.
+    // `read_line` NUL-terminates `out` (`out_size <= MAX_LINE_SIZE`), making `out` valid for
+    // `sscanf`/`strcmp`/`snprintf`/`strlen`/`CStr::from_ptr`, and `ellipsis.len() == 5 < 20` keeps
+    // `out.as_mut_ptr().add(20 - ellipsis.len())` within `out`.
     unsafe {
+        let data = std::slice::from_raw_parts((*info).data, (*info).data_size);
         loop {
-            off = read_line((*info).data, off, (*info).data_size, &mut out, &mut out_size);
+            off = read_line(data, off, &mut out, &mut out_size);
             if off == 0 {
                 return 0;
             }
@@ -198,6 +218,11 @@ unsafe fn read_pam_fields(info: *mut PNMInfo, mut off: size_t) -> size_t {
     off
 }
 
+/// # Safety
+/// - When `info.data` is non-null and `info.data_size >= MIN_PNM_HEADER_SIZE`, `info.data` must be
+///   valid for reads of `info.data_size` initialized `u8` bytes within a single live allocation
+///   (`info.data_size <= isize::MAX as usize`), and must not be mutated (in particular, must not
+///   alias `info`) for the duration of the call.
 unsafe fn read_header(info: &mut PNMInfo) -> size_t {
     let mut off: size_t = 0;
     let mut out: [c_char; MAX_LINE_SIZE + 1] = [0; MAX_LINE_SIZE + 1];
@@ -214,8 +239,14 @@ unsafe fn read_header(info: &mut PNMInfo) -> size_t {
     (*info).depth = 0;
     (*info).max_value = 0;
 
+    // SAFETY: The guard above verified `!info.data.is_null()` and
+    // `info.data_size >= MIN_PNM_HEADER_SIZE`, so by `# Safety`, `info.data` is valid for reads of
+    // `info.data_size <= isize::MAX as usize` initialized `u8` bytes and disjoint from `info` for
+    // the call duration. `read_line` NUL-terminates `out` for `sscanf`, and mutating `info` fields
+    // (including via `read_pam_fields`, after which `data` is not read again) never aliases `data`.
     unsafe {
-        off = read_line((*info).data, off, (*info).data_size, &mut out, &mut out_size);
+        let data = std::slice::from_raw_parts((*info).data, (*info).data_size);
+        off = read_line(data, off, &mut out, &mut out_size);
         if off == 0
             || sscanf(out.as_ptr(), "P%d\0".as_ptr() as *const c_char, &mut (*info).pnm_type) != 1
         {
@@ -224,7 +255,7 @@ unsafe fn read_header(info: &mut PNMInfo) -> size_t {
         if (*info).pnm_type == 7 {
             off = read_pam_fields(info, off);
         } else {
-            off = read_line((*info).data, off, (*info).data_size, &mut out, &mut out_size);
+            off = read_line(data, off, &mut out, &mut out_size);
             if off == 0
                 || sscanf(
                     out.as_ptr(),
@@ -235,7 +266,7 @@ unsafe fn read_header(info: &mut PNMInfo) -> size_t {
             {
                 return 0;
             }
-            off = read_line((*info).data, off, (*info).data_size, &mut out, &mut out_size);
+            off = read_line(data, off, &mut out, &mut out_size);
             if off == 0
                 || sscanf(out.as_ptr(), "%d\0".as_ptr() as *const c_char, &mut (*info).max_value)
                     != 1
@@ -268,6 +299,9 @@ unsafe fn read_header(info: &mut PNMInfo) -> size_t {
 /// Returns true on success.
 /// 'metadata' has no effect, but is kept for coherence with other signatures
 /// for image readers.
+// SAFETY: Declared in imageio/pnmdec.h; image_dec_cfi_shims.c calls it by this name.
+// TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[unsafe(export_name = prefix!(ReadPNM))]
 pub unsafe extern "C" fn ReadPNM(
     data: *const u8,
     data_size: size_t,
@@ -418,6 +452,39 @@ pub unsafe extern "C" fn ReadPNM(
     ok
 }
 
+/// Reads a PNM header from 'data', returning the 'width' and 'height'.
+/// Returns true on success.
+#[unsafe(export_name = prefix!(ReadPnmDimensions))]
+pub unsafe extern "C" fn ReadPnmDimensions(
+    data: *const u8,
+    data_size: size_t,
+    width: *mut c_int,
+    height: *mut c_int,
+) -> c_int {
+    if data.is_null() || width.is_null() || height.is_null() {
+        return 0;
+    }
+    let mut info = PNMInfo {
+        data,
+        data_size,
+        width: 0,
+        height: 0,
+        bytes_per_px: 0,
+        depth: 0,
+        max_value: 0,
+        pnm_type: 0,
+        seen_flags: 0,
+    };
+    if unsafe { read_header(&mut info) } == 0 || info.pnm_type < 5 || info.pnm_type > 7 {
+        return 0;
+    }
+    unsafe {
+        *width = info.width;
+        *height = info.height;
+    }
+    1
+}
+
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -465,7 +532,7 @@ mod tests {
         let mut off: size_t = 0;
 
         // Read line1
-        off = unsafe { read_line(data.as_ptr(), off, data.len(), &mut out, &mut out_size) };
+        off = read_line(data, off, &mut out, &mut out_size);
         expect_eq!(out_size, 5);
         expect_eq!(out[5], 0);
         expect_eq!(off, 6);
@@ -476,7 +543,7 @@ mod tests {
         for val in out.iter_mut() {
             *val = 'B' as c_char;
         }
-        off = unsafe { read_line(data.as_ptr(), off, data.len(), &mut out, &mut out_size) };
+        off = read_line(data, off, &mut out, &mut out_size);
         expect_eq!(out_size, 5);
         expect_eq!(out[5], 0);
         expect_eq!(off, data.len());
@@ -491,7 +558,7 @@ mod tests {
 
         let mut out = [0 as c_char; MAX_LINE_SIZE + 1];
         let mut out_size: size_t = 0;
-        let off = unsafe { read_line(data.as_ptr(), 0, data.len(), &mut out, &mut out_size) };
+        let off = read_line(&data, 0, &mut out, &mut out_size);
 
         // It should stop at MAX_LINE_SIZE
         expect_eq!(out_size, MAX_LINE_SIZE);

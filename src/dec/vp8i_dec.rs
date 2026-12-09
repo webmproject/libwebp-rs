@@ -281,8 +281,6 @@ pub struct VP8Decoder {
     pub alpha_data: *const u8,      // compressed alpha data (if present)
     pub alpha_data_size: size_t,
     pub is_alpha_decoded: bool, // true if alpha_data is decoded in alpha_plane
-    pub alpha_plane_mem: *mut u8, // memory allocated for alpha_plane
     pub alpha_plane: *mut u8,   // output. Persistent, contains the whole data.
-    pub alpha_prev_line: *const u8, // last decoded alpha row (or NULL)
     pub alpha_dithering: c_int, // derived from decoding options (0=off, 100=full)
 }

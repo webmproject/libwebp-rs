@@ -243,7 +243,7 @@ pub struct WebPAnimEncoderOptions {
     /// Note: Must remain `c_int` for drop-in C ABI compatibility.
     pub verbose: c_int,
     /// Padding for later use.
-    padding: [u32; 4],
+    pub(crate) padding: [u32; 4],
 }
 
 /// Should always be called, to initialize a fresh WebPAnimEncoderOptions

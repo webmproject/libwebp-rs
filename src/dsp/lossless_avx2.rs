@@ -12,9 +12,11 @@
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::dsp::{
-    VP8LAddGreenToBlueAndRed, VP8LAddGreenToBlueAndRed_SSE, VP8LConvertBGRAToRGBA,
-    VP8LConvertBGRAToRGBA_SSE, VP8LMultipliers, VP8LPredictorsAdd, VP8LPredictorsAdd_C,
-    VP8LPredictorsAdd_SSE, VP8LTransformColorInverse, VP8LTransformColorInverse_SSE,
+    VP8LAddGreenToBlueAndRed, VP8LAddGreenToBlueAndRed_SSE, VP8LConvertBGRAToBGR,
+    VP8LConvertBGRAToBGR_SSE, VP8LConvertBGRAToRGB, VP8LConvertBGRAToRGBA,
+    VP8LConvertBGRAToRGBA_SSE, VP8LConvertBGRAToRGB_SSE, VP8LMultipliers, VP8LPredictorsAdd,
+    VP8LPredictorsAdd_C, VP8LPredictorsAdd_SSE, VP8LTransformColorInverse,
+    VP8LTransformColorInverse_SSE,
 };
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::webp::format_constants::ARGB_BLACK;
@@ -25,14 +27,14 @@ use std::ptr;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use std::arch::x86_64::{
     __m256i, _mm256_add_epi16, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256,
-    _mm256_avg_epu8, _mm256_blendv_epi8, _mm256_cmpgt_epi32, _mm256_cvtsi256_si32,
-    _mm256_extract_epi32, _mm256_load_si256, _mm256_loadu_si256, _mm256_mulhi_epi16,
-    _mm256_or_si256, _mm256_packs_epi32, _mm256_packus_epi16, _mm256_permute2x128_si256,
-    _mm256_permutevar8x32_epi32, _mm256_sad_epu8, _mm256_set1_epi32, _mm256_set1_epi8,
-    _mm256_set_epi32, _mm256_set_epi8, _mm256_setr_epi32, _mm256_setr_epi8, _mm256_setzero_si256,
-    _mm256_shuffle_epi8, _mm256_slli_si256, _mm256_srli_si256, _mm256_storeu_si256,
-    _mm256_sub_epi16, _mm256_sub_epi8, _mm256_unpackhi_epi32, _mm256_unpackhi_epi8,
-    _mm256_unpacklo_epi32, _mm256_unpacklo_epi8, _mm256_xor_si256,
+    _mm256_avg_epu8, _mm256_blend_epi32, _mm256_blendv_epi8, _mm256_cmpgt_epi32,
+    _mm256_cvtsi256_si32, _mm256_extract_epi32, _mm256_load_si256, _mm256_loadu_si256,
+    _mm256_mulhi_epi16, _mm256_or_si256, _mm256_packs_epi32, _mm256_packus_epi16,
+    _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_sad_epu8, _mm256_set1_epi32,
+    _mm256_set1_epi8, _mm256_set_epi32, _mm256_set_epi8, _mm256_setr_epi32, _mm256_setr_epi8,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_si256, _mm256_srli_si256,
+    _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi8, _mm256_unpackhi_epi32,
+    _mm256_unpackhi_epi8, _mm256_unpacklo_epi32, _mm256_unpacklo_epi8, _mm256_xor_si256,
 };
 
 //------------------------------------------------------------------------------
@@ -451,11 +453,10 @@ unsafe fn predictor_add12_avx2(
             do_pred12(i, 0, &mut l, src, diff_lo, out);
             do_pred12_shift(0, &mut diff_lo, &mut src);
             do_pred12(i, 1, &mut l, src, diff_lo, out);
-            do_pred12_shift(0, &mut diff_lo, &mut src);
+            do_pred12_shift(1, &mut diff_lo, &mut src);
             do_pred12(i, 2, &mut l, src, diff_hi, out);
             do_pred12_shift(0, &mut diff_hi, &mut src);
             do_pred12(i, 3, &mut l, src, diff_hi, out);
-            do_pred12_shift(0, &mut diff_hi, &mut src);
 
             // Process the upper lane.
             diff_lo = _mm256_permute2x128_si256(diff_lo_bak, diff_lo_bak, 1);
@@ -576,19 +577,101 @@ unsafe fn transform_colors_inverse_avx2(
 //------------------------------------------------------------------------------
 // Color-space conversion functions
 
+// After shuffling each 128-bit lane from 16 BGRA bytes (4 pixels) to 12 RGB
+// bytes (three 32-bit ints), each 256-bit register holds six valid 32-bit ints
+// at indices (0, 1, 2, 4, 5, 6). Pack and rotate them by 2 ints per register so
+// they can be blended with the same 0xc0/0xf0/0xfc masks as in SSE4.1.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! argb_to_rgb_avx2 {
+    ($src:ident, $dst:ident, $num_pixels:ident, $shuf:ident) => {
+        let perm0 = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, -1, -1);
+        let perm1 = _mm256_setr_epi32(2, 4, 5, 6, -1, -1, 0, 1);
+        let perm2 = _mm256_setr_epi32(5, 6, -1, -1, 0, 1, 2, 4);
+        let perm3 = _mm256_setr_epi32(-1, -1, 0, 1, 2, 4, 5, 6);
+        while $num_pixels >= 32 {
+            let in0 = _mm256_loadu_si256($src.add(0) as *const __m256i);
+            let in1 = _mm256_loadu_si256($src.add(8) as *const __m256i);
+            let in2 = _mm256_loadu_si256($src.add(16) as *const __m256i);
+            let in3 = _mm256_loadu_si256($src.add(24) as *const __m256i);
+            let a0 = _mm256_shuffle_epi8(in0, $shuf);
+            let a1 = _mm256_shuffle_epi8(in1, $shuf);
+            let a2 = _mm256_shuffle_epi8(in2, $shuf);
+            let a3 = _mm256_shuffle_epi8(in3, $shuf);
+            let b0 = _mm256_permutevar8x32_epi32(a0, perm0);
+            let b1 = _mm256_permutevar8x32_epi32(a1, perm1);
+            let b2 = _mm256_permutevar8x32_epi32(a2, perm2);
+            let b3 = _mm256_permutevar8x32_epi32(a3, perm3);
+            let c0 = _mm256_blend_epi32(b0, b1, 0xc0);
+            let c1 = _mm256_blend_epi32(b1, b2, 0xf0);
+            let c2 = _mm256_blend_epi32(b2, b3, 0xfc);
+            _mm256_storeu_si256($dst.add(0) as *mut __m256i, c0);
+            _mm256_storeu_si256($dst.add(32) as *mut __m256i, c1);
+            _mm256_storeu_si256($dst.add(64) as *mut __m256i, c2);
+            $src = $src.add(32);
+            $dst = $dst.add(96);
+            $num_pixels -= 32;
+        }
+    };
+}
+
+#[target_feature(enable = "avx2")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+unsafe fn convert_bgra_to_rgb_avx2(
+    mut src: *const u32, /* WEBP_RESTRICT */
+    mut num_pixels: c_int,
+    mut dst: *mut u8, /* WEBP_RESTRICT */
+) {
+    unsafe {
+        let shuf = _mm256_setr_epi8(
+            2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1, 2, 1, 0, 6, 5, 4, 10, 9, 8, 14,
+            13, 12, -1, -1, -1, -1,
+        );
+
+        argb_to_rgb_avx2!(src, dst, num_pixels, shuf);
+
+        // left-overs
+        if num_pixels > 0 {
+            VP8LConvertBGRAToRGB_SSE.expect("VP8LConvertBGRAToRGB_SSE must be set")(
+                src, num_pixels, dst,
+            );
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+unsafe fn convert_bgra_to_bgr_avx2(
+    mut src: *const u32, /* WEBP_RESTRICT */
+    mut num_pixels: c_int,
+    mut dst: *mut u8, /* WEBP_RESTRICT */
+) {
+    unsafe {
+        let shuf = _mm256_setr_epi8(
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12,
+            13, 14, -1, -1, -1, -1,
+        );
+
+        argb_to_rgb_avx2!(src, dst, num_pixels, shuf);
+
+        // left-overs
+        if num_pixels > 0 {
+            VP8LConvertBGRAToBGR_SSE.expect("VP8LConvertBGRAToBGR_SSE must be set")(
+                src, num_pixels, dst,
+            );
+        }
+    }
+}
+
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 unsafe fn convert_bgra_to_rgba_avx2(
-    src: *const u32, // WEBP_RESTRICT
+    mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
-    dst: *mut u8, // WEBP_RESTRICT
+    mut dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
-        let mut in_ = src as *const __m256i;
-        let mut out = dst as *mut __m256i;
         while num_pixels >= 8 {
-            let a = _mm256_loadu_si256(in_);
-            in_ = in_.offset(1);
+            let a = _mm256_loadu_si256(src as *const __m256i);
             let b = _mm256_shuffle_epi8(
                 a,
                 _mm256_set_epi8(
@@ -596,16 +679,15 @@ unsafe fn convert_bgra_to_rgba_avx2(
                     10, 7, 4, 5, 6, 3, 0, 1, 2,
                 ),
             );
-            _mm256_storeu_si256(out, b);
-            out = out.offset(1);
+            _mm256_storeu_si256(dst as *mut __m256i, b);
+            src = src.add(8);
+            dst = dst.add(32);
             num_pixels -= 8;
         }
         // left-overs
         if num_pixels > 0 {
             VP8LConvertBGRAToRGBA_SSE.expect("VP8LConvertBGRAToRGBA_SSE must be set")(
-                in_ as *const u32,
-                num_pixels,
-                out as *mut u8,
+                src, num_pixels, dst,
             );
         }
     }
@@ -630,7 +712,9 @@ pub unsafe fn VP8LDspInitAVX2() {
 
         VP8LAddGreenToBlueAndRed = Some(add_green_to_blue_and_red_avx2);
         VP8LTransformColorInverse = Some(transform_colors_inverse_avx2);
+        VP8LConvertBGRAToRGB = Some(convert_bgra_to_rgb_avx2);
         VP8LConvertBGRAToRGBA = Some(convert_bgra_to_rgba_avx2);
+        VP8LConvertBGRAToBGR = Some(convert_bgra_to_bgr_avx2);
     }
 }
 

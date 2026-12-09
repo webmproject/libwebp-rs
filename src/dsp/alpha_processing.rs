@@ -12,6 +12,7 @@ use crate::dsp::{
     WebPInitAlphaProcessingSSE41, WEBP_NEON_OMIT_C_CODE, WEBP_USE_NEON, WEBP_USE_SSE2,
     WEBP_USE_SSE41,
 };
+use crate::utils::webp_is_aligned;
 use crate::webp_dsp_init_func;
 use libc::c_int;
 
@@ -206,6 +207,7 @@ pub unsafe fn WebPMultARGBRows(
 ) {
     unsafe {
         for n in 0..num_rows {
+            debug_assert!(webp_is_aligned::<u32>(ptr));
             WebPMultARGBRow.expect("WebPMultARGBRow is not set!")(ptr.cast(), width, inverse);
             ptr = ptr.offset(stride as isize);
         }

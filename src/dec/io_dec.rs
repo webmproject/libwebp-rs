@@ -21,10 +21,10 @@ use crate::dsp::{
 use crate::utils::{
     check_size_overflow, webp_align, webp_rescale_needed_lines, webp_rescaler_export,
     webp_rescaler_has_pending_output, webp_rescaler_init, RescalerT, WebPCopyPlane, WebPRescaler,
-    WebPRescalerImport, WebPSafeFree, WebPSafeMalloc, WEBP_ALIGN_CST,
+    WebPRescalerImport, WebPRescalerWorkSize, WebPSafeFree, WebPSafeMalloc, WEBP_ALIGN_CST,
 };
 use crate::webp::decode::{
-    webp_is_alpha_mode, webp_is_premultiplied_mode, webp_is_rgb_mode, WebPDecBuffer,
+    webp_is_alpha_mode, webp_is_premultiplied_mode, webp_is_rgb_mode, VP8StatusCode, WebPDecBuffer,
     WebPRGBABuffer, WebPYUVABuffer, WebpCspMode,
 };
 use libc::{c_int, c_void, memcpy, memset, ptrdiff_t, size_t};
@@ -258,7 +258,7 @@ fn get_alpha_source_row(io: &VP8Io, alpha: &mut *const u8, num_rows: &mut c_int)
             // Fortunately, *alpha data is persistent, so we can go back
             // one row and finish alpha blending, now that the fancy upscaler
             // completed the YUV->RGB interpolation.
-            *alpha = unsafe { (*alpha).offset(-(io.width as isize)) };
+            *alpha = (*alpha).wrapping_offset(-(io.width as isize));
         }
         if io.crop_top + io.mb_y + io.mb_h == io.crop_bottom {
             // If it's the very last call, we process all the remaining rows!
@@ -367,12 +367,20 @@ fn rescale(
     src_stride: c_int,
     mut new_lines: c_int,
     wrk: &mut WebPRescaler,
+    dst: *mut u8,
+    dst_stride: c_int,
 ) -> c_int {
     let mut num_lines_out = 0;
+
+    // The output buffer may be replaced between incremental decode calls when
+    // using external memory. Rebase the rescaler's destination from the current
+    // buffer instead of retaining the pointer captured during setup.
+    wrk.dst = unsafe { dst.offset((wrk.dst_y as ptrdiff_t * dst_stride as ptrdiff_t) as isize) };
+    wrk.dst_stride = dst_stride;
     while new_lines > 0 {
         // import new contributions of source rows.
         let lines_in = unsafe { WebPRescalerImport(wrk, new_lines, src, src_stride) };
-        src = unsafe { src.offset((lines_in * src_stride) as isize) };
+        src = unsafe { src.offset((lines_in as ptrdiff_t * src_stride as ptrdiff_t) as isize) };
         new_lines -= lines_in;
         num_lines_out += unsafe { webp_rescaler_export(wrk) }; // emit output row(s)
     }
@@ -383,6 +391,7 @@ fn rescale(
 unsafe fn emit_rescaled_yuv(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
     let io = unsafe { &*io };
     let p = unsafe { &mut *p };
+    let buf: &WebPYUVABuffer = unsafe { &(*p.output).u.yuva };
     let mb_h = io.mb_h;
     let uv_mb_h = (mb_h + 1) >> 1;
     let scaler = unsafe { &mut *p.scaler_y };
@@ -394,9 +403,9 @@ unsafe fn emit_rescaled_yuv(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
         // But we need to cast the const away, though.
         unsafe { WebPMultRows(io.y as *mut u8, io.y_stride, io.a, io.width, io.mb_w, mb_h, 0) };
     }
-    num_lines_out = rescale(io.y, io.y_stride, mb_h, scaler);
-    rescale(io.u, io.uv_stride, uv_mb_h, unsafe { &mut *p.scaler_u });
-    rescale(io.v, io.uv_stride, uv_mb_h, unsafe { &mut *p.scaler_v });
+    num_lines_out = rescale(io.y, io.y_stride, mb_h, scaler, buf.y, buf.y_stride);
+    rescale(io.u, io.uv_stride, uv_mb_h, unsafe { &mut *p.scaler_u }, buf.u, buf.u_stride);
+    rescale(io.v, io.uv_stride, uv_mb_h, unsafe { &mut *p.scaler_v }, buf.v, buf.v_stride);
     num_lines_out
 }
 
@@ -414,7 +423,8 @@ unsafe fn emit_rescaled_alpha_yuv(
     if !io.a.is_null() {
         let dst_y =
             unsafe { buf.y.offset((p.last_y as ptrdiff_t * buf.y_stride as ptrdiff_t) as isize) };
-        let num_lines_out = rescale(io.a, io.width, io.mb_h, unsafe { &mut *p.scaler_a });
+        let num_lines_out =
+            rescale(io.a, io.width, io.mb_h, unsafe { &mut *p.scaler_a }, buf.a, buf.a_stride);
         debug_assert!(expected_num_lines_out == num_lines_out);
         if num_lines_out > 0 {
             // unmultiply the Y
@@ -439,6 +449,7 @@ unsafe fn emit_rescaled_alpha_yuv(
 }
 
 #[cfg(not(feature = "webp_reduce_size"))]
+#[must_use]
 fn init_yuv_rescaler(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     let has_alpha = webp_is_alpha_mode(unsafe { (*p.output).colorspace });
     let buf: &WebPYUVABuffer = unsafe { &(*p.output).u.yuva };
@@ -449,14 +460,17 @@ fn init_yuv_rescaler(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     let uv_in_width = (io.mb_w + 1) >> 1;
     let uv_in_height = (io.mb_h + 1) >> 1;
     // scratch memory for luma rescaler
-    let work_size = (2 * out_width as usize) as size_t;
-    let uv_work_size = (2 * uv_out_width as usize) as size_t; // and for each u/v ones
+    let y_work_size_bytes = WebPRescalerWorkSize(io.mb_w, io.mb_h, out_width, out_height, 1);
+    let uv_work_size_bytes =
+        WebPRescalerWorkSize(uv_in_width, uv_in_height, uv_out_width, uv_out_height, 1);
+    let a_work_size_bytes = if has_alpha { y_work_size_bytes } else { 0 };
+    let work_size_bytes = y_work_size_bytes
+        .wrapping_add(2u64.wrapping_mul(uv_work_size_bytes))
+        .wrapping_add(a_work_size_bytes);
     let num_rescalers = if has_alpha { 4 } else { 3 };
     let rescaler_size = num_rescalers * mem::size_of::<WebPRescaler>() + WEBP_ALIGN_CST;
-    let alpha_work_size = if has_alpha { work_size as u64 } else { 0 };
-    let total_size = (work_size as u64 + 2 * uv_work_size as u64 + alpha_work_size)
-        * mem::size_of::<RescalerT>() as u64
-        + rescaler_size as u64;
+    let total_size =
+        work_size_bytes.wrapping_add(WEBP_ALIGN_CST as u64).wrapping_add(rescaler_size as u64);
     if !check_size_overflow(total_size) {
         return 0;
     }
@@ -475,69 +489,79 @@ fn init_yuv_rescaler(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     p.scaler_v = unsafe { scalers.add(2) };
     p.scaler_a = if has_alpha { unsafe { scalers.add(3) } } else { ptr::null_mut() };
 
-    if unsafe {
-        webp_rescaler_init(
-            p.scaler_y,
-            io.mb_w,
-            io.mb_h,
-            buf.y,
-            out_width,
-            out_height,
-            buf.y_stride,
-            1,
-            work,
-        )
-    } == 0
-        || unsafe {
-            webp_rescaler_init(
-                p.scaler_u,
-                uv_in_width,
-                uv_in_height,
-                buf.u,
-                uv_out_width,
-                uv_out_height,
-                buf.u_stride,
-                1,
-                work.add(work_size as usize),
-            )
-        } == 0
-        || unsafe {
-            webp_rescaler_init(
-                p.scaler_v,
-                uv_in_width,
-                uv_in_height,
-                buf.v,
-                uv_out_width,
-                uv_out_height,
-                buf.v_stride,
-                1,
-                work.add((work_size + uv_work_size) as usize),
-            )
-        } == 0
     {
-        return 0;
-    }
-    p.emit = Some(emit_rescaled_yuv);
+        let work_y = webp_align(work as *mut u8) as *mut RescalerT;
+        let work_u =
+            unsafe { (work_y as *mut u8).add(y_work_size_bytes as usize) as *mut RescalerT };
+        let work_v =
+            unsafe { (work_u as *mut u8).add(uv_work_size_bytes as usize) as *mut RescalerT };
 
-    if has_alpha {
         if unsafe {
             webp_rescaler_init(
-                p.scaler_a,
+                p.scaler_y,
                 io.mb_w,
                 io.mb_h,
-                buf.a,
+                buf.y,
                 out_width,
                 out_height,
-                buf.a_stride,
+                buf.y_stride,
                 1,
-                work.add((work_size + 2 * uv_work_size) as usize),
+                work_y,
             )
         } == 0
+            || unsafe {
+                webp_rescaler_init(
+                    p.scaler_u,
+                    uv_in_width,
+                    uv_in_height,
+                    buf.u,
+                    uv_out_width,
+                    uv_out_height,
+                    buf.u_stride,
+                    1,
+                    work_u,
+                )
+            } == 0
+            || unsafe {
+                webp_rescaler_init(
+                    p.scaler_v,
+                    uv_in_width,
+                    uv_in_height,
+                    buf.v,
+                    uv_out_width,
+                    uv_out_height,
+                    buf.v_stride,
+                    1,
+                    work_v,
+                )
+            } == 0
         {
             return 0;
         }
-        p.emit_alpha = Some(emit_rescaled_alpha_yuv);
-        unsafe { WebPInitAlphaProcessing() };
+        p.emit = Some(emit_rescaled_yuv);
+
+        if has_alpha {
+            let work_a =
+                unsafe { (work_v as *mut u8).add(uv_work_size_bytes as usize) as *mut RescalerT };
+            if unsafe {
+                webp_rescaler_init(
+                    p.scaler_a,
+                    io.mb_w,
+                    io.mb_h,
+                    buf.a,
+                    out_width,
+                    out_height,
+                    buf.a_stride,
+                    1,
+                    work_a,
+                )
+            } == 0
+            {
+                return 0;
+            }
+            p.emit_alpha = Some(emit_rescaled_alpha_yuv);
+            unsafe { WebPInitAlphaProcessing() };
+        }
     }
     1
 }
@@ -726,13 +750,14 @@ unsafe fn emit_rescaled_alpha_rgb(
         let scaler = unsafe { &mut *p.scaler_a };
         let mut lines_left = expected_num_out_lines;
         let y_end = p.last_y + lines_left;
-        while lines_left > 0 {
-            let row_offset = (scaler.src_y - io.mb_y) as isize;
-            unsafe {
+        let mut j = 0;
+        debug_assert!(scaler.src_y == io.mb_y);
+        while j < io.mb_h {
+            j += unsafe {
                 WebPRescalerImport(
                     scaler,
-                    io.mb_h + io.mb_y - scaler.src_y,
-                    io.a.offset(row_offset * io.width as isize),
+                    io.mb_h - j,
+                    io.a.offset((j as ptrdiff_t) * (io.width as isize)),
                     io.width,
                 )
             };
@@ -744,26 +769,35 @@ unsafe fn emit_rescaled_alpha_rgb(
                 )
             };
         }
+        debug_assert!(lines_left == 0);
     }
     0
 }
 
 #[cfg(not(feature = "webp_reduce_size"))]
+#[must_use]
 fn init_rgb_rescaler(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     let has_alpha = webp_is_alpha_mode(unsafe { (*p.output).colorspace });
     let out_width = io.scaled_width;
     let out_height = io.scaled_height;
     let uv_in_width = (io.mb_w + 1) >> 1;
     let uv_in_height = (io.mb_h + 1) >> 1;
-    let work_size = (2 * out_width as usize) as u64;
+    // scratch memory for rescalers
+    let y_work_size_bytes = WebPRescalerWorkSize(io.mb_w, io.mb_h, out_width, out_height, 1);
+    let uv_work_size_bytes =
+        WebPRescalerWorkSize(uv_in_width, uv_in_height, out_width, out_height, 1);
+    let a_work_size_bytes = if has_alpha { y_work_size_bytes } else { 0 };
+    let work_size_bytes = y_work_size_bytes
+        .wrapping_add(2u64.wrapping_mul(uv_work_size_bytes))
+        .wrapping_add(a_work_size_bytes);
     let num_rescalers = if has_alpha { 4 } else { 3 };
 
-    let tmp_size1 = num_rescalers as u64 * work_size;
+    let tmp_size1 = work_size_bytes.wrapping_add(WEBP_ALIGN_CST as u64);
     let tmp_size2 = num_rescalers as u64 * out_width as u64;
     let rescaler_size = (num_rescalers * mem::size_of::<WebPRescaler>() + WEBP_ALIGN_CST) as u64;
-    let total_size = tmp_size1 * mem::size_of::<RescalerT>() as u64
-        + tmp_size2 * mem::size_of::<u8>() as u64
-        + rescaler_size;
+    let total_size = tmp_size1
+        .wrapping_add(tmp_size2.wrapping_mul(mem::size_of::<u8>() as u64))
+        .wrapping_add(rescaler_size);
     if !check_size_overflow(total_size) {
         return 0;
     }
@@ -773,7 +807,7 @@ fn init_rgb_rescaler(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
         return 0; // memory error
     }
     let work = p.memory as *mut RescalerT;
-    let tmp = unsafe { work.add(tmp_size1 as usize) as *mut u8 };
+    let tmp = unsafe { (work as *mut u8).add(tmp_size1 as usize) };
 
     let scalers = unsafe {
         webp_align((work as *mut u8).offset(total_size as isize - rescaler_size as isize))
@@ -784,76 +818,88 @@ fn init_rgb_rescaler(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     p.scaler_v = unsafe { scalers.add(2) };
     p.scaler_a = if has_alpha { unsafe { scalers.add(3) } } else { ptr::null_mut() };
 
-    if unsafe {
-        webp_rescaler_init(
-            p.scaler_y,
-            io.mb_w,
-            io.mb_h,
-            tmp.add(0 * out_width as usize),
-            out_width,
-            out_height,
-            0,
-            1,
-            work.add(0 * work_size as usize),
-        )
-    } == 0
-        || unsafe {
-            webp_rescaler_init(
-                p.scaler_u,
-                uv_in_width,
-                uv_in_height,
-                tmp.add(1 * out_width as usize),
-                out_width,
-                out_height,
-                0,
-                1,
-                work.add(1 * work_size as usize),
-            )
-        } == 0
-        || unsafe {
-            webp_rescaler_init(
-                p.scaler_v,
-                uv_in_width,
-                uv_in_height,
-                tmp.add(2 * out_width as usize),
-                out_width,
-                out_height,
-                0,
-                1,
-                work.add(2 * work_size as usize),
-            )
-        } == 0
     {
-        return 0;
-    }
-    p.emit = Some(emit_rescaled_rgb);
-    WebPInitYUV444Converters();
+        let work_y = webp_align(work as *mut u8) as *mut RescalerT;
+        let work_u =
+            unsafe { (work_y as *mut u8).add(y_work_size_bytes as usize) as *mut RescalerT };
+        let work_v =
+            unsafe { (work_u as *mut u8).add(uv_work_size_bytes as usize) as *mut RescalerT };
 
-    if has_alpha {
         if unsafe {
             webp_rescaler_init(
-                p.scaler_a,
+                p.scaler_y,
                 io.mb_w,
                 io.mb_h,
-                tmp.add(3 * out_width as usize),
+                tmp.add(0 * out_width as usize),
                 out_width,
                 out_height,
                 0,
                 1,
-                work.add(3 * work_size as usize),
+                work_y,
             )
         } == 0
+            || unsafe {
+                webp_rescaler_init(
+                    p.scaler_u,
+                    uv_in_width,
+                    uv_in_height,
+                    tmp.add(1 * out_width as usize),
+                    out_width,
+                    out_height,
+                    0,
+                    1,
+                    work_u,
+                )
+            } == 0
+            || unsafe {
+                webp_rescaler_init(
+                    p.scaler_v,
+                    uv_in_width,
+                    uv_in_height,
+                    tmp.add(2 * out_width as usize),
+                    out_width,
+                    out_height,
+                    0,
+                    1,
+                    work_v,
+                )
+            } == 0
         {
             return 0;
         }
-        p.emit_alpha = Some(emit_rescaled_alpha_rgb);
-        let colorspace = unsafe { (*p.output).colorspace };
-        if colorspace == WebpCspMode::MODE_RGBA_4444 || colorspace == WebpCspMode::MODE_rgbA_4444 {
-            p.emit_alpha_row = Some(export_alpha_rgba4444);
-        } else {
-            p.emit_alpha_row = Some(export_alpha);
+        p.emit = Some(emit_rescaled_rgb);
+        WebPInitYUV444Converters();
+
+        if has_alpha {
+            let work_a =
+                unsafe { (work_v as *mut u8).add(uv_work_size_bytes as usize) as *mut RescalerT };
+            if unsafe {
+                webp_rescaler_init(
+                    p.scaler_a,
+                    io.mb_w,
+                    io.mb_h,
+                    tmp.add(3 * out_width as usize),
+                    out_width,
+                    out_height,
+                    0,
+                    1,
+                    work_a,
+                )
+            } == 0
+            {
+                return 0;
+            }
+            p.emit_alpha = Some(emit_rescaled_alpha_rgb);
+            let colorspace = unsafe { (*p.output).colorspace };
+            if colorspace == WebpCspMode::MODE_RGBA_4444
+                || colorspace == WebpCspMode::MODE_rgbA_4444
+            {
+                p.emit_alpha_row = Some(export_alpha_rgba4444);
+            } else {
+                p.emit_alpha_row = Some(export_alpha);
+            }
+            unsafe { WebPInitAlphaProcessing() };
         }
-        unsafe { WebPInitAlphaProcessing() };
     }
     1
 }
@@ -861,6 +907,7 @@ fn init_rgb_rescaler(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
 //------------------------------------------------------------------------------
 // Default custom functions
 
+#[must_use]
 unsafe fn custom_setup(io: *mut VP8Io) -> c_int {
     let p = unsafe { &mut *((*io).opaque as *mut WebPDecParams) };
     let colorspace = unsafe { (*p.output).colorspace };
@@ -868,6 +915,7 @@ unsafe fn custom_setup(io: *mut VP8Io) -> c_int {
     let is_alpha = webp_is_alpha_mode(colorspace);
 
     p.memory = ptr::null_mut();
+    p.status = VP8StatusCode::Vp8StatusOk;
     p.emit = None;
     p.emit_alpha = None;
     p.emit_alpha_row = None;
@@ -891,6 +939,9 @@ unsafe fn custom_setup(io: *mut VP8Io) -> c_int {
                 init_yuv_rescaler(unsafe { &*io }, p)
             };
             if ok == 0 {
+                WebPSafeFree(p.memory);
+                p.memory = ptr::null_mut();
+                p.status = VP8StatusCode::Vp8StatusOutOfMemory;
                 return 0; // memory error
             }
         }
@@ -908,6 +959,7 @@ unsafe fn custom_setup(io: *mut VP8Io) -> c_int {
                     let uv_width = (unsafe { (*io).mb_w } + 1) >> 1;
                     p.memory = WebPSafeMalloc(1, (unsafe { (*io).mb_w } + 2 * uv_width) as usize);
                     if p.memory.is_null() {
+                        p.status = VP8StatusCode::Vp8StatusOutOfMemory;
                         return 0; // memory error.
                     }
                     p.tmp_y = p.memory as *mut u8;
@@ -944,6 +996,7 @@ unsafe fn custom_setup(io: *mut VP8Io) -> c_int {
 
 //------------------------------------------------------------------------------
 
+#[must_use]
 unsafe fn custom_put(io: *const VP8Io) -> c_int {
     let p = unsafe { &mut *((*io).opaque as *mut WebPDecParams) };
     let mb_w = unsafe { (*io).mb_w };

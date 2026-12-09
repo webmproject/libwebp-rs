@@ -319,7 +319,6 @@ pub struct VP8SegmentInfo {
     pub lambda_i4: c_int,
     pub lambda_uv: c_int,
     pub lambda_mode: c_int,
-    pub lambda_trellis: c_int,
     pub tlambda: c_int,
     pub lambda_trellis_i16: c_int,
     pub lambda_trellis_i4: c_int,

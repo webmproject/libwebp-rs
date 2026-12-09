@@ -29,11 +29,11 @@ pub mod dec;
 pub mod demux;
 #[macro_use]
 pub mod dsp;
-pub(crate) use dsp::{CPUFeature, VP8CPUInfo, VP8GetCPUInfo};
+pub(crate) use dsp::{CPUFeature, VP8CPUInfo, VP8GetCPUInfo, get_vp8_cpu_info};
 #[cfg(test)]
 pub(crate) use dsp::CPU_TEST_LOCK;
 pub mod enc;
-mod mux;
+pub mod mux;
 pub mod utils;
 
 pub mod webp;

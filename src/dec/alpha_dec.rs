@@ -7,19 +7,21 @@
 //
 //! Alpha-plane decompression.
 
-use crate::dec::alphai_dec::ALPHDecoder;
-use crate::dec::io_dec::webp_init_custom_io;
+use crate::dec::alphai_dec::{get_alpha_window_row_offset, ALPHDecoder};
 use crate::dec::vp8_dec::{vp8_init_io, VP8Io};
 use crate::dec::vp8_dec_impl::vp8_set_error;
 use crate::dec::vp8i_dec::VP8Decoder;
-use crate::dec::vp8l_dec::{vp8l_decode_alpha_header, vp8l_decode_alpha_image_stream, VP8LDelete};
+use crate::dec::vp8l_dec::{
+    vp8l_decode_alpha_header, vp8l_decode_alpha_image_stream, vp8l_get_window_rows,
+    vp8l_shift_window_buffer, VP8LDelete,
+};
 use crate::dsp::{VP8FiltersInit, WebPFilterType, WebPUnfilters};
-use crate::utils::{webp_dequantize_levels, WebPSafeCalloc, WebPSafeFree, WebPSafeMalloc};
+use crate::utils::{webp_dequantize_levels, WebPSafeCalloc, WebPSafeFree};
 use crate::webp::decode::VP8StatusCode;
 use crate::webp::format_constants::{
     ALPHA_HEADER_LEN, ALPHA_LOSSLESS_COMPRESSION, ALPHA_NO_COMPRESSION, ALPHA_PREPROCESSED_LEVELS,
 };
-use libc::{c_int, c_void, size_t};
+use libc::{c_int, c_void, ptrdiff_t, size_t};
 use std::ptr;
 
 //------------------------------------------------------------------------------
@@ -47,8 +49,9 @@ fn alph_delete(dec: *mut ALPHDecoder) {
 
 /// Initialize alpha decoding by parsing the alpha header and decoding the image
 /// header for alpha data stored using lossless compression.
-/// Returns false in case of error in alpha header (data too short, invalid
-/// compression method or filter, error in lossless header data etc).
+/// Returns VP8_STATUS_OK on success, the reason for the failure otherwise
+/// (data too short, invalid compression method or filter, error in the
+/// lossless header data, etc.).
 #[must_use]
 fn alph_init(
     dec: *mut ALPHDecoder,
@@ -56,7 +59,7 @@ fn alph_init(
     data_size: size_t,
     src_io: *const VP8Io,
     output: *mut u8,
-) -> c_int {
+) -> VP8StatusCode {
     debug_assert!(!data.is_null() && !output.is_null() && !src_io.is_null());
 
     unsafe {
@@ -67,14 +70,14 @@ fn alph_init(
     }
     debug_assert!(unsafe { (*dec).width > 0 && (*dec).height > 0 });
     if data_size <= ALPHA_HEADER_LEN {
-        return 0;
+        return VP8StatusCode::Vp8StatusBitstreamError;
     }
 
     let rsrv = unsafe {
         (*dec).method = ((*data.add(0) >> 0) & 0x03) as c_int;
         let filter_val = ((*data.add(0) >> 2) & 0x03) as u32;
         if filter_val >= WebPFilterType::Last as u32 {
-            return 0;
+            return VP8StatusCode::Vp8StatusBitstreamError;
         }
         (*dec).filter = std::mem::transmute(filter_val);
         (*dec).pre_processing = ((*data.add(0) >> 4) & 0x03) as c_int;
@@ -86,7 +89,7 @@ fn alph_init(
             || (*dec).pre_processing > ALPHA_PREPROCESSED_LEVELS
             || rsrv != 0
     } {
-        return 0;
+        return VP8StatusCode::Vp8StatusBitstreamError;
     }
 
     // Copy the necessary parameters from src_io to io
@@ -94,10 +97,10 @@ fn alph_init(
     let io = unsafe { &mut (*dec).io };
     // SAFETY: `io` is a valid mutable reference to `(*dec).io`.
     if unsafe { vp8_init_io(io) } == 0 {
-        return 0;
+        return VP8StatusCode::Vp8StatusInvalidParam;
     }
     unsafe {
-        webp_init_custom_io(ptr::null_mut(), io);
+        // Don't plug the I/O functions: they expect a WebPDecParams* opaque.
         io.opaque = dec as *mut c_void;
         io.width = (*src_io).width;
         io.height = (*src_io).height;
@@ -112,12 +115,82 @@ fn alph_init(
 
     let alpha_data_size = data_size - ALPHA_HEADER_LEN;
     if unsafe { (*dec).method == ALPHA_NO_COMPRESSION } {
-        let alpha_decoded_size = unsafe { ((*dec).width * (*dec).height) as size_t };
-        (alpha_data_size >= alpha_decoded_size) as c_int
+        let alpha_decoded_size = unsafe { (*dec).width as size_t * (*dec).height as size_t };
+        if alpha_data_size >= alpha_decoded_size {
+            VP8StatusCode::Vp8StatusOk
+        } else {
+            VP8StatusCode::Vp8StatusBitstreamError
+        }
     } else {
         let alpha_data = unsafe { data.add(ALPHA_HEADER_LEN as usize) };
         debug_assert!(unsafe { (*dec).method == ALPHA_LOSSLESS_COMPRESSION });
         unsafe { vp8l_decode_alpha_header(dec, alpha_data, alpha_data_size) }
+    }
+}
+
+/// Returns the number of alpha rows to allocate in dec->alpha_plane (either a
+/// sliding window or io->crop_bottom rows if alpha dithering is active).
+pub unsafe fn webp_get_alpha_window_rows(dec: *const VP8Decoder, io: *const VP8Io) -> c_int {
+    let width = unsafe { (*io).width };
+    // Alpha rows are always decoded starting from row 0 (for spatial filtering
+    // and lossless stream dependencies) and decoding stops at io->crop_bottom
+    // (which equals io->height when cropping is not used).
+    let height = unsafe { (*io).crop_bottom };
+    if unsafe { (*dec).alpha_data.is_null() } {
+        return 0;
+    }
+    // For each non-last macroblock row (16 pixel rows), FinishRow() in
+    // frame_dec.c holds back up to 8 bottom pixel rows (kFilterExtraRows[] for
+    // complex filtering) until the next macroblock row is decoded. On the last
+    // macroblock row, no bottom rows are held back, so FinishRow() requests the 8
+    // pixel rows held back from the previous macroblock row plus all 16 pixel
+    // rows of the last macroblock row (24 pixel rows total), while retaining 1
+    // preceding row (row - 1) for spatial unfiltering and fancy upsampling.
+    if unsafe { (*dec).alpha_dithering > 0 } {
+        height
+    } else {
+        vp8l_get_window_rows(width, height, /* max_history_rows= */ 25)
+    }
+}
+
+/// Shifts the sliding output window forward if needed to fit rows up to
+/// last_row.
+pub unsafe fn webp_shift_alpha_window(
+    alph_dec: *mut ALPHDecoder,
+    current_end_row: c_int,
+    last_row: c_int,
+) {
+    let width = unsafe { (*alph_dec).width };
+    let mut min_keep_row = unsafe { (*alph_dec).min_needed_row };
+    if unsafe { last_row - (*alph_dec).output_start_row <= (*alph_dec).num_output_rows } {
+        return;
+    }
+    if unsafe { !(*alph_dec).prev_line.is_null() } {
+        let prev_row = unsafe {
+            (*alph_dec).output_start_row
+                + ((*alph_dec).prev_line.offset_from((*alph_dec).output) / width as isize) as c_int
+        };
+        if prev_row < min_keep_row {
+            min_keep_row = prev_row;
+        }
+    }
+    if unsafe { min_keep_row - (*alph_dec).output_start_row >= (*alph_dec).num_output_rows } {
+        unsafe { (*alph_dec).output_start_row = min_keep_row };
+        return;
+    }
+    let shift_pixels = unsafe {
+        let offset = get_alpha_window_row_offset(&*alph_dec, current_end_row);
+        vp8l_shift_window_buffer(
+            (*alph_dec).output as *mut c_void,
+            width,
+            std::mem::size_of::<u8>(),
+            min_keep_row,
+            offset,
+            &mut (*alph_dec).output_start_row,
+        )
+    };
+    if shift_pixels > 0 && unsafe { !(*alph_dec).prev_line.is_null() } {
+        unsafe { (*alph_dec).prev_line = (*alph_dec).prev_line.offset(-shift_pixels) };
     }
 }
 
@@ -130,11 +203,22 @@ fn alph_decode(dec: *mut VP8Decoder, row: c_int, num_rows: c_int) -> c_int {
     let alph_dec = unsafe { (*dec).alph_dec };
     let width = unsafe { (*alph_dec).width };
     let height = unsafe { (*alph_dec).io.crop_bottom };
+    // Fancy chroma upsampling looks 1 row back into alpha (GetAlphaSourceRow).
+    unsafe { (*alph_dec).min_needed_row = if row > 0 { row - 1 } else { 0 } };
     if unsafe { (*alph_dec).method == ALPHA_NO_COMPRESSION } {
-        let mut prev_line = unsafe { (*dec).alpha_prev_line };
-        let mut deltas =
-            unsafe { (*dec).alpha_data.add(ALPHA_HEADER_LEN as usize).add((row * width) as usize) };
-        let mut dst = unsafe { (*dec).alpha_plane.add((row * width) as usize) };
+        let mut prev_line;
+        let mut deltas = unsafe {
+            (*dec)
+                .alpha_data
+                .add(ALPHA_HEADER_LEN as usize)
+                .offset(row as ptrdiff_t * width as ptrdiff_t)
+        };
+        let mut dst;
+        unsafe {
+            webp_shift_alpha_window(alph_dec, row, row + num_rows);
+            prev_line = (*alph_dec).prev_line;
+            dst = (*dec).alpha_plane.offset(get_alpha_window_row_offset(&*alph_dec, row));
+        }
         debug_assert!(unsafe { deltas <= (*dec).alpha_data.add((*dec).alpha_data_size as usize) });
         debug_assert!(unsafe { WebPUnfilters[(*alph_dec).filter as usize].is_some() });
         unsafe {
@@ -146,13 +230,25 @@ fn alph_decode(dec: *mut VP8Decoder, row: c_int, num_rows: c_int) -> c_int {
                 dst = dst.add(width as usize);
                 deltas = deltas.add(width as usize);
             }
-            (*dec).alpha_prev_line = prev_line;
+            (*alph_dec).prev_line = prev_line;
         }
     } else {
         // alph_dec->method == ALPHA_LOSSLESS_COMPRESSION
         debug_assert!(unsafe { !(*alph_dec).vp8l_dec.is_null() });
         if unsafe { vp8l_decode_alpha_image_stream(alph_dec, row + num_rows) } == 0 {
-            return 0;
+            // SUSPENDED means truncated, but the ALPH chunk is whole by now.
+            let status = unsafe { (*(*alph_dec).vp8l_dec).status };
+            return unsafe {
+                vp8_set_error(
+                    dec,
+                    if status == VP8StatusCode::Vp8StatusSuspended {
+                        VP8StatusCode::Vp8StatusBitstreamError
+                    } else {
+                        status
+                    },
+                    c"Could not decode alpha data.".as_ptr(),
+                )
+            };
         }
     }
 
@@ -162,37 +258,10 @@ fn alph_decode(dec: *mut VP8Decoder, row: c_int, num_rows: c_int) -> c_int {
     1
 }
 
-#[must_use]
-fn allocate_alpha_plane(dec: *mut VP8Decoder, io: *const VP8Io) -> c_int {
-    let stride = unsafe { (*io).width };
-    let height = unsafe { (*io).crop_bottom };
-    let alpha_size = (stride as u64) * (height as u64);
-    debug_assert!(unsafe { (*dec).alpha_plane_mem.is_null() });
-    unsafe {
-        (*dec).alpha_plane_mem = WebPSafeMalloc(alpha_size, std::mem::size_of::<u8>()) as *mut u8;
-    }
-    if unsafe { (*dec).alpha_plane_mem.is_null() } {
-        return unsafe {
-            vp8_set_error(
-                dec,
-                VP8StatusCode::Vp8StatusOutOfMemory,
-                c"Alpha decoder initialization failed.".as_ptr(),
-            )
-        };
-    }
-    unsafe {
-        (*dec).alpha_plane = (*dec).alpha_plane_mem;
-        (*dec).alpha_prev_line = ptr::null();
-    }
-    1
-}
-
 /// Deallocate memory associated to dec->alpha_plane decoding
 pub unsafe fn webp_deallocate_alpha_memory(dec: *mut VP8Decoder) {
     debug_assert!(!dec.is_null());
     unsafe {
-        WebPSafeFree((*dec).alpha_plane_mem as *mut c_void);
-        (*dec).alpha_plane_mem = ptr::null_mut();
         (*dec).alpha_plane = ptr::null_mut();
         alph_delete((*dec).alph_dec);
         (*dec).alph_dec = ptr::null_mut();
@@ -217,6 +286,7 @@ pub unsafe fn vp8_decompress_alpha_rows(
 
     let width = unsafe { (*io).width };
     let height = unsafe { (*io).crop_bottom };
+    let mut start_row: c_int = 0;
 
     debug_assert!(!dec.is_null() && !io.is_null());
 
@@ -227,6 +297,7 @@ pub unsafe fn vp8_decompress_alpha_rows(
     if !unsafe { (*dec).is_alpha_decoded } {
         if unsafe { (*dec).alph_dec.is_null() } {
             // Initialize decoder.
+            debug_assert!(unsafe { !(*dec).alpha_plane.is_null() });
             unsafe { (*dec).alph_dec = alph_new() };
             if unsafe { (*dec).alph_dec.is_null() } {
                 unsafe {
@@ -238,37 +309,25 @@ pub unsafe fn vp8_decompress_alpha_rows(
                 };
                 return ptr::null();
             }
-            if allocate_alpha_plane(dec, io) == 0 {
-                return goto_error(dec);
-            }
-            if unsafe {
-                alph_init(
-                    (*dec).alph_dec,
-                    (*dec).alpha_data,
-                    (*dec).alpha_data_size,
-                    io,
-                    (*dec).alpha_plane,
-                )
-            } == 0
+            unsafe { (*(*dec).alph_dec).num_output_rows = webp_get_alpha_window_rows(dec, io) };
             {
-                let vp8l_dec = unsafe { (*(*dec).alph_dec).vp8l_dec };
-                unsafe {
-                    vp8_set_error(
-                        dec,
-                        if vp8l_dec.is_null() {
-                            VP8StatusCode::Vp8StatusOutOfMemory
-                        } else {
-                            (*vp8l_dec).status
-                        },
-                        c"Alpha decoder initialization failed.".as_ptr(),
+                let status = unsafe {
+                    alph_init(
+                        (*dec).alph_dec,
+                        (*dec).alpha_data,
+                        (*dec).alpha_data_size,
+                        io,
+                        (*dec).alpha_plane,
                     )
                 };
-                return goto_error(dec);
+                if status != VP8StatusCode::Vp8StatusOk {
+                    unsafe {
+                        vp8_set_error(dec, status, c"Alpha decoder initialization failed.".as_ptr())
+                    };
+                    return goto_error(dec);
+                }
             }
-            // if we allowed use of alpha dithering, check whether it's needed at all
-            if unsafe { (*(*dec).alph_dec).pre_processing != ALPHA_PREPROCESSED_LEVELS } {
-                unsafe { (*dec).alpha_dithering = 0 }; // disable dithering
-            } else {
+            if unsafe { (*dec).alpha_dithering > 0 } {
                 num_rows = height - row; // decode everything in one pass
             }
         }
@@ -278,6 +337,7 @@ pub unsafe fn vp8_decompress_alpha_rows(
         if alph_decode(dec, row, num_rows) == 0 {
             return goto_error(dec);
         }
+        start_row = unsafe { (*(*dec).alph_dec).output_start_row };
 
         // finished?
         if unsafe { (*dec).is_alpha_decoded } {
@@ -289,8 +349,8 @@ pub unsafe fn vp8_decompress_alpha_rows(
                 let alpha = unsafe {
                     (*dec)
                         .alpha_plane
-                        .add(((*io).crop_top * width) as usize)
-                        .add((*io).crop_left as usize)
+                        .offset((*io).crop_top as ptrdiff_t * width as ptrdiff_t)
+                        .offset((*io).crop_left as ptrdiff_t)
                 };
                 if unsafe {
                     webp_dequantize_levels(
@@ -302,6 +362,15 @@ pub unsafe fn vp8_decompress_alpha_rows(
                     )
                 } == 0
                 {
+                    // Dimensions and strength are checked upstream: only the scratch
+                    // buffer can fail.
+                    unsafe {
+                        vp8_set_error(
+                            dec,
+                            VP8StatusCode::Vp8StatusOutOfMemory,
+                            c"no memory for alpha dithering.".as_ptr(),
+                        )
+                    };
                     return goto_error(dec);
                 }
             }
@@ -309,7 +378,7 @@ pub unsafe fn vp8_decompress_alpha_rows(
     }
 
     // Return a pointer to the current decoded row.
-    unsafe { (*dec).alpha_plane.add((row * width) as usize) }
+    unsafe { (*dec).alpha_plane.offset((row - start_row) as ptrdiff_t * width as ptrdiff_t) }
 }
 
 // This test module is added as a part of the Rust port.
@@ -374,14 +443,11 @@ mod tests {
             verify_false!((**dec).alph_dec.is_null())
                 .with_failure_message(|| "alph_dec allocation failed".to_string())?;
 
-            (**dec).alpha_plane_mem = WebPSafeMalloc(100, std::mem::size_of::<u8>()) as *mut u8;
-            verify_false!((**dec).alpha_plane_mem.is_null())
-                .with_failure_message(|| "alpha_plane_mem allocation failed".to_string())?;
-            (**dec).alpha_plane = (**dec).alpha_plane_mem;
+            let mut alpha_plane_buf = [0u8; 100];
+            (**dec).alpha_plane = alpha_plane_buf.as_mut_ptr();
 
             webp_deallocate_alpha_memory(*dec);
 
-            verify_true!((**dec).alpha_plane_mem.is_null())?;
             verify_true!((**dec).alpha_plane.is_null())?;
             verify_true!((**dec).alph_dec.is_null())?;
         }
@@ -459,9 +525,11 @@ mod tests {
             alpha_buffer[header_size + i] = ALPHA_VALUE;
         }
 
+        let mut alpha_plane = vec![0u8; alpha_data_size];
         unsafe {
             (**dec).alpha_data = alpha_buffer.as_ptr();
             (**dec).alpha_data_size = buffer_size;
+            (**dec).alpha_plane = alpha_plane.as_mut_ptr();
 
             let result = vp8_decompress_alpha_rows(*dec, &io, 0, HEIGHT);
             verify_false!(result.is_null())?;
@@ -511,9 +579,11 @@ mod tests {
             alpha_buffer[header_size + i] = ALPHA_VALUES[i % 4];
         }
 
+        let mut alpha_plane = vec![0u8; alpha_data_size];
         unsafe {
             (**dec).alpha_data = alpha_buffer.as_ptr();
             (**dec).alpha_data_size = buffer_size;
+            (**dec).alpha_plane = alpha_plane.as_mut_ptr();
             (**dec).alpha_dithering = 50;
 
             let result = vp8_decompress_alpha_rows(*dec, &io, 0, HEIGHT);

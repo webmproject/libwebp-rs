@@ -11,8 +11,8 @@ use crate::dec::{
     is_valid_colorspace, vp8_decode, vp8_delete, vp8_get_headers, vp8_get_info,
     vp8_get_thread_method, vp8_init_dithering, vp8_init_io, vp8_new, vp8l_check_signature,
     vp8l_decode_header, vp8l_decode_image, vp8l_get_info, webp_allocate_dec_buffer,
-    webp_avoid_slow_memory, webp_copy_dec_buffer_pixels, webp_flip_buffer, webp_init_custom_io,
-    VP8Io, VP8LDelete, VP8LNew, WebPCopyDecBuffer, WebPDecParams, WebPFreeDecBuffer,
+    webp_avoid_slow_memory, webp_copy_dec_buffer, webp_copy_dec_buffer_pixels, webp_flip_buffer,
+    webp_init_custom_io, VP8Io, VP8LDelete, VP8LNew, WebPDecParams, WebPFreeDecBuffer,
     WebPHeaderStructure,
 };
 use crate::utils::{get_le24, get_le32, WebPRescalerGetScaledDimensions};
@@ -280,6 +280,7 @@ unsafe fn parse_vp8_header(
     debug_assert!(!data_size.is_null());
     debug_assert!(!chunk_size.is_null());
     debug_assert!(!is_lossless.is_null());
+    debug_assert!(unsafe { *data_size } >= TAG_SIZE); // what the two memcmp() above need
 
     if unsafe { *data_size } < CHUNK_HEADER_SIZE {
         return VP8StatusCode::Vp8StatusNotEnoughData; // Insufficient data.
@@ -703,7 +704,11 @@ unsafe fn decode_into(
                         vp8_get_thread_method((*params).options, &headers, io.width, io.height);
                     vp8_init_dithering((*params).options, dec);
                     if vp8_decode(dec, &mut io) == 0 {
-                        status = (*dec).status;
+                        status = if (*params).status != VP8StatusCode::Vp8StatusOk {
+                            (*params).status
+                        } else {
+                            (*dec).status
+                        };
                     }
                 }
             }
@@ -785,7 +790,10 @@ fn decode_into_rgba_buffer(
 /// 'size'. If this storage is not sufficient (or an error occurred), NULL is
 /// returned. Otherwise, output is returned, for convenience.
 /// The parameter 'stride' specifies the distance (in bytes) between scanlines.
-/// Hence, size is expected to be at least stride x picture-height.
+/// Hence, size is expected to be at least stride x picture-height. A negative
+/// stride can be used to flip the image vertically. In this case, 'output'
+/// should point to the start of the last row of the allocated buffer, and
+/// 'size' should be at least abs(stride) x picture-height.
 ///
 /// For the RGB and BGR variants (WebPDecodeRGBInto and WebPDecodeBGRInto),
 /// transparency information, if present, will be dropped and ignored.
@@ -865,6 +873,11 @@ pub unsafe extern "C" fn WebPDecodeBGRAInto(
 /// 'u_size' and 'v_size' respectively.
 /// Pointer to the luma plane ('*luma') is returned or NULL if an error occurred
 /// during decoding (or because some buffers were found to be too small).
+/// Strides can be negative to flip the planes vertically. In this case, the
+/// pointers ('luma', 'u', 'v') should point to the start of the last row of
+/// the respective buffers. The sizes should be at least abs(luma_stride) x
+/// height for the luma plane, and abs(u_stride) x ((height + 1) / 2) and
+/// abs(v_stride) x ((height + 1) / 2) for the chroma planes.
 #[must_use]
 #[unsafe(export_name = prefix!(WebPDecodeYUVInto))]
 pub unsafe extern "C" fn WebPDecodeYUVInto(
@@ -956,7 +969,7 @@ unsafe fn decode(
         }
         if !keep_info.is_null() {
             // keep track of the side-info
-            WebPCopyDecBuffer(&output, keep_info);
+            webp_copy_dec_buffer(&output, keep_info);
         }
         // return decoded samples (don't clear 'output'!)
         if webp_is_rgb_mode(mode) {
@@ -1224,24 +1237,29 @@ pub unsafe extern "C" fn WebPValidateDecoderConfig(config: *const WebPDecoderCon
 
         // In case the WebPBitstreamFeatures has been filled in, check further.
         if (*config).input.width > 0 || (*config).input.height > 0 {
+            let mut width = (*config).input.width;
+            let mut height = (*config).input.height;
             let mut scaled_width = (*options).scaled_width;
             let mut scaled_height = (*options).scaled_height;
-            if (*options).use_cropping != 0
-                && WebPCheckCropDimensions(
-                    (*config).input.width,
-                    (*config).input.height,
+            if (*options).use_cropping != 0 {
+                if WebPCheckCropDimensions(
+                    width,
+                    height,
                     (*options).crop_left,
                     (*options).crop_top,
                     (*options).crop_width,
                     (*options).crop_height,
                 ) == 0
-            {
-                return 0;
+                {
+                    return 0;
+                }
+                width = (*options).crop_width;
+                height = (*options).crop_height;
             }
             if (*options).use_scaling != 0
                 && WebPRescalerGetScaledDimensions(
-                    (*config).input.width,
-                    (*config).input.height,
+                    width,
+                    height,
                     &mut scaled_width,
                     &mut scaled_height,
                 ) == 0
@@ -1334,6 +1352,7 @@ pub unsafe extern "C" fn WebPDecode(
 // Cropping and rescaling.
 
 /// Returns true if crop dimensions are within image bounds.
+#[must_use]
 #[unsafe(export_name = prefix!(WebPCheckCropDimensions))]
 pub extern "C" fn WebPCheckCropDimensions(
     image_width: c_int,

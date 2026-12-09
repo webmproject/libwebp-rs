@@ -33,6 +33,7 @@ fn is_vp8x_needed(enc: &VP8Encoder) -> bool {
                        // This could change in the future.
 }
 
+#[must_use]
 fn put_padding_byte(pic: &WebPPicture) -> bool {
     let pad_byte = [0u8; 1];
     unsafe { (*pic).writer.expect("writer must be set")(pad_byte.as_ptr(), 1, pic) != 0 }
@@ -166,6 +167,7 @@ fn put_vp8_frame_header(pic: &WebPPicture, profile: c_int, size0: size_t) -> Web
 }
 
 /// Writes the WebP container headers (RIFF, VP8X, alpha, VP8, and frame headers).
+#[must_use]
 fn put_webp_headers(enc: &VP8Encoder, size0: size_t, vp8_size: size_t, riff_size: size_t) -> c_int {
     let pic = unsafe { &*enc.pic };
     let mut err = WebPEncodingError::Vp8EncOk;
@@ -274,6 +276,7 @@ fn put_quant(enc: &mut VP8Encoder) {
 }
 
 /// Writes the byte sizes of all partitions except the last to the picture writer.
+#[must_use]
 fn emit_partitions_size(enc: &VP8Encoder, pic: &WebPPicture) -> c_int {
     let mut buf = [0u8; 3 * (MAX_NUM_PARTITIONS as usize - 1)];
     let num_parts = (enc.num_parts - 1) as usize;
@@ -298,6 +301,7 @@ fn emit_partitions_size(enc: &VP8Encoder, pic: &WebPPicture) -> c_int {
 
 //------------------------------------------------------------------------------
 
+#[must_use]
 fn generate_partition0(enc: &mut VP8Encoder) -> c_int {
     let mb_size = enc.mb_w * enc.mb_h;
 
@@ -370,6 +374,7 @@ pub unsafe fn vp8_enc_free_bit_writers(enc: *mut VP8Encoder) {
 /// Generates the final bitstream by coding the partition0 and headers,
 /// and appending an assembly of all the pre-coded token partitions.
 /// Return true if everything is ok.
+#[must_use]
 pub unsafe fn vp8_enc_write(enc: *mut VP8Encoder) -> c_int {
     let enc = unsafe { &mut *enc };
     let pic = unsafe { &*enc.pic };
@@ -654,7 +659,7 @@ mod tests {
     fn test_put_segment_header_simple() -> Result<()> {
         unsafe {
             let mut bw: VP8BitWriter = std::mem::zeroed();
-            vp8_bit_writer_init(&mut bw, 100);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 100), 1)?;
             let mut enc: VP8Encoder = std::mem::zeroed();
             enc.segment_hdr.num_segments = 1; // Should skip segment header writing mostly
 
@@ -670,7 +675,7 @@ mod tests {
     fn test_put_filter_header_simple() -> Result<()> {
         unsafe {
             let mut bw: VP8BitWriter = std::mem::zeroed();
-            vp8_bit_writer_init(&mut bw, 100);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 100), 1)?;
             let mut hdr: VP8EncFilterHeader = std::mem::zeroed();
             hdr.simple = 1;
             hdr.level = 10;
@@ -689,7 +694,7 @@ mod tests {
     fn test_put_quant() -> Result<()> {
         unsafe {
             let mut bw: VP8BitWriter = std::mem::zeroed();
-            vp8_bit_writer_init(&mut bw, 100);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 100), 1)?;
             let mut enc: VP8Encoder = std::mem::zeroed();
             enc.bw = bw;
             enc.base_quant = 10;
@@ -714,9 +719,12 @@ mod tests {
             let mut pic = create_writer();
             enc.pic = &mut pic;
             enc.num_parts = 2;
-            vp8_bit_writer_init(&mut enc.parts[0], 100);
+            verify_eq!(vp8_bit_writer_init(&mut enc.parts[0], 100), 1)?;
             // Simulate some content
-            crate::utils::vp8_bit_writer_append(&mut enc.parts[0], b"abc".as_ptr(), 3);
+            verify_eq!(
+                crate::utils::vp8_bit_writer_append(&mut enc.parts[0], b"abc".as_ptr(), 3),
+                1
+            )?;
 
             let res = emit_partitions_size(&enc, &pic);
             verify_eq!(res, 1)?;

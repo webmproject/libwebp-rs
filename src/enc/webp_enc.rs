@@ -151,6 +151,7 @@ fn map_config_to_tools(enc: &mut VP8Encoder) {
 //              LFStats: 2048
 // Picture size (yuv): 419328
 
+#[must_use]
 unsafe fn init_vp8_encoder(config: &WebPConfig, picture: &mut WebPPicture) -> *mut VP8Encoder {
     unsafe {
         let use_filter = ((config.filter_strength > 0) || (config.autofilter > 0)) as c_int;
@@ -262,13 +263,21 @@ unsafe fn init_vp8_encoder(config: &WebPConfig, picture: &mut WebPPicture) -> *m
     }
 }
 
-fn delete_vp8_encoder(enc: *mut VP8Encoder) -> c_int {
+/// Clears alpha state and token buffers and frees `enc`.
+///
+/// # Safety
+///
+/// `enc` must be null or a valid, exclusively owned pointer returned by `init_vp8_encoder`
+/// that has not yet been freed. After this call returns, `enc` must not be used again.
+#[must_use]
+unsafe fn delete_vp8_encoder(enc: *mut VP8Encoder) -> c_int {
     let mut ok = 1;
     if !enc.is_null() {
-        unsafe {
-            ok = vp8_enc_delete_alpha(enc);
-            vp8_tbuffer_clear(&mut (*enc).tokens);
-        }
+        // SAFETY: `enc` is non-null and points to an initialized, exclusively owned `VP8Encoder`.
+        ok = unsafe { vp8_enc_delete_alpha(enc) };
+        // SAFETY: `enc` is non-null and exclusively owned; `(*enc).tokens` was initialized by
+        // `init_vp8_encoder`.
+        unsafe { vp8_tbuffer_clear(&raw mut (*enc).tokens) };
         webp_safe_free(enc as *mut c_void);
     }
     ok
@@ -286,24 +295,37 @@ fn get_psnr(err: u64, size: u64) -> c_double {
 }
 
 #[cfg(not(feature = "webp_disable_stats"))]
-fn finalize_psnr(enc: &VP8Encoder) {
-    let stats = unsafe { (*enc.pic).stats };
+fn finalize_psnr(enc: &VP8Encoder, stats: &mut WebPAuxStats) {
     let size = enc.sse_count;
     let sse = &enc.sse;
-    unsafe {
-        (*stats).psnr[0] = get_psnr(sse[0], size) as c_float;
-        (*stats).psnr[1] = get_psnr(sse[1], size / 4) as c_float;
-        (*stats).psnr[2] = get_psnr(sse[2], size / 4) as c_float;
-        (*stats).psnr[3] = get_psnr(sse[0] + sse[1] + sse[2], size * 3 / 2) as c_float;
-        (*stats).psnr[4] = get_psnr(sse[3], size) as c_float;
-    }
+    stats.psnr[0] = get_psnr(sse[0], size) as c_float;
+    stats.psnr[1] = get_psnr(sse[1], size / 4) as c_float;
+    stats.psnr[2] = get_psnr(sse[2], size / 4) as c_float;
+    stats.psnr[3] = get_psnr(sse[0] + sse[1] + sse[2], size * 3 / 2) as c_float;
+    stats.psnr[4] = get_psnr(sse[3], size) as c_float;
 }
 
-fn store_stats(enc: &mut VP8Encoder) {
-    if cfg!(not(feature = "webp_disable_stats")) {
+/// Stores final encoding statistics into `(*enc.pic).stats` (if non-null) and reports 100%
+/// progress.
+///
+/// # Safety
+///
+/// - `enc.pic` must be non-null, properly aligned, non-aliasing with `enc`, readable for `stats`
+///   and `progress_hook`, and writable for `error_code` (on the abort path via
+///   `webp_encoding_set_error`) for the duration of this call.
+/// - If `(*enc.pic).stats` is non-null, it must be properly aligned, non-aliasing with `enc` and
+///   `enc.pic`, and point to an initialized, exclusively writable `WebPAuxStats`.
+/// - If `(*enc.pic).progress_hook` is `Some`, invoking it via `webp_report_progress` must not
+///   free, alias, or invalidate `enc`, `enc.pic`, or `enc.percent`.
+#[must_use]
+unsafe fn store_stats(enc: &mut VP8Encoder) -> c_int {
+    #[cfg(not(feature = "webp_disable_stats"))]
+    {
+        // SAFETY: Caller guarantees `enc.pic` is non-null, aligned, and readable for `stats`.
         let stats = unsafe { (*enc.pic).stats };
-        if !stats.is_null() {
-            let stats = unsafe { &mut *stats };
+        // SAFETY: If non-null, caller guarantees `stats` is aligned, initialized, and exclusively
+        // writable as `WebPAuxStats`.
+        if let Some(stats) = unsafe { stats.as_mut() } {
             for i in 0..(NUM_MB_SEGMENTS as usize) {
                 stats.segment_level[i] = enc.dqm[i].fstrength;
                 stats.segment_quant[i] = enc.dqm[i].quant;
@@ -311,17 +333,17 @@ fn store_stats(enc: &mut VP8Encoder) {
                     stats.residual_bytes[s][i] = enc.residual_bytes[s][i];
                 }
             }
-            finalize_psnr(enc);
+            finalize_psnr(enc, stats);
             stats.coded_size = enc.coded_size;
             for i in 0..3 {
                 stats.block_count[i] = enc.block_count[i];
             }
         }
-    } else {
-        unsafe {
-            webp_report_progress(enc.pic, 100, &mut enc.percent); // done!
-        }
     }
+    // SAFETY: Caller guarantees `enc.pic` is readable for `progress_hook` and writable for
+    // `error_code`, any `progress_hook` does not invalidate `enc`/`enc.pic`/`enc.percent`, and
+    // `&mut enc.percent` is a valid aligned pointer.
+    unsafe { webp_report_progress(enc.pic, 100, &mut enc.percent) } // done!
 }
 
 /// Assign an error code to a picture. Return false for convenience.
@@ -337,6 +359,7 @@ pub unsafe fn webp_encoding_set_error(pic: *const WebPPicture, error: WebPEncodi
     0
 }
 
+#[must_use]
 pub unsafe fn webp_report_progress(
     pic: *const WebPPicture,
     percent: c_int,
@@ -380,12 +403,12 @@ pub unsafe extern "C" fn WebPEncode(config: *const WebPConfig, pic: *mut WebPPic
             webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorNullParameter)
         };
     }
-    let config = unsafe { &*config };
     if unsafe { WebPValidateConfig(config) } == 0 {
         return unsafe {
             webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorInvalidConfiguration)
         };
     }
+    let config = unsafe { &*config };
     if unsafe { webp_validate_picture(pic) } == 0 {
         return 0;
     }
@@ -450,14 +473,22 @@ pub unsafe extern "C" fn WebPEncode(config: *const WebPConfig, pic: *mut WebPPic
         ok = (ok != 0 && unsafe { vp8_enc_finish_alpha(enc) } != 0) as c_int;
 
         ok = (ok != 0 && unsafe { vp8_enc_write(enc) } != 0) as c_int;
-        store_stats(unsafe { &mut *enc });
+        // SAFETY: `enc` is a valid, exclusively owned `VP8Encoder` allocated by
+        // `init_vp8_encoder` (distinct from `pic`); `WebPEncode`'s caller guarantees `pic`
+        // (including `(*pic).stats`, if non-null, and any `(*pic).progress_hook`) satisfies
+        // `store_stats`'s preconditions for the duration of `WebPEncode`.
+        ok = (ok != 0 && unsafe { store_stats(&mut *enc) } != 0) as c_int;
         if ok == 0 {
             unsafe { vp8_enc_free_bit_writers(enc) };
         }
+        // SAFETY: `enc` was returned non-null by `init_vp8_encoder`, has not been freed,
+        // and is not used after this call.
         ok &= unsafe { delete_vp8_encoder(enc) }; // must always be called, even if !ok
     } else {
         // Make sure we have ARGB samples.
-        if unsafe { (*pic).argb.is_null() && WebPPictureYUVAToARGB(pic) == 0 } {
+        if unsafe {
+            ((*pic).use_argb == 0 || (*pic).argb.is_null()) && WebPPictureYUVAToARGB(pic) == 0
+        } {
             return 0;
         }
 

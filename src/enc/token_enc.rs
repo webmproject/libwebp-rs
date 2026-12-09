@@ -77,6 +77,7 @@ pub(crate) mod webp_enable_token_buffer {
         }
     }
 
+    #[must_use]
     fn tbuffer_new_page(b: &mut VP8TBuffer) -> c_int {
         let page = if b.error == 0 {
             let size = size_of::<VP8Tokens>() + b.page_size as size_t * size_of::<TokenT>();
@@ -104,7 +105,7 @@ pub(crate) mod webp_enable_token_buffer {
 
     #[inline(always)]
     fn token_id(t: c_int, b: c_int, ctx: c_int) -> u32 {
-        (NUM_PROBAS * (ctx + NUM_CTX * (b + NUM_BANDS * t))) as u32
+        (NUM_PROBAS as c_int * (ctx + NUM_CTX as c_int * (b + NUM_BANDS as c_int * t))) as u32
     }
 
     #[inline(always)]
@@ -202,7 +203,7 @@ pub(crate) mod webp_enable_token_buffer {
                         // VP8Cat5  (5b)
                         unsafe {
                             add_token(tokens, 1, base_id + 8, s.add(8));
-                            add_token(tokens, 0, base_id + 10, s.add(9));
+                            add_token(tokens, 0, base_id + 10, s.add(10));
                         }
                         residue -= 8 << 2;
                         (1 << 4, unsafe { VP8Cat5 })
@@ -210,7 +211,7 @@ pub(crate) mod webp_enable_token_buffer {
                         // VP8Cat6 (11b)
                         unsafe {
                             add_token(tokens, 1, base_id + 8, s.add(8));
-                            add_token(tokens, 1, base_id + 10, s.add(9));
+                            add_token(tokens, 1, base_id + 10, s.add(10));
                         }
                         residue -= 8 << 3;
                         (1 << 10, unsafe { VP8Cat6 })
@@ -239,6 +240,7 @@ pub(crate) mod webp_enable_token_buffer {
 
     /// Finalizes bitstream when probabilities are known.
     /// Deletes the allocated token memory if final_pass is true.
+    #[must_use]
     pub unsafe fn vp8_emit_tokens(
         b: *mut VP8TBuffer,
         bw: *mut VP8BitWriter,
@@ -387,7 +389,7 @@ mod tests {
         expect_that!(size, gt(0));
 
         let mut bw: VP8BitWriter = unsafe { std::mem::zeroed() };
-        unsafe { vp8_bit_writer_init(&mut bw, 1024) };
+        expect_eq!(unsafe { vp8_bit_writer_init(&mut bw, 1024) }, 1);
         let emit_ok = unsafe { vp8_emit_tokens(&mut buf, &mut bw, probas.as_ptr(), 0) };
         expect_eq!(emit_ok, 1);
         unsafe { vp8_bit_writer_finish(&mut bw) };

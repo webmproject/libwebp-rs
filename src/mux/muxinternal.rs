@@ -20,7 +20,7 @@ use crate::webp::{
     mux_types::WebPFeatureFlags,
 };
 use libc::{c_void, size_t};
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 const UNDEFINED_CHUNK_SIZE: u32 = u32::MAX;
 
@@ -314,11 +314,13 @@ fn chunk_emit(chunk: *const WebPChunk, dst: *mut u8) -> *mut u8 {
         put_le32(dst.add(0), (*chunk).tag);
         put_le32(dst.add(TAG_SIZE), chunk_size as u32);
         debug_assert!(u32::try_from(chunk_size).is_ok());
-        std::ptr::copy_nonoverlapping(
-            (*chunk).data.bytes,
-            dst.add(format_constants::CHUNK_HEADER_SIZE),
-            chunk_size,
-        );
+        if chunk_size > 0 {
+            std::ptr::copy_nonoverlapping(
+                (*chunk).data.bytes,
+                dst.add(format_constants::CHUNK_HEADER_SIZE),
+                chunk_size,
+            );
+        }
     }
     if (chunk_size & 1) != 0 {
         unsafe {
@@ -384,21 +386,32 @@ pub unsafe fn mux_image_release(wpi: *mut WebPMuxImage) -> *mut WebPMuxImage {
 //------------------------------------------------------------------------------
 // MuxImage search methods.
 
-/// Get a reference to appropriate chunk list within an image given chunk tag.
-fn get_chunk_list_from_id(wpi: *mut WebPMuxImage, id: WebPChunkId) -> *mut *mut WebPChunk {
-    debug_assert!(!wpi.is_null());
-    unsafe {
-        match id {
-            WebpChunkAnmf => &mut (*wpi).header,
-            WebpChunkAlpha => &mut (*wpi).alpha,
-            WebpChunkImage => &mut (*wpi).img,
-            _ => ptr::null_mut(),
-        }
-    }
+/// Get the non-null chunk list head within an image for the given chunk tag.
+fn get_chunk_list_from_id(wpi: &WebPMuxImage, id: WebPChunkId) -> Option<NonNull<WebPChunk>> {
+    let chunk = match id {
+        WebpChunkAnmf => wpi.header,
+        WebpChunkAlpha => wpi.alpha,
+        WebpChunkImage => wpi.img,
+        _ => ptr::null_mut(),
+    };
+    NonNull::new(chunk)
 }
 
 /// Count number of images matching the given tag id in the 'wpi_list'.
 /// If id == WebpChunkNil, all images will be matched.
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `wpi_list` is null or the head of a null-terminated singly linked list (`next`) where every
+///   reachable `WebPMuxImage` pointer is properly aligned for `WebPMuxImage`, dereferenceable
+///   within a live allocation, and points to an initialized `WebPMuxImage`.
+/// - For every reachable `WebPMuxImage` node, each non-null chunk head pointer (`header`,
+///   `alpha`, `img`) is properly aligned for `WebPChunk`, dereferenceable within a live
+///   allocation, and points to an initialized `WebPChunk` (at least `tag` initialized).
+/// - No reachable `WebPMuxImage` node is aliased by an active `&mut WebPMuxImage`, and neither
+///   the nodes nor their referenced chunks are mutated through any alias or concurrently from
+///   another thread.
 pub unsafe fn mux_image_count(wpi_list: *mut WebPMuxImage, id: WebPChunkId) -> i32 {
     unsafe {
         let mut count = 0;
@@ -407,9 +420,16 @@ pub unsafe fn mux_image_count(wpi_list: *mut WebPMuxImage, id: WebPChunkId) -> i
             if id == WebpChunkNil {
                 count += 1; // Special case: count all images.
             } else {
-                let wpi_chunk: *const WebPChunk = *(get_chunk_list_from_id(current, id));
-                if !wpi_chunk.is_null() {
-                    let wpi_chunk_id = chunk_get_id_from_tag((*wpi_chunk).tag);
+                // SAFETY: `current` is checked non-null by `while !current.is_null()`; by
+                // `# Safety`, it is aligned for `WebPMuxImage`, dereferenceable within a live
+                // allocation, initialized, and not mutably aliased or concurrently mutated during
+                // this borrow.
+                if let Some(wpi_chunk) = get_chunk_list_from_id(&*current, id) {
+                    // SAFETY: `wpi_chunk` is non-null (`NonNull`) and came from one of
+                    // `current`'s chunk list heads (`header`, `alpha`, `img`); by `# Safety`, it
+                    // is aligned for `WebPChunk`, dereferenceable within a live allocation,
+                    // initialized (including `tag`), and not concurrently mutated.
+                    let wpi_chunk_id = chunk_get_id_from_tag(wpi_chunk.as_ref().tag);
                     if wpi_chunk_id == id {
                         count += 1; // Count images with a matching 'id'.
                     }
@@ -424,6 +444,7 @@ pub unsafe fn mux_image_count(wpi_list: *mut WebPMuxImage, id: WebPChunkId) -> i
 /// Outputs a pointer to 'prev_wpi->next',
 /// where 'prev_wpi' is the pointer to the image at position (nth - 1).
 /// Returns true if nth image was found.
+#[must_use]
 fn search_image_to_get_or_delete(
     mut wpi_list: *mut *mut WebPMuxImage,
     mut nth: u32,
@@ -656,22 +677,30 @@ fn is_not_compatible(feature: i32, num_items: i32) -> bool {
 /// retrieval, maximum number of chunks by index (use -1 to skip)
 /// and feature incompatibility (use NoFlag to skip).
 /// On success returns WebpMuxOk and stores the chunk count in *num.
-fn validate_chunk(
+///
+/// # Safety
+/// - `mux` must be either null or point to a valid, properly aligned `WebPMux` whose internal
+///   image and chunk linked lists are valid for the duration of the call and do not alias `num`.
+unsafe fn validate_chunk(
     mux: *mut WebPMux,
     idx: ChunkIndex,
     feature: WebPFeatureFlags,
     vp8x_flags: u32,
     max: i32,
-    num: *mut i32,
+    num: &mut i32,
 ) -> WebPMuxError {
+    // SAFETY: By `# Safety`, `mux` is null or a valid, aligned `WebPMux` pointer with valid
+    // internal lists that does not alias `num`. `num: &mut i32` coerces to a non-null, aligned,
+    // exclusively writable `*mut i32` valid for the call, and `WebPMuxNumChunks` does not retain
+    // the pointer after returning.
     let err: WebPMuxError = unsafe { WebPMuxNumChunks(mux, kChunks[idx as usize].id as i32, num) };
     if err != WebpMuxOk {
         return err;
     }
-    if max > -1 && unsafe { *num } > max {
+    if max > -1 && *num > max {
         return WebpMuxInvalidArgument;
     }
-    if feature != NoFlag && is_not_compatible(vp8x_flags as i32 & feature as i32, unsafe { *num }) {
+    if feature != NoFlag && is_not_compatible(vp8x_flags as i32 & feature as i32, *num) {
         return WebpMuxInvalidArgument;
     }
     WebpMuxOk

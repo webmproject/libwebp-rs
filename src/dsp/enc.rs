@@ -11,8 +11,8 @@
 #![allow(unused)]
 
 use crate::dsp::{
-    webp_transform_ac3_mul1, webp_transform_ac3_mul2, CPUFeature, VP8BlockCopy, VP8CHisto,
-    VP8DspInit, VP8EncDspInitNEON, VP8EncDspInitSSE2, VP8EncDspInitSSE41, VP8Fdct, VP8GetCPUInfo,
+    get_vp8_cpu_info, webp_transform_ac3_mul1, webp_transform_ac3_mul2, CPUFeature, VP8BlockCopy,
+    VP8CHisto, VP8DspInit, VP8EncDspInitNEON, VP8EncDspInitSSE2, VP8EncDspInitSSE41, VP8Fdct,
     VP8Histogram, VP8Idct, VP8Intra4Preds, VP8IntraPreds, VP8MeanMetric, VP8Metric,
     VP8Quantize2Blocks, VP8QuantizeBlock, VP8QuantizeBlockWHT, VP8WMetric, BPS, MAX_COEFF_THRESH,
     VP8WHT, WEBP_AARCH64, WEBP_NEON_OMIT_C_CODE, WEBP_USE_NEON,
@@ -81,7 +81,7 @@ pub static VP8DspScan: [c_int; 16 + 4 + 4] = [
 /// general-purpose util function
 pub(crate) fn vp8_set_histogram_data(
     distribution: &[c_int; MAX_COEFF_THRESH as usize + 1],
-    histo: *mut VP8Histogram,
+    histo: &mut VP8Histogram,
 ) {
     let mut max_value = 0;
     let mut last_non_zero = 1;
@@ -94,10 +94,8 @@ pub(crate) fn vp8_set_histogram_data(
             last_non_zero = k;
         }
     }
-    unsafe {
-        (*histo).max_value = max_value;
-        (*histo).last_non_zero = last_non_zero;
-    }
+    histo.max_value = max_value;
+    histo.last_non_zero = last_non_zero;
 }
 
 unsafe fn collect_histogram_rust(
@@ -105,7 +103,7 @@ unsafe fn collect_histogram_rust(
     pred: *const u8, // WEBP_RESTRICT
     start_block: c_int,
     end_block: c_int,
-    histo: *mut VP8Histogram,
+    histo: &mut VP8Histogram,
 ) {
     unsafe {
         let mut distribution: [c_int; (MAX_COEFF_THRESH + 1) as usize] =
@@ -1116,7 +1114,8 @@ webp_dsp_init_func!(vp8_enc_dsp_init, {
         VP8Copy16x8 = Some(copy16x8_rust);
 
         // If defined, use CPUInfo() to overwrite some pointers with faster versions.
-        if let Some(get_cpu_info) = VP8GetCPUInfo {
+        let vp8_cpu_info = get_vp8_cpu_info();
+        if let Some(get_cpu_info) = vp8_cpu_info {
             #[cfg(target_feature = "sse2")]
             if get_cpu_info(CPUFeature::Sse2) != 0 {
                 VP8EncDspInitSSE2();
@@ -1129,7 +1128,7 @@ webp_dsp_init_func!(vp8_enc_dsp_init, {
 
         if WEBP_USE_NEON {
             if WEBP_NEON_OMIT_C_CODE
-                || VP8GetCPUInfo.map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0)
+                || vp8_cpu_info.map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0)
             {
                 VP8EncDspInitNEON();
             }

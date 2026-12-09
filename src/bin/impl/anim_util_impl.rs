@@ -7,7 +7,7 @@
 //
 // Utilities for animated images
 
-use std::mem::size_of;
+use std::mem::{size_of, MaybeUninit};
 use std::ptr::{null, null_mut};
 
 #[cfg(target_os = "windows")]
@@ -48,24 +48,30 @@ fn check_size_for_overflow(size: u64) -> c_int {
     (size == (size as size_t) as u64) as c_int
 }
 
+fn canvas_byte_size(width: u32, height: u32) -> Option<usize> {
+    usize::try_from(width)
+        .ok()?
+        .checked_mul(NUM_CHANNELS as usize)?
+        .checked_mul(usize::try_from(height).ok()?)
+}
+
 /// # Safety
 /// `image.raw_mem` must be null or a pointer previously allocated by `WebPMalloc`.
 unsafe fn allocate_frames(image: &mut AnimatedImage, num_frames: u32) -> c_int {
-    let mut i: u32;
-    let mem: *mut u8;
-    let frames: *mut DecodedFrame;
-    let rgba_size: u64 = (image.canvas_width as u64)
-        .wrapping_mul(NUM_CHANNELS as u64)
-        .wrapping_mul(image.canvas_height as u64);
-    let total_size: u64 = (num_frames as u64)
-        .wrapping_mul(rgba_size)
-        .wrapping_mul(size_of::<u8>() as u64);
-    let total_frame_size: u64 = (num_frames as u64).wrapping_mul(size_of::<DecodedFrame>() as u64);
-    if check_size_for_overflow(total_size) == 0 || check_size_for_overflow(total_frame_size) == 0 {
+    let Some(rgba_size) = canvas_byte_size(image.canvas_width, image.canvas_height) else {
         return 0;
-    }
-    mem = WebPMalloc(total_size as size_t) as *mut u8;
-    frames = WebPMalloc(total_frame_size as size_t) as *mut DecodedFrame;
+    };
+    let Ok(num_frames_usize) = usize::try_from(num_frames) else {
+        return 0;
+    };
+    let Some(total_size) = num_frames_usize.checked_mul(rgba_size) else {
+        return 0;
+    };
+    let Some(total_frame_size) = num_frames_usize.checked_mul(size_of::<DecodedFrame>()) else {
+        return 0;
+    };
+    let mem = WebPMalloc(total_size) as *mut u8;
+    let frames = WebPMalloc(total_frame_size) as *mut DecodedFrame;
 
     if mem.is_null() || frames.is_null() {
         WebPFree(mem as *mut c_void);
@@ -75,17 +81,20 @@ unsafe fn allocate_frames(image: &mut AnimatedImage, num_frames: u32) -> c_int {
     WebPFree(image.raw_mem);
     image.num_frames = num_frames;
     image.frames = frames;
-    i = 0;
-    while i < num_frames {
-        // SAFETY: `frames` was allocated with `num_frames * sizeof(DecodedFrame)` bytes and
-        // `mem` was allocated with `num_frames * rgba_size` bytes.
-        unsafe {
-            let frame = frames.add(i as usize);
-            (*frame).rgba = mem.add((i as u64).wrapping_mul(rgba_size) as usize);
-            (*frame).duration = 0;
-            (*frame).is_key_frame = 0;
-        }
-        i += 1;
+    // SAFETY: `frames` was allocated by `WebPMalloc(total_frame_size)`, so it is non-null,
+    // aligned to at least `max_align_t` (`>= align_of::<DecodedFrame>()`), and valid for writes
+    // of `num_frames_usize` `DecodedFrame` elements (`WebPMalloc` rejects zero sizes and sizes
+    // whose aligned layout exceeds `isize::MAX`, verified by `!frames.is_null()` above), with no
+    // other aliases.
+    let frame_slots = unsafe {
+        std::slice::from_raw_parts_mut(frames.cast::<MaybeUninit<DecodedFrame>>(), num_frames_usize)
+    };
+    for (i, slot) in frame_slots.iter_mut().enumerate() {
+        // SAFETY: `i < num_frames_usize` and `num_frames_usize * rgba_size == total_size`, so
+        // `i * rgba_size < total_size <= isize::MAX` (enforced by `WebPMalloc` and verified by
+        // `!mem.is_null()` above) lies within the single `mem` allocation.
+        let rgba = unsafe { mem.add(i * rgba_size) };
+        slot.write(DecodedFrame { rgba, duration: 0, is_key_frame: 0 });
     }
     image.raw_mem = mem as *mut c_void;
     1
@@ -94,19 +103,22 @@ unsafe fn allocate_frames(image: &mut AnimatedImage, num_frames: u32) -> c_int {
 // Deallocate everything in 'image' (but not the object itself).
 /// # Safety
 /// `image` must be either null or a valid, aligned pointer to an initialized `AnimatedImage`
-/// whose `raw_mem` and `frames` pointers were allocated by `WebPMalloc` (or are null).
+/// that is valid for reads and writes and has exclusive (non-aliased, non-concurrent) access for
+/// the duration of the call, and whose `raw_mem` and `frames` pointers were allocated by
+/// `WebPMalloc` (or are null).
+// SAFETY: `prefix!(ClearAnimatedImage)` is a globally unique C symbol matching
+// `examples/anim_util.h`.
 #[unsafe(export_name = prefix!(ClearAnimatedImage))]
 pub unsafe extern "C" fn ClearAnimatedImage(image: *mut AnimatedImage) {
-    if !image.is_null() {
-        // SAFETY: `image` is non-null and valid; `raw_mem` and `frames` were allocated by
-        // `WebPMalloc` or are null.
-        unsafe {
-            WebPFree((*image).raw_mem);
-            WebPFree((*image).frames as *mut c_void);
-            (*image).num_frames = 0;
-            (*image).frames = null_mut();
-            (*image).raw_mem = null_mut();
-        }
+    // SAFETY: Caller guarantees `image` is null or a valid, aligned, readable, writable, and
+    // exclusive (non-aliased) pointer to an initialized `AnimatedImage`. `as_mut` returns `None`
+    // when `image` is null.
+    if let Some(image) = unsafe { image.as_mut() } {
+        WebPFree(image.raw_mem);
+        WebPFree(image.frames as *mut c_void);
+        image.num_frames = 0;
+        image.frames = null_mut();
+        image.raw_mem = null_mut();
     }
 }
 
@@ -139,7 +151,10 @@ pub unsafe extern "C" fn CheckAdditionOverflow(
     val2: u32,
     addition: *mut size_t,
 ) -> c_int {
-    let size: u64 = (val1 as u64).wrapping_add(val2 as u64);
+    if (val1 as u64) > u64::MAX - (val2 as u64) {
+        return 0;
+    }
+    let size: u64 = (val1 as u64) + (val2 as u64);
     if check_size_for_overflow(size) != 0 {
         // SAFETY: Caller guarantees `addition` is a valid writable `size_t` pointer.
         unsafe {
@@ -216,11 +231,7 @@ unsafe fn zero_fill_frame_rect(
     while j < height {
         // SAFETY: Each row of `width * 4` bytes lies within the canvas allocation.
         unsafe {
-            memset(
-                rgba as *mut c_void,
-                0,
-                width.wrapping_mul(NUM_CHANNELS) as size_t,
-            );
+            memset(rgba as *mut c_void, 0, width.wrapping_mul(NUM_CHANNELS) as size_t);
             rgba = rgba.add(rgba_stride as usize);
         }
         j += 1;
@@ -289,11 +300,7 @@ unsafe fn copy_frame_rectangle(
     while j < height {
         // SAFETY: `src` and `dst` are non-overlapping and valid for `width_in_bytes` bytes.
         unsafe {
-            memcpy(
-                dst as *mut c_void,
-                src as *const c_void,
-                width_in_bytes as size_t,
-            );
+            memcpy(dst as *mut c_void, src as *const c_void, width_in_bytes as size_t);
             src = src.add(stride as usize);
             dst = dst.add(stride as usize);
         }
@@ -303,30 +310,20 @@ unsafe fn copy_frame_rectangle(
 }
 
 // Canonicalize all transparent pixels to transparent black to aid comparison.
-/// # Safety
-/// `rgba` must point to a writable buffer of at least `width * height` `u32` elements.
-unsafe fn cleanup_transparent_pixels(mut rgba: *mut u32, width: u32, height: u32) {
-    // SAFETY: Caller guarantees `rgba` is valid for `width * height` `u32` elements.
-    let rgba_end: *const u32 = unsafe { rgba.add(width.wrapping_mul(height) as usize) };
-    while (rgba as *const u32) < rgba_end {
-        // SAFETY: `rgba` is in `[rgba_start, rgba_end)`.
-        let alpha: u8 = ((unsafe { *rgba } >> 24) & 0xff) as u8;
-        if alpha == 0 {
-            // SAFETY: `rgba` is in `[rgba_start, rgba_end)` and writable.
-            unsafe {
-                *rgba = 0;
-            }
+fn cleanup_transparent_pixels(rgba: &mut [u8]) {
+    for pixel in rgba.chunks_exact_mut(NUM_CHANNELS as usize) {
+        let px = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        if ((px >> 24) & 0xff) == 0 {
+            pixel.fill(0);
         }
-        // SAFETY: `rgba < rgba_end`, so advancing by 1 stays within or at the end of the buffer.
-        rgba = unsafe { rgba.add(1) };
     }
 }
 
 // Dump frame to a PAM file. Returns true on success.
 /// # Safety
-/// `filename` must be a valid NUL-terminated platform string (`W_CHAR*`). `dump_folder` must be
-/// either null or a valid NUL-terminated platform string (`W_CHAR*`). `rgba` must point to at
-/// least `canvas_width * 4 * canvas_height` readable bytes.
+/// `filename` must be null or a valid NUL-terminated platform string (`W_CHAR*`). `dump_folder`
+/// must be either null or a valid NUL-terminated platform string (`W_CHAR*`). `rgba` must point to
+/// at least `canvas_width * 4 * canvas_height` readable bytes.
 unsafe fn dump_frame(
     filename: *const c_char,
     mut dump_folder: *const c_char,
@@ -343,6 +340,9 @@ unsafe fn dump_frame(
     let mut f: *mut FILE = null_mut();
     let mut row: *const c_char;
 
+    if filename.is_null() {
+        return 0;
+    }
     if dump_folder.is_null() {
         dump_folder = to_w_char_dot();
     }
@@ -421,12 +421,7 @@ unsafe fn dump_frame(
             // SAFETY: `row` points to a valid row of `canvas_width * 4` bytes inside `rgba`,
             // and `f` is a valid open `FILE*`.
             if unsafe {
-                fwrite(
-                    row as *const c_void,
-                    (canvas_width * NUM_CHANNELS as c_int) as size_t,
-                    1,
-                    f,
-                )
+                fwrite(row as *const c_void, (canvas_width * NUM_CHANNELS as c_int) as size_t, 1, f)
             } != 1
             {
                 // SAFETY: `file_name` is a valid NUL-terminated `W_CHAR` string.
@@ -467,8 +462,9 @@ unsafe fn is_webp(webp_data: &WebPData) -> c_int {
 
 // Read animated WebP bitstream 'webp_data' into 'AnimatedImage' struct.
 /// # Safety
-/// `filename` must be a valid NUL-terminated platform string (`W_CHAR*`), `webp_data` and `image`
-/// must be valid pointers, and `dump_folder` must be null or a valid NUL-terminated `W_CHAR*`.
+/// `filename` must be null or a valid NUL-terminated platform string (`W_CHAR*`), `webp_data` and
+/// `image` must be valid pointers, and `dump_folder` must be null or a valid NUL-terminated
+/// `W_CHAR*`.
 unsafe fn read_animated_webp(
     filename: *const c_char,
     webp_data: *const WebPData,
@@ -492,7 +488,7 @@ unsafe fn read_animated_webp(
     // SAFETY: `webp_data` is a valid pointer.
     dec = unsafe { webp_anim_decoder_new(webp_data, null()) };
     if dec.is_null() {
-        // SAFETY: `filename` is a valid NUL-terminated `W_CHAR` string.
+        // SAFETY: `filename` is null or a valid NUL-terminated `W_CHAR` string.
         unsafe {
             wfprintf_stderr_str(c"Error parsing image: %s\n", filename as *const W_CHAR);
         }
@@ -504,10 +500,7 @@ unsafe fn read_animated_webp(
         if WebPAnimDecoderGetInfo(dec, &raw mut anim_info) == 0 {
             // SAFETY: `get_stderr()` returns a valid `FILE*`.
             unsafe {
-                fprintf(
-                    get_stderr(),
-                    c"Error getting global info about the animation\n".as_ptr(),
-                );
+                fprintf(get_stderr(), c"Error getting global info about the animation\n".as_ptr());
             }
             break 'end;
         }
@@ -536,14 +529,13 @@ unsafe fn read_animated_webp(
             let mut timestamp: c_int = 0;
             let mut size: size_t = 0;
 
-            if WebPAnimDecoderGetNext(dec, &raw mut frame_rgba, &raw mut timestamp) == 0 {
+            // SAFETY: `dec` is a live decoder and `frame_rgba`/`timestamp` are valid
+            // non-aliasing locals.
+            if unsafe { WebPAnimDecoderGetNext(dec, &raw mut frame_rgba, &raw mut timestamp) } == 0
+            {
                 // SAFETY: `get_stderr()` returns a valid `FILE*`.
                 unsafe {
-                    fprintf(
-                        get_stderr(),
-                        c"Error decoding frame #%u\n".as_ptr(),
-                        frame_index,
-                    );
+                    fprintf(get_stderr(), c"Error decoding frame #%u\n".as_ptr(), frame_index);
                 }
                 break 'end;
             }
@@ -575,15 +567,16 @@ unsafe fn read_animated_webp(
             }
 
             // Needed only because we may want to compare with GIF later.
-            // SAFETY: `curr_rgba` is 4-byte aligned (from `WebPMalloc`) and valid for
-            // `canvas_width * canvas_height` `u32` pixels.
-            unsafe {
-                cleanup_transparent_pixels(
-                    curr_rgba as *mut u32,
-                    (*image).canvas_width,
-                    (*image).canvas_height,
-                );
-            }
+            let curr_slice = if size == 0 {
+                &mut []
+            } else {
+                // SAFETY: `curr_rgba` (allocated in `allocate_frames`) is non-null, valid for
+                // reads and writes of `size` bytes within a single live `WebPMalloc` allocation
+                // (`size == rgba_size <= total_size <= isize::MAX`), fully initialized by the
+                // preceding `memcpy`, and has no active aliases.
+                unsafe { std::slice::from_raw_parts_mut(curr_rgba, size) }
+            };
+            cleanup_transparent_pixels(curr_slice);
 
             if dump_frames != 0 && dump_ok != 0 {
                 // SAFETY: `filename` and `dump_folder` (or null) are valid NUL-terminated
@@ -601,13 +594,12 @@ unsafe fn read_animated_webp(
                 };
                 if dump_ok == 0 {
                     // Print error once, but continue decode loop.
-                    // SAFETY: `get_stderr()` returns a valid `FILE*` and `dump_folder` is a
-                    // valid NUL-terminated string (or null).
+                    let folder = if dump_folder.is_null() { to_w_char_dot() } else { dump_folder };
+                    // SAFETY: `folder` is a non-null NUL-terminated `W_CHAR` string.
                     unsafe {
-                        fprintf(
-                            get_stderr(),
-                            c"Error dumping frames to %s\n".as_ptr(),
-                            dump_folder,
+                        wfprintf_stderr_str(
+                            c"Error dumping frames to %s\n",
+                            folder as *const W_CHAR,
                         );
                     }
                 }
@@ -802,13 +794,8 @@ unsafe fn get_loop_count_gif(gif: *const GifFileType) -> u32 {
                 )
             };
             // SAFETY: `eb1` is a valid `ExtensionBlock` pointer in `(*image).ExtensionBlocks`.
-            let (eb1_func, eb1_len, signature) = unsafe {
-                (
-                    (*eb1).Function,
-                    (*eb1).ByteCount,
-                    (*eb1).Bytes as *const c_char,
-                )
-            };
+            let (eb1_func, eb1_len, signature) =
+                unsafe { ((*eb1).Function, (*eb1).ByteCount, (*eb1).Bytes as *const c_char) };
             let signature_is_ok: bool = eb1_func == APPLICATION_EXT_FUNC_CODE
                 && eb1_len == 11
                 // SAFETY: `eb1_len == 11`, so `signature` points to 11 readable bytes.
@@ -977,8 +964,9 @@ unsafe fn read_frame_gif(
 
 // Read animated GIF bitstream from 'gif_data' into 'AnimatedImage' struct.
 /// # Safety
-/// `filename` must be a valid NUL-terminated platform string (`W_CHAR*`), `gif_data` and `image`
-/// must be valid pointers, and `dump_folder` must be null or a valid NUL-terminated `W_CHAR*`.
+/// `filename` must be null or a valid NUL-terminated platform string (`W_CHAR*`), `gif_data` and
+/// `image` must be valid pointers, and `dump_folder` must be null or a valid NUL-terminated
+/// `W_CHAR*`.
 #[cfg(feature = "webp_have_gif")]
 unsafe fn read_animated_gif(
     filename: *const c_char,
@@ -1001,15 +989,10 @@ unsafe fn read_animated_gif(
     };
 
     // SAFETY: `ctx` and `gif_error` are valid pointers for `DGifOpen`.
-    gif = unsafe {
-        DGifOpen(
-            &raw mut ctx as *mut c_void,
-            Some(memory_read_gif),
-            &raw mut gif_error,
-        )
-    };
+    gif =
+        unsafe { DGifOpen(&raw mut ctx as *mut c_void, Some(memory_read_gif), &raw mut gif_error) };
     if gif.is_null() {
-        // SAFETY: `filename` is a valid NUL-terminated `W_CHAR` string.
+        // SAFETY: `filename` is null or a valid NUL-terminated `W_CHAR` string.
         unsafe {
             wfprintf_stderr_str(
                 c"Could not read GIF from memory: %s.\n",
@@ -1022,7 +1005,7 @@ unsafe fn read_animated_gif(
     // SAFETY: `gif` is a non-null `GifFileType*` returned by `DGifOpen`.
     gif_error = unsafe { DGifSlurp(gif) };
     if gif_error != GIF_OK {
-        // SAFETY: `filename` and `gif` are valid.
+        // SAFETY: `filename` (or null) and `gif` are valid.
         unsafe {
             wfprintf_stderr_str(c"Could not parse image: %s.\n", filename as *const W_CHAR);
             GIFDisplayError(gif, gif_error);
@@ -1470,8 +1453,8 @@ pub unsafe extern "C" fn ReadAnimatedImage(
 // Same as 'ReadAnimatedImage', but from a memory buffer.
 // filename is only used for log messages.
 /// # Safety
-/// `filename` must be a valid NUL-terminated platform string (`W_CHAR*`), `data` must be valid for
-/// `size` readable bytes, `image` must be a valid writable `AnimatedImage` pointer, and
+/// `filename` must be null or a valid NUL-terminated platform string (`W_CHAR*`), `data` must be
+/// valid for `size` readable bytes, `image` must be a valid writable `AnimatedImage` pointer, and
 /// `dump_folder` must be null or a valid NUL-terminated platform string (`W_CHAR*`).
 #[unsafe(export_name = prefix!(ReadAnimatedImageFromMemory))]
 pub unsafe extern "C" fn ReadAnimatedImageFromMemory(
@@ -1495,26 +1478,14 @@ pub unsafe extern "C" fn ReadAnimatedImageFromMemory(
         // SAFETY: `filename`, `webp_data`, `image`, and `dump_folder` satisfy
         // `read_animated_webp`'s preconditions.
         ok = unsafe {
-            read_animated_webp(
-                filename,
-                &raw const webp_data,
-                image,
-                dump_frames,
-                dump_folder,
-            )
+            read_animated_webp(filename, &raw const webp_data, image, dump_frames, dump_folder)
         };
     // SAFETY: Caller guarantees `webp_data.bytes` is valid for `webp_data.size` readable bytes.
     } else if unsafe { is_gif(&webp_data) } != 0 {
         // SAFETY: `filename`, `webp_data`, `image`, and `dump_folder` satisfy
         // `read_animated_gif`'s preconditions.
         ok = unsafe {
-            read_animated_gif(
-                filename,
-                &raw const webp_data,
-                image,
-                dump_frames,
-                dump_folder,
-            )
+            read_animated_gif(filename, &raw const webp_data, image, dump_frames, dump_folder)
         };
     } else {
         // SAFETY: `filename` is a valid NUL-terminated `W_CHAR` string (or null).
@@ -1617,16 +1588,29 @@ pub unsafe extern "C" fn GetDiffAndPSNR(
 
 // Return library versions used by anim_util.
 /// # Safety
-/// `decoder_version` and `demux_version` must be valid, aligned, writable pointers.
+/// `decoder_version` and `demux_version` must be null or valid, aligned, writable pointers.
+// SAFETY: `prefix!(GetAnimatedImageVersions)` is a globally unique C symbol matching
+// `examples/anim_util.h`.
 #[unsafe(export_name = prefix!(GetAnimatedImageVersions))]
 pub unsafe extern "C" fn GetAnimatedImageVersions(
     decoder_version: *mut c_int,
     demux_version: *mut c_int,
 ) {
-    // SAFETY: Caller guarantees `decoder_version` and `demux_version` are valid writable pointers.
-    unsafe {
-        *decoder_version = WebPGetDecoderVersion();
-        *demux_version = WebPGetDemuxVersion();
+    let dec_ver = WebPGetDecoderVersion();
+    let demux_ver = WebPGetDemuxVersion();
+    if !decoder_version.is_null() {
+        // SAFETY: `decoder_version` is non-null, and caller guarantees it is aligned and valid for
+        // a `c_int` write.
+        unsafe {
+            decoder_version.write(dec_ver);
+        }
+    }
+    if !demux_version.is_null() {
+        // SAFETY: `demux_version` is non-null, and caller guarantees it is aligned and valid for a
+        // `c_int` write.
+        unsafe {
+            demux_version.write(demux_ver);
+        }
     }
 }
 
@@ -1689,6 +1673,18 @@ fn to_w_char_dot() -> *const c_char {
 fn to_w_char_dot() -> *const c_char {
     static DOT_UTF16: [u16; 2] = [b'.' as u16, 0];
     DOT_UTF16.as_ptr() as *const c_char
+}
+
+#[cfg(not(target_os = "windows"))]
+fn to_w_char_null() -> *const W_CHAR {
+    c"(null)".as_ptr()
+}
+
+#[cfg(target_os = "windows")]
+fn to_w_char_null() -> *const W_CHAR {
+    static NULL_UTF16: [u16; 7] =
+        [b'(' as u16, b'n' as u16, b'u' as u16, b'l' as u16, b'l' as u16, b')' as u16, 0];
+    NULL_UTF16.as_ptr()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1769,16 +1765,7 @@ unsafe fn wsnprintf_frame_pam(
     ];
     // SAFETY: Caller guarantees `file_name` has capacity `max_len` `u16` elements and
     // `dump_folder` / `base_name` are valid NUL-terminated wide strings.
-    unsafe {
-        _snwprintf(
-            file_name,
-            max_len,
-            FMT_UTF16.as_ptr(),
-            dump_folder,
-            base_name,
-            frame_num,
-        )
-    }
+    unsafe { _snwprintf(file_name, max_len, FMT_UTF16.as_ptr(), dump_folder, base_name, frame_num) }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1794,24 +1781,33 @@ unsafe fn wfopen_wb(file_name: *const W_CHAR) -> *mut FILE {
     unsafe { _wfopen(file_name, WB_UTF16.as_ptr()) }
 }
 
+/// # Safety
+/// `fmt` must be an ASCII format string containing a single `%s` specifier and fewer than 96
+/// bytes, and `arg` must be null or a valid NUL-terminated `W_CHAR` string.
 #[cfg(not(target_os = "windows"))]
 unsafe fn wfprintf_stderr_str(fmt: &core::ffi::CStr, arg: *const W_CHAR) {
-    // SAFETY: `fmt` is a valid CStr with a single `%s` specifier and `arg` is a NUL-terminated
-    // string (or null).
+    let arg = if arg.is_null() { to_w_char_null() } else { arg };
+    // SAFETY: `fmt` is a valid CStr with a single `%s` specifier, `arg` is a non-null
+    // NUL-terminated string, and `get_stderr()` returns a valid `FILE*`.
     unsafe {
         fprintf(get_stderr(), fmt.as_ptr(), arg);
     }
 }
 
+/// # Safety
+/// `fmt` must be an ASCII format string containing a single `%s` specifier and fewer than 96
+/// bytes, and `arg` must be null or a valid NUL-terminated UTF-16 `W_CHAR` string.
 #[cfg(target_os = "windows")]
 unsafe fn wfprintf_stderr_str(fmt: &core::ffi::CStr, arg: *const W_CHAR) {
+    let arg = if arg.is_null() { to_w_char_null() } else { arg };
     let mut wide_fmt = [0u16; 96];
     let bytes = fmt.to_bytes();
     debug_assert!(bytes.len() < wide_fmt.len());
     for (i, &b) in bytes.iter().enumerate() {
         wide_fmt[i] = b as u16;
     }
-    // SAFETY: Matches `WFPRINTF(stderr, STR, arg)` in `examples/unicode.h:64-72`.
+    // SAFETY: Matches `WFPRINTF(stderr, STR, arg)` in `examples/unicode.h:64-72`, with `arg`
+    // guaranteed non-null and NUL-terminated above.
     unsafe {
         let stream = get_stderr();
         libc::fflush(stream);
@@ -1820,4 +1816,143 @@ unsafe fn wfprintf_stderr_str(fmt: &core::ffi::CStr, arg: *const W_CHAR) {
         libc::fflush(stream);
         let _ = _setmode(_fileno(stream), prev_mode);
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use std::path::Path;
+
+    #[gtest]
+    fn allocate_frames_rejects_overflow_and_zero_dimensions() {
+        let mut img =
+            AnimatedImage { canvas_width: 65536, canvas_height: 65536, ..AnimatedImage::default() };
+        // SAFETY: `img.raw_mem` is null.
+        expect_eq!(unsafe { allocate_frames(&mut img, u32::MAX) }, 0);
+        expect_eq!(img.frames, null_mut());
+        expect_eq!(img.raw_mem, null_mut());
+
+        img.canvas_width = u32::MAX;
+        img.canvas_height = u32::MAX;
+        // SAFETY: `img.raw_mem` is null.
+        expect_eq!(unsafe { allocate_frames(&mut img, 1) }, 0);
+        expect_eq!(img.frames, null_mut());
+
+        img.canvas_width = 0;
+        img.canvas_height = 4;
+        // SAFETY: `img.raw_mem` is null.
+        expect_eq!(unsafe { allocate_frames(&mut img, 1) }, 0);
+
+        img.canvas_width = 2;
+        img.canvas_height = 3;
+        // SAFETY: `img.raw_mem` is null.
+        expect_eq!(unsafe { allocate_frames(&mut img, 0) }, 0);
+
+        const W_LO: u32 = (1 << 31) - (1 << 16) + 1; // 0x7fff_0001
+        const W_HI: u32 = (1 << 31) + (1 << 16) + 1; // 0x8001_0001; 4 * W_LO * W_HI == 2^64 + 4
+        img.canvas_width = W_LO;
+        img.canvas_height = W_HI;
+        // SAFETY: `img.raw_mem` is null.
+        expect_eq!(unsafe { allocate_frames(&mut img, 1) }, 0);
+        expect_eq!(img.frames, null_mut());
+        expect_eq!(img.raw_mem, null_mut());
+
+        img.canvas_width = W_HI / 5;
+        img.canvas_height = W_LO;
+        // SAFETY: `img.raw_mem` is null.
+        expect_eq!(unsafe { allocate_frames(&mut img, 5) }, 0);
+        expect_eq!(img.frames, null_mut());
+        expect_eq!(img.raw_mem, null_mut());
+    }
+
+    #[gtest]
+    fn allocate_frames_and_clear_animated_image_round_trip() -> Result<()> {
+        let mut img =
+            AnimatedImage { canvas_width: 2, canvas_height: 3, ..AnimatedImage::default() };
+        // SAFETY: `img.raw_mem` is null.
+        verify_eq!(unsafe { allocate_frames(&mut img, 2) }, 1)?;
+        verify_eq!(img.num_frames, 2)?;
+        verify_ne!(img.frames, null_mut())?;
+        verify_ne!(img.raw_mem, null_mut())?;
+
+        // SAFETY: `allocate_frames` initialized 2 `DecodedFrame` entries at `img.frames`.
+        let frames = unsafe { std::slice::from_raw_parts(img.frames, 2) };
+        let expected_stride = 2usize * 4 * 3;
+        // SAFETY: Both `frames[0].rgba` and `frames[1].rgba` lie within `img.raw_mem` separated
+        // by `expected_stride` bytes.
+        let offset = unsafe { frames[1].rgba.offset_from(frames[0].rgba) };
+        expect_eq!(offset, expected_stride as isize);
+        expect_eq!(frames[0].duration, 0);
+        expect_eq!(frames[0].is_key_frame, 0);
+
+        // SAFETY: `ClearAnimatedImage` explicitly accepts null as a no-op.
+        unsafe {
+            ClearAnimatedImage(null_mut());
+        }
+        // SAFETY: `img` was populated by `allocate_frames` via `WebPMalloc`.
+        unsafe {
+            ClearAnimatedImage(&raw mut img);
+        }
+        expect_eq!(img.num_frames, 0);
+        expect_eq!(img.frames, null_mut());
+        expect_eq!(img.raw_mem, null_mut());
+        Ok(())
+    }
+
+    #[gtest]
+    fn cleanup_transparent_pixels_zeroes_only_zero_alpha() {
+        let mut pixels = [
+            10u8, 20, 30, 0, // transparent -> zeroed
+            40, 50, 60, 1, // non-zero alpha -> preserved
+            70, 80, 90, 255, // opaque -> preserved
+            99, 100, // trailing incomplete pixel -> untouched
+        ];
+        cleanup_transparent_pixels(&mut pixels);
+        expect_eq!(pixels, [0, 0, 0, 0, 40, 50, 60, 1, 70, 80, 90, 255, 99, 100]);
+    }
+
+    #[gtest]
+    fn get_animated_image_versions_handles_null_and_outputs() {
+        // SAFETY: Null pointers are explicitly ignored by `GetAnimatedImageVersions`.
+        unsafe {
+            GetAnimatedImageVersions(null_mut(), null_mut());
+        }
+        let mut dec_ver = 0;
+        let mut demux_ver = 0;
+        // SAFETY: `dec_ver` is a valid writable `c_int`, and `demux_version` is null.
+        unsafe {
+            GetAnimatedImageVersions(&raw mut dec_ver, null_mut());
+        }
+        expect_gt!(dec_ver, 0);
+        // SAFETY: Both `dec_ver` and `demux_ver` are valid writable `c_int` pointers.
+        unsafe {
+            GetAnimatedImageVersions(&raw mut dec_ver, &raw mut demux_ver);
+        }
+        expect_gt!(dec_ver, 0);
+        expect_gt!(demux_ver, 0);
+    }
+
+
+    #[gtest]
+    fn read_animated_image_from_memory_handles_null_filename_on_error() {
+        let invalid_bytes = b"not_a_webp_or_gif";
+        let mut image = AnimatedImage::default();
+        // SAFETY: `filename` is null, `invalid_bytes` is valid for `invalid_bytes.len()` bytes,
+        // and `image` is a valid `AnimatedImage`.
+        let ok = unsafe {
+            ReadAnimatedImageFromMemory(
+                null(),
+                invalid_bytes.as_ptr(),
+                invalid_bytes.len(),
+                &raw mut image,
+                0,
+                null(),
+            )
+        };
+        expect_eq!(ok, 0);
+        expect_eq!(image.frames, null_mut());
+        expect_eq!(image.raw_mem, null_mut());
+    }
+
 }

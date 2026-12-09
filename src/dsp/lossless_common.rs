@@ -8,7 +8,7 @@
 //! Image transforms and color space conversion methods for lossless decoder.
 
 use crate::dsp::{
-    kLog2Table, kSLog2Table, VP8LFastLog2Slow, VP8LFastSLog2Slow, PREFIX_ENCODE_CODE,
+    kSLog2Table, VP8LFastLog2Slow, VP8LFastSLog2Slow, LOG2_TABLE, PREFIX_ENCODE_CODE,
     PREFIX_ENCODE_EXTRA_BITS_VALUE,
 };
 use crate::utils::BitsLog2Floor;
@@ -86,7 +86,7 @@ pub type VP8LFastSLog2SlowFunc = Option<unsafe fn(v: u32) -> u64>;
 #[inline(always)]
 pub fn vp8l_fast_log2(v: u32) -> u32 {
     if (v < LOG_LOOKUP_IDX_MAX as u32) {
-        kLog2Table[v as usize]
+        LOG2_TABLE[v as usize]
     } else {
         unsafe { VP8LFastLog2Slow.expect("VP8LFastLog2Slow is not set")(v) }
     }
@@ -132,33 +132,29 @@ const WEBP_UINT64_MAX: u64 = !0;
 #[inline(always)]
 pub fn vp8l_prefix_encode_bits_no_lut(
     mut distance: c_int,
-    code: *mut c_int,
-    extra_bits: *mut c_int,
+    code: &mut c_int,
+    extra_bits: &mut c_int,
 ) {
     distance -= 1;
     let highest_bit = BitsLog2Floor(distance as u32);
     let second_highest_bit = (distance >> (highest_bit - 1)) & 1;
-    unsafe {
-        *extra_bits = highest_bit - 1;
-        *code = 2 * highest_bit + second_highest_bit;
-    }
+    *extra_bits = highest_bit - 1;
+    *code = 2 * highest_bit + second_highest_bit;
 }
 
 #[inline(always)]
 pub fn vp8l_prefix_encode_no_lut(
     mut distance: c_int,
-    code: *mut c_int,
-    extra_bits: *mut c_int,
-    extra_bits_value: *mut c_int,
+    code: &mut c_int,
+    extra_bits: &mut c_int,
+    extra_bits_value: &mut c_int,
 ) {
     distance -= 1;
     let highest_bit = BitsLog2Floor(distance as u32);
     let second_highest_bit = (distance >> (highest_bit - 1)) & 1;
-    unsafe {
-        *extra_bits = highest_bit - 1;
-        *extra_bits_value = distance & ((1 << *extra_bits) - 1);
-        *code = 2 * highest_bit + second_highest_bit;
-    }
+    *extra_bits = highest_bit - 1;
+    *extra_bits_value = distance & ((1 << *extra_bits) - 1);
+    *code = 2 * highest_bit + second_highest_bit;
 }
 
 pub const PREFIX_LOOKUP_IDX_MAX: usize = 512;
@@ -170,13 +166,11 @@ pub struct VP8LPrefixCode {
 }
 
 #[inline(always)]
-pub fn vp8l_prefix_encode_bits(distance: c_int, code: *mut c_int, extra_bits: *mut c_int) {
+pub fn vp8l_prefix_encode_bits(distance: c_int, code: &mut c_int, extra_bits: &mut c_int) {
     if (distance < PREFIX_LOOKUP_IDX_MAX as c_int) {
-        unsafe {
-            let prefix_code = PREFIX_ENCODE_CODE[distance as usize];
-            *code = prefix_code.code as c_int;
-            *extra_bits = prefix_code.extra_bits as c_int;
-        }
+        let prefix_code = PREFIX_ENCODE_CODE[distance as usize];
+        *code = prefix_code.code as c_int;
+        *extra_bits = prefix_code.extra_bits as c_int;
     } else {
         vp8l_prefix_encode_bits_no_lut(distance, code, extra_bits);
     }
@@ -185,17 +179,15 @@ pub fn vp8l_prefix_encode_bits(distance: c_int, code: *mut c_int, extra_bits: *m
 #[inline(always)]
 pub fn vp8l_prefix_encode(
     distance: c_int,
-    code: *mut c_int,
-    extra_bits: *mut c_int,
-    extra_bits_value: *mut c_int,
+    code: &mut c_int,
+    extra_bits: &mut c_int,
+    extra_bits_value: &mut c_int,
 ) {
     if (distance < PREFIX_LOOKUP_IDX_MAX as c_int) {
-        unsafe {
-            let prefix_code = PREFIX_ENCODE_CODE[distance as usize];
-            *code = prefix_code.code as c_int;
-            *extra_bits = prefix_code.extra_bits as c_int;
-            *extra_bits_value = PREFIX_ENCODE_EXTRA_BITS_VALUE[distance as usize] as c_int;
-        }
+        let prefix_code = PREFIX_ENCODE_CODE[distance as usize];
+        *code = prefix_code.code as c_int;
+        *extra_bits = prefix_code.extra_bits as c_int;
+        *extra_bits_value = PREFIX_ENCODE_EXTRA_BITS_VALUE[distance as usize] as c_int;
     } else {
         vp8l_prefix_encode_no_lut(distance, code, extra_bits, extra_bits_value);
     }

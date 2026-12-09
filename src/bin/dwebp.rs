@@ -15,7 +15,7 @@ pub(crate) use r#impl::*;
 
 use crate::example_format_decode::image_enc::{WebPOutputFileFormat, WebPSaveImage};
 use crate::example_format_decode::webpdec::{DecodeWebP, DecodeWebPIncremental, LoadWebP, PrintWebPError};
-use crate::example_utils_rs::stopwatch::{Stopwatch, StopwatchReadAndReset, StopwatchReset};
+use crate::example_utils_rs::stopwatch::Stopwatch;
 use crate::example_utils_rs::ExUtilGetInt;
 use libc::{c_char, c_int, c_void, size_t, EXIT_FAILURE, EXIT_SUCCESS};
 #[cfg(test)]
@@ -25,7 +25,9 @@ use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
-use webp_rs::dsp::VP8GetCPUInfo;
+use webp_rs::dsp::replace_vp8_cpu_info;
+#[cfg(test)]
+use webp_rs::dsp::{get_vp8_cpu_info, CPUFeature, VP8CPUInfo};
 use webp_rs::webp::decode::{
     webp_init_decoder_config, webp_is_alpha_mode, VP8StatusCode, WebPDecBuffer, WebPDecoderConfig,
     WebPFreeDecBuffer, WebPGetDecoderVersion, WebPRGBABuffer, WebPYUVABuffer, WebpCspMode,
@@ -49,7 +51,7 @@ unsafe fn save_output(
     let mut stop_watch = Stopwatch::default();
 
     if verbose {
-        StopwatchReset(&mut stop_watch);
+        stop_watch.reset();
     }
 
     #[cfg(target_os = "windows")]
@@ -77,7 +79,7 @@ unsafe fn save_output(
             }
         }
         if verbose {
-            let write_time = StopwatchReadAndReset(&mut stop_watch);
+            let write_time = stop_watch.read_and_reset();
             let _ = writeln!(io::stderr(), "Time to write output: {write_time:.3}s");
         }
     } else if use_stdout {
@@ -179,13 +181,17 @@ fn allocate_external_buffer(
         let y_size = stride.wrapping_mul(h as u32);
         let a_size = if has_alpha { y_size } else { 0 };
         let uv_size = uv_stride.wrapping_mul((h as u32).wrapping_add(1)) / 2;
-        let total_size = y_size.wrapping_mul(if has_alpha { 2 } else { 1 }).wrapping_add(
-            2u32.wrapping_mul(uv_stride).wrapping_mul((h as u32).wrapping_add(1)) / 2,
-        );
-        if u64::from(y_size) + u64::from(a_size) + u64::from(uv_size) * 2 > u64::from(total_size) {
+        let total_size = (stride as usize)
+            .wrapping_mul(h as usize)
+            .wrapping_mul(if has_alpha { 2 } else { 1 })
+            .wrapping_add(
+                2usize.wrapping_mul(uv_stride as usize).wrapping_mul(h.wrapping_add(1) as usize)
+                    / 2,
+            );
+        if u64::from(y_size) + u64::from(a_size) + u64::from(uv_size) * 2 > total_size as u64 {
             return ptr::null_mut();
         }
-        external_buffer = WebPMalloc(total_size as usize).cast::<u8>();
+        external_buffer = WebPMalloc(total_size).cast::<u8>();
         if external_buffer.is_null() {
             return ptr::null_mut();
         }
@@ -210,7 +216,7 @@ fn allocate_external_buffer(
             tmp = tmp.add(uv_size_usize);
             let v_ptr = tmp;
             tmp = tmp.add(uv_size_usize);
-            debug_assert!(tmp <= external_buffer.add(total_size as usize));
+            debug_assert!(tmp <= external_buffer.add(total_size));
             output_buffer.u.yuva = WebPYUVABuffer {
                 y: y_ptr,
                 u: u_ptr,
@@ -238,8 +244,12 @@ fn allocate_external_buffer(
 ///
 /// * If `argc > 0`, `argv` must be non-null and point to `argc` valid pointers to NUL-terminated C
 ///   strings that remain valid for the duration of this call.
-/// * If `-noasm` is passed in `argv`, no other threads may concurrently call `dwebp_main` or access
-///   `VP8GetCPUInfo` without external synchronization.
+/// * If `-noasm` is passed in `argv`, `dwebp_main` sets `VP8GetCPUInfo` to `None` and leaves it
+///   as `None` after returning. Callers must ensure external synchronization such that no other
+///   threads call `dwebp_main`, perform non-atomic accesses to `VP8GetCPUInfo`, execute DSP
+///   initialization (`*Init()`), or call through global `static mut` DSP function-pointer tables
+///   for the duration of this call and until `VP8GetCPUInfo` is restored (if desired) and any
+///   subsequent DSP re-initialization completes.
 pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     let mut in_file: *const c_char = ptr::null();
     let mut out_file: *const c_char = ptr::null();
@@ -420,10 +430,14 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
                 verbose = true;
             }
             b"-noasm" => {
-                // SAFETY: The caller guarantees (see `# Safety`) that no other thread runs
-                // `dwebp_main` or reads `VP8GetCPUInfo` concurrently when `-noasm` is passed.
+                // SAFETY: By this function's `# Safety` precondition when `-noasm` is passed, no
+                // non-atomic `VP8GetCPUInfo` accesses, DSP initializations (`*Init()`), or calls
+                // through global `static mut` DSP tables occur without external synchronization for
+                // the duration of this call and after return until `VP8GetCPUInfo` is restored (if
+                // desired) and any subsequent DSP re-initialization completes; `None` disables SIMD
+                // feature reporting without installing a callback.
                 unsafe {
-                    VP8GetCPUInfo = None;
+                    replace_vp8_cpu_info(None);
                 }
             }
             b"-incremental" => {
@@ -553,7 +567,7 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
     let mut stop_watch = Stopwatch::default();
     if verbose {
-        StopwatchReset(&mut stop_watch);
+        stop_watch.reset();
     }
     // SAFETY: `res.data` points to `data_size` bytes loaded by `LoadWebP`, and `res.config` is a
     // valid initialized `WebPDecoderConfig`.
@@ -565,7 +579,7 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         }
     };
     if verbose {
-        let decode_time = StopwatchReadAndReset(&mut stop_watch);
+        let decode_time = stop_watch.read_and_reset();
         let _ = writeln!(io::stderr(), "Time to decode picture: {decode_time:.3}s");
     }
 
@@ -722,6 +736,7 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use std::ffi::CString;
+    use std::sync::{Mutex, MutexGuard};
 
     #[gtest]
     fn version_and_help_flags_succeed() {
@@ -743,15 +758,85 @@ mod tests {
             .contains("Usage: dwebp in_file [options] [-o out_file]"));
     }
 
+    #[cfg(panic = "unwind")]
+    #[gtest]
+    fn restore_vp8_cpu_info_restores_on_unwind() -> Result<()> {
+        extern "C" fn dummy_cpu_info(_: CPUFeature) -> c_int {
+            0
+        }
+
+        // Hold `DWEBP_MAIN_LOCK` across the scoped thread's panic so the lock stays held until
+        // after `RestoreVp8CpuInfo` drops and the post-unwind assertion runs.
+        let lock = DWEBP_MAIN_LOCK.lock().expect("DWEBP_MAIN_LOCK poisoned");
+        let saved = get_vp8_cpu_info();
+        let res = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _restore = RestoreVp8CpuInfo::new(&lock);
+                // SAFETY: `DWEBP_MAIN_LOCK` is held across this scoped thread until after
+                // `join()`, so no concurrent `VP8GetCPUInfo` accesses or DSP
+                // initialization/execution run, and `dummy_cpu_info` always returns 0 without
+                // mutating global state.
+                unsafe {
+                    replace_vp8_cpu_info(Some(dummy_cpu_info));
+                }
+                if get_vp8_cpu_info().map(|f| f as usize)
+                    != Some(dummy_cpu_info as *const () as usize)
+                {
+                    panic!("VP8GetCPUInfo was not updated to dummy_cpu_info");
+                }
+                panic!("simulated panic during dwebp");
+            })
+            .join()
+        });
+        let panic_err = res.err().or_fail()?;
+        expect_eq!(panic_err.downcast_ref::<&str>().copied(), Some("simulated panic during dwebp"));
+        expect_eq!(get_vp8_cpu_info().map(|f| f as usize), saved.map(|f| f as usize));
+        drop(lock);
+        Ok(())
+    }
+
     // Test Utilities
 
+    // A panic in `dwebp_main` poisons the lock, so that later tests fail instead of running with
+    // the global left cleared.
+    static DWEBP_MAIN_LOCK: Mutex<()> = Mutex::new(());
+
+    struct RestoreVp8CpuInfo<'a> {
+        // Safety invariant: `saved` was read via `get_vp8_cpu_info()` while `_lock` was held.
+        saved: VP8CPUInfo,
+        _lock: &'a MutexGuard<'static, ()>,
+    }
+
+    impl<'a> RestoreVp8CpuInfo<'a> {
+        fn new(lock: &'a MutexGuard<'static, ()>) -> Self {
+            Self { saved: get_vp8_cpu_info(), _lock: lock }
+        }
+    }
+
+    impl Drop for RestoreVp8CpuInfo<'_> {
+        fn drop(&mut self) {
+            // SAFETY: `self._lock` (`DWEBP_MAIN_LOCK`) remains held until after `drop` returns,
+            // serializing all `dwebp_main`, `VP8GetCPUInfo`, and DSP calls in `mod tests`.
+            // `self.saved` was read atomically from `VP8GetCPUInfo` under `self._lock`, so any
+            // `Some(f)` accurately reports host CPU features without mutating global state.
+            unsafe {
+                replace_vp8_cpu_info(self.saved);
+            }
+        }
+    }
+
     fn run_dwebp(args: &[&str]) -> c_int {
+        // `-noasm` makes `dwebp_main` overwrite the global `VP8GetCPUInfo`, which the DSP init of
+        // every other call reads. Tests run in parallel, so calls are serialized under
+        // `DWEBP_MAIN_LOCK` and `RestoreVp8CpuInfo` restores the saved callback even on unwind.
+        let lock = DWEBP_MAIN_LOCK.lock().expect("DWEBP_MAIN_LOCK poisoned");
+        let _restore = RestoreVp8CpuInfo::new(&lock);
         let cstrings: Vec<CString> =
             args.iter().map(|s| CString::new(*s).expect("valid CString")).collect();
         let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
         // SAFETY: `ptrs` contains `cstrings.len()` valid NUL-terminated pointers backed by
-        // `cstrings`, which outlives `dwebp_main`, and test cases do not pass `-noasm`
-        // concurrently.
+        // `cstrings`, which outlives `dwebp_main`, and `lock` holds `DWEBP_MAIN_LOCK` across the
+        // call so no other test thread accesses `VP8GetCPUInfo` or runs DSP init concurrently.
         unsafe { dwebp_main(ptrs.len() as c_int, ptrs.as_mut_ptr()) }
     }
 

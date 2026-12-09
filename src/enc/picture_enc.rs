@@ -14,7 +14,7 @@ use crate::enc::{
 };
 #[cfg(not(feature = "webp_reduce_csp"))]
 use crate::enc::{WebPPictureImportBGR, WebPPictureImportBGRA};
-use crate::utils::{webp_align, webp_safe_free, webp_safe_malloc, WEBP_ALIGN_CST};
+use crate::utils::{check_stride, webp_align, webp_safe_free, webp_safe_malloc, WEBP_ALIGN_CST};
 use crate::webp::encode::{
     webp_config_preset, webp_picture_init, WebPConfig, WebPEncCSP, WebPEncodingError,
     WebPMemoryWriter, WebPPicture, WebPPreset, WEBP_ENCODER_ABI_VERSION,
@@ -62,10 +62,61 @@ pub unsafe extern "C" fn WebPPictureInitInternal(
 
 //------------------------------------------------------------------------------
 
+/// Returns true if 'ptr' is NULL, or if its stride and memory bounds are valid for
+/// a plane of size width x height with 'step' bytes per pixel, false otherwise.
+fn check_memory_bounds(
+    ptr: *const c_void,
+    mut stride: c_int,
+    step: c_int,
+    width: c_int,
+    height: c_int,
+) -> bool {
+    if ptr.is_null() {
+        return true;
+    }
+    if width <= 0 || height <= 0 || step <= 0 {
+        return false;
+    }
+    if stride > INT_MAX / step || stride < -INT_MAX / step {
+        return false;
+    }
+    stride *= step;
+    if !check_stride(stride, step, width) {
+        return false;
+    }
+
+    let abs_stride = if stride < 0 { -(stride as i64) as u64 } else { stride as u64 };
+    let row_span = (height - 1) as u64 * abs_stride;
+    let width_bytes = width as u64 * step as u64;
+
+    // Check that the total plane size fits in addressable limits (PTRDIFF_MAX).
+    if row_span > (isize::MAX as u64) - width_bytes {
+        return false;
+    }
+
+    let total_bytes = row_span + width_bytes;
+    let addr = ptr as usize;
+
+    if stride >= 0 {
+        if addr > usize::MAX - (total_bytes as usize) {
+            return false;
+        }
+    } else {
+        if addr < (row_span as usize) {
+            return false;
+        }
+        if addr > usize::MAX - (width_bytes as usize) {
+            return false;
+        }
+    }
+    true
+}
+
 /// misc utils for picture_*.c:
 /// Returns true if 'picture' is non-NULL and dimensions/colorspace are within
 /// their valid ranges. If returning false, the 'error_code' in 'picture' is
 /// updated.
+#[must_use]
 pub unsafe fn webp_validate_picture(picture: *const WebPPicture) -> c_int {
     if picture.is_null() {
         return 0;
@@ -90,6 +141,99 @@ pub unsafe fn webp_validate_picture(picture: *const WebPPicture) -> c_int {
         return unsafe {
             webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorInvalidConfiguration)
         };
+    }
+    // If buffers are provided, validate their strides and memory bounds.
+    unsafe {
+        if (*picture).use_argb != 0 {
+            if !check_memory_bounds(
+                (*picture).argb as *const c_void,
+                (*picture).argb_stride,
+                size_of::<u32>() as c_int,
+                (*picture).width,
+                (*picture).height,
+            ) {
+                return webp_encoding_set_error(
+                    picture,
+                    WebPEncodingError::Vp8EncErrorBadDimension,
+                );
+            }
+        } else {
+            // If YUV planes are provided, validate Y, U/V (subsampled by 2 in each
+            // dimension for YUV420), and alpha strides and check that each plane fits
+            // in memory.
+            let uv_width = ((*picture).width + 1) >> 1;
+            let uv_height = ((*picture).height + 1) >> 1;
+            if !check_memory_bounds(
+                (*picture).y as *const c_void,
+                (*picture).y_stride,
+                /* step= */ 1,
+                (*picture).width,
+                (*picture).height,
+            ) || !check_memory_bounds(
+                (*picture).u as *const c_void,
+                (*picture).uv_stride,
+                /* step= */ 1,
+                uv_width,
+                uv_height,
+            ) || !check_memory_bounds(
+                (*picture).v as *const c_void,
+                (*picture).uv_stride,
+                /* step= */ 1,
+                uv_width,
+                uv_height,
+            ) || !check_memory_bounds(
+                (*picture).a as *const c_void,
+                (*picture).a_stride,
+                /* step= */ 1,
+                (*picture).width,
+                (*picture).height,
+            ) {
+                return webp_encoding_set_error(
+                    picture,
+                    WebPEncodingError::Vp8EncErrorBadDimension,
+                );
+            }
+        }
+    }
+    1
+}
+
+/// Same as WebPValidatePicture, but additionally checks that the required plane
+/// buffers (argb if use_argb, or y/u/v if !use_argb, as well as a if
+/// colorspace has WEBP_CSP_ALPHA_BIT) are non-NULL.
+/// If returning false, the 'error_code' in 'picture' is updated.
+/// If use_argb is true, only the argb buffer is checked. If use_argb is false,
+/// the y, u, and v buffers are checked, and a is checked if colorspace has
+/// WEBP_CSP_ALPHA_BIT.
+#[must_use]
+pub unsafe fn webp_validate_allocated_picture(picture: *const WebPPicture) -> c_int {
+    if unsafe { webp_validate_picture(picture) } == 0 {
+        return 0;
+    }
+    unsafe {
+        if (*picture).use_argb != 0 {
+            if (*picture).argb.is_null() {
+                return webp_encoding_set_error(
+                    picture,
+                    WebPEncodingError::Vp8EncErrorNullParameter,
+                );
+            }
+        } else {
+            if (*picture).y.is_null() || (*picture).u.is_null() || (*picture).v.is_null() {
+                return webp_encoding_set_error(
+                    picture,
+                    WebPEncodingError::Vp8EncErrorNullParameter,
+                );
+            }
+            if ((*picture).colorspace as c_int & WebPEncCSP::WEBP_CSP_ALPHA_BIT as c_int) != 0
+                && (*picture).a.is_null()
+            {
+                return webp_encoding_set_error(
+                    picture,
+                    WebPEncodingError::Vp8EncErrorNullParameter,
+                );
+            }
+        }
     }
     1
 }
@@ -122,21 +266,26 @@ pub unsafe fn webp_picture_reset_buffers(picture: *mut WebPPicture) {
 /// Allocates ARGB buffer according to set width/height (previous one is
 /// always free'd). Preserves the YUV(A) buffer. Returns false in case of error
 /// (invalid param, out-of-memory).
+#[must_use]
 pub unsafe fn webp_picture_alloc_argb(picture: *mut WebPPicture) -> c_int {
-    let width = unsafe { (*picture).width };
-    let height = unsafe { (*picture).height };
-    let argb_size = width as u64 * height as u64;
+    debug_assert!(!picture.is_null());
+
+    unsafe {
+        webp_safe_free((*picture).memory_argb_);
+        webp_picture_reset_buffer_argb(&mut *picture);
+    }
 
     if unsafe { webp_validate_picture(picture) } == 0 {
         return 0;
     }
 
-    let memory = unsafe {
-        webp_safe_free((*picture).memory_argb_);
-        webp_picture_reset_buffer_argb(&mut *picture);
+    let (width, memory) = unsafe {
+        let width = (*picture).width;
+        let height = (*picture).height;
+        let argb_size = width as u64 * height as u64;
 
         // allocate a new buffer.
-        webp_safe_malloc(argb_size + WEBP_ALIGN_CST as u64, size_of::<u32>())
+        (width, webp_safe_malloc(argb_size + WEBP_ALIGN_CST as u64, size_of::<u32>()))
     };
     if memory.is_null() {
         return unsafe {
@@ -155,23 +304,26 @@ pub unsafe fn webp_picture_alloc_argb(picture: *mut WebPPicture) -> c_int {
 /// free'd). Uses picture->csp to determine whether an alpha buffer is needed.
 /// Preserves the ARGB buffer.
 /// Returns false in case of error (invalid param, out-of-memory).
+#[must_use]
 pub unsafe fn webp_picture_alloc_yuva(picture: *mut WebPPicture) -> c_int {
+    debug_assert!(!picture.is_null());
+
     unsafe {
-        let has_alpha =
-            (*picture).colorspace as c_int & WebPEncCSP::WebpYuv420aOrWebpCspAlphaBit as c_int;
-        let width = (*picture).width;
-        let height = (*picture).height;
-        let y_stride = width;
-        let uv_width = ((width as i64 + 1) >> 1) as c_int;
-        let uv_height = ((height as i64 + 1) >> 1) as c_int;
-        let uv_stride = uv_width;
+        webp_safe_free((*picture).memory_);
+        webp_picture_reset_buffer_yuva(&mut *picture);
 
         if webp_validate_picture(picture) == 0 {
             return 0;
         }
 
-        webp_safe_free((*picture).memory_);
-        webp_picture_reset_buffer_yuva(&mut *picture);
+        let has_alpha =
+            (*picture).colorspace as c_int & WebPEncCSP::WebpYuv420aOrWebpCspAlphaBit as c_int;
+        let width = (*picture).width;
+        let height = (*picture).height;
+        let y_stride = width;
+        let uv_width = (width + 1) >> 1;
+        let uv_height = (height + 1) >> 1;
+        let uv_stride = uv_width;
 
         // alpha
         let a_width = if has_alpha != 0 { width } else { 0 };
@@ -182,13 +334,6 @@ pub unsafe fn webp_picture_alloc_yuva(picture: *mut WebPPicture) -> c_int {
 
         let total_size = y_size + a_size + 2 * uv_size;
 
-        // Security and validation checks
-        if width <= 0 || height <= 0 ||           // luma/alpha param error
-          uv_width <= 0 || uv_height <= 0
-        // u/v param error
-        {
-            return webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorBadDimension);
-        }
         // allocate a new buffer.
         let mut mem = webp_safe_malloc(total_size, size_of::<u8>()) as *mut u8;
         if mem.is_null() {
@@ -333,6 +478,7 @@ pub unsafe extern "C" fn WebPMemoryWriterClear(writer: *mut WebPMemoryWriter) {
 type Importer =
     unsafe extern "C" fn(picture: *mut WebPPicture, data: *const u8, stride: c_int) -> c_int;
 
+#[must_use]
 fn encode(
     rgba: *const u8,
     width: c_int,
@@ -389,6 +535,7 @@ macro_rules! encode_func {
         /// These functions compress using the lossy format, and the quality factor 'q'
         /// can go from 0 (smaller output, lower quality) to 100 (best quality,
         /// larger output).
+        #[must_use]
         #[unsafe(export_name = prefix!($name))]
         pub extern "C" fn $name(
             in_: *const u8,
@@ -421,6 +568,7 @@ macro_rules! lossless_encode_func {
         /// transparent areas (that is, areas with alpha values equal to 0) will be
         /// modified to improve compression. To avoid this, use WebPEncode() and set
         /// WebPConfig::exact to 1.
+        #[must_use]
         #[unsafe(export_name = prefix!($name))]
         pub extern "C" fn $name(
             in_: *const u8,

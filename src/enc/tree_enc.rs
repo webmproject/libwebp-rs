@@ -660,25 +660,25 @@ mod tests {
         let prob: [u8; 9] = [128, 128, 128, 128, 128, 128, 128, 128, 128];
 
         unsafe {
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_i4_mode(&mut bw, B_DC_PRED, &prob);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[0, 0, 0])?;
             vp8_bit_writer_wipe_out(&mut bw);
 
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_i4_mode(&mut bw, B_TM_PRED, &prob);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[128, 0, 0])?;
             vp8_bit_writer_wipe_out(&mut bw);
 
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_i4_mode(&mut bw, B_VE_PRED, &prob);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[191, 128, 0])?;
             vp8_bit_writer_wipe_out(&mut bw);
 
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_i4_mode(&mut bw, B_HE_PRED, &prob);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[223, 64, 0])?;
@@ -691,13 +691,13 @@ mod tests {
     fn test_put_i16_mode() -> Result<()> {
         let mut bw: VP8BitWriter = unsafe { mem::zeroed() };
         unsafe {
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_i16_mode(&mut bw, DC_PRED);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[0, 0, 0])?;
             vp8_bit_writer_wipe_out(&mut bw);
 
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_i16_mode(&mut bw, TM_PRED);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[205, 0, 0])?;
@@ -710,13 +710,13 @@ mod tests {
     fn test_put_uv_mode() -> Result<()> {
         let mut bw: VP8BitWriter = unsafe { mem::zeroed() };
         unsafe {
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_uv_mode(&mut bw, DC_PRED);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[0, 0, 0])?;
             vp8_bit_writer_wipe_out(&mut bw);
 
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_uv_mode(&mut bw, V_PRED);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[141, 0, 0])?;
@@ -730,19 +730,19 @@ mod tests {
         let mut bw: VP8BitWriter = unsafe { mem::zeroed() };
         let p: [u8; 3] = [100, 110, 120];
         unsafe {
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_segment(&mut bw, 0, &p);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[0, 0, 0])?;
             vp8_bit_writer_wipe_out(&mut bw);
 
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_segment(&mut bw, 1, &p);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[43, 0, 0])?;
             vp8_bit_writer_wipe_out(&mut bw);
 
-            vp8_bit_writer_init(&mut bw, 10);
+            verify_eq!(vp8_bit_writer_init(&mut bw, 10), 1)?;
             put_segment(&mut bw, 2, &p);
             vp8_bit_writer_finish(&mut bw);
             verify_eq!(get_bw_slice(&bw), &[100, 0, 0])?;

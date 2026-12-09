@@ -39,13 +39,18 @@ pub const WEBP_MAX_ALLOCABLE_MEMORY: u64 = if cfg!(feature = "webp_max_allocable
 /// Returns false if the u64 value cannot be represented by a size_t,
 /// indicating an overflow would occur.
 #[inline(always)]
+#[must_use]
 pub fn check_size_overflow(size: u64) -> bool {
     size_t::try_from(size).is_ok()
 }
 
-/// Fallibly allocates a `Vec<T>` of length `n` filled with `val`, returning `None` on OOM.
+/// Fallibly allocates a `Vec<T>` of length `n` filled with `val`, returning `None` if the size
+/// exceeds `WEBP_MAX_ALLOCABLE_MEMORY` / active allocation limits or on OOM.
 #[inline]
 pub fn try_vec_filled<T: Clone>(n: usize, val: T) -> Option<Vec<T>> {
+    if !check_size_arguments_overflow(n as u64, mem::size_of::<T>()) {
+        return None;
+    }
     let mut v = Vec::new();
     v.try_reserve_exact(n).ok()?;
     v.resize(n, val);
@@ -257,6 +262,7 @@ fn add_mem(_ptr: *mut c_void, _size: size_t) {}
 pub fn sub_mem(_ptr: *mut c_void) {}
 
 /// Returns 0 in case of overflow of nmemb * size.
+#[must_use]
 pub fn check_size_arguments_overflow(nmemb: u64, size: size_t) -> bool {
     let Some(total_size) = nmemb.checked_mul(size as u64) else {
         return false;
@@ -315,6 +321,7 @@ pub fn check_size_arguments_overflow(nmemb: u64, size: size_t) -> bool {
 /// somewhere (like: malloc(num_pixels * sizeof(*something))). That's why this
 /// safe malloc() borrows the signature from calloc(), pointing at the dangerous
 /// underlying multiply involved.
+#[must_use]
 pub fn WebPSafeMalloc(nmemb: u64, size: size_t) -> *mut c_void {
     webp_safe_malloc(nmemb, size)
 }
@@ -357,6 +364,7 @@ union MaxAlign {
 /// `max_align_t`, see `MaxAlign`.
 const ALLOC_ALIGN: usize = mem::align_of::<MaxAlign>();
 
+#[must_use]
 pub fn webp_safe_malloc(nmemb: u64, size: size_t) -> *mut c_void {
     increment(&raw mut NUM_MALLOC_CALLS);
 
@@ -390,10 +398,12 @@ pub fn webp_safe_malloc(nmemb: u64, size: size_t) -> *mut c_void {
 
 /// Note that webp_safe_calloc() expects the second argument type to be 'size_t'
 /// in order to favor the "calloc(num_foo, sizeof(foo))" pattern.
+#[must_use]
 pub fn WebPSafeCalloc(nmemb: u64, size: size_t) -> *mut c_void {
     webp_safe_calloc(nmemb, size)
 }
 
+#[must_use]
 pub fn webp_safe_calloc(nmemb: u64, size: size_t) -> *mut c_void {
     increment(&raw mut NUM_CALLOC_CALLS);
 
@@ -471,55 +481,134 @@ pub fn webp_align<T>(ptr: *mut T) -> *mut T {
     ptr.map_addr(|addr| (addr + WEBP_ALIGN_CST) & !WEBP_ALIGN_CST)
 }
 
-/// memcpy() is the safe way of moving potentially unaligned 32b memory.
+pub trait WebPRawPtr {
+    fn webp_addr(self) -> usize;
+}
+
+impl<P> WebPRawPtr for *const P {
+    #[inline(always)]
+    fn webp_addr(self) -> usize {
+        self as usize
+    }
+}
+
+impl<P> WebPRawPtr for *mut P {
+    #[inline(always)]
+    fn webp_addr(self) -> usize {
+        self as usize
+    }
+}
+
+/// Returns true if 'ptr' is aligned to the boundary required by 'T', and
+/// false if size_of::<T>() is not a power of 2.
+/// Note: 'T' should be a primitive scalar or pointer type whose alignment
+/// requirement equals its size. Avoid passing aggregate struct types to this
+/// function as size_of::<T>() may not equal its alignment requirement.
 #[inline(always)]
-pub fn webp_mem_to_u32(ptr: *const u8) -> u32 {
+pub fn webp_is_aligned<T>(ptr: impl WebPRawPtr) -> bool {
+    (mem::size_of::<T>() & (mem::size_of::<T>() - 1)) == 0
+        && (ptr.webp_addr() & (mem::size_of::<T>() - 1)) == 0
+}
+
+/// memcpy() is the safe way of moving potentially unaligned 32b memory.
+///
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to at least 4 initialized bytes
+/// within a single live allocation.
+#[inline(always)]
+pub unsafe fn webp_mem_to_u32(ptr: *const u8) -> u32 {
     let mut a = 0;
+    // SAFETY: Caller guarantees `ptr` points to at least 4 initialized bytes
+    // within a single live allocation.
     unsafe { ptr::copy_nonoverlapping(ptr, &mut a as *mut u32 as *mut u8, mem::size_of::<u32>()) };
     a
 }
 
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to at least 4 initialized bytes
+/// within a single live allocation.
 #[inline(always)]
-pub fn webp_mem_to_i32(ptr: *const u8) -> i32 {
+pub unsafe fn webp_mem_to_i32(ptr: *const u8) -> i32 {
     // The following leads to a logically incorrect value for the case where ptr
     // points to a value that doesn't fit in an i32::MAX. However, this function
     // is only used in contexts of a 32-bit value, so it's a non-issue.
-    webp_mem_to_u32(ptr) as i32
+    // SAFETY: Caller guarantees `ptr` points to at least 4 initialized bytes
+    // within a single live allocation.
+    unsafe { webp_mem_to_u32(ptr) as i32 }
 }
 
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to at least 4 writable bytes
+/// within a single live allocation.
 #[inline(always)]
-pub fn webp_u32_to_mem(ptr: *mut u8, val: u32) {
+pub unsafe fn webp_u32_to_mem(ptr: *mut u8, val: u32) {
+    // SAFETY: Caller guarantees `ptr` points to at least 4 writable bytes
+    // within a single live allocation.
     unsafe {
         ptr::copy_nonoverlapping(&val as *const u32 as *const u8, ptr, mem::size_of::<u32>())
     };
 }
 
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to at least 4 writable bytes
+/// within a single live allocation.
 #[inline(always)]
-pub fn webp_int32_to_mem(ptr: *mut u8, val: i32) {
+pub unsafe fn webp_int32_to_mem(ptr: *mut u8, val: i32) {
     // The following leads to a logically incorrect value for the case where ptr
     // points to a negative value. However, this function is only used in
     // contexts of a 32-bit value, so it's a non-issue.
-    webp_u32_to_mem(ptr, val as u32);
+    // SAFETY: Caller guarantees `ptr` points to at least 4 writable bytes
+    // within a single live allocation.
+    unsafe { webp_u32_to_mem(ptr, val as u32) };
 }
 
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to at least 4 writable bytes
+/// within a single live allocation.
 #[inline(always)]
-pub fn WebPUint32ToMem(ptr: *mut u8, val: u32) {
+pub unsafe fn WebPUint32ToMem(ptr: *mut u8, val: u32) {
+    // SAFETY: Caller guarantees `ptr` points to at least 4 writable bytes
+    // within a single live allocation.
     unsafe { ptr.cast::<u32>().write_unaligned(val) }
 }
 
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to at least 4 writable bytes
+/// within a single live allocation.
 #[inline(always)]
-pub fn WebPInt32ToMem(ptr: *mut u8, val: i32) {
+pub unsafe fn WebPInt32ToMem(ptr: *mut u8, val: i32) {
+    // SAFETY: Caller guarantees `ptr` points to at least 4 writable bytes
+    // within a single live allocation.
     unsafe { ptr.cast::<i32>().write_unaligned(val) }
 }
 
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to at least 4 initialized bytes
+/// within a single live allocation.
 #[inline(always)]
-pub fn WebPMemToInt32(ptr: *const u8) -> i32 {
+pub unsafe fn WebPMemToInt32(ptr: *const u8) -> i32 {
+    // SAFETY: Caller guarantees `ptr` points to at least 4 initialized bytes
+    // within a single live allocation.
     unsafe { ptr.cast::<i32>().read_unaligned() }
 }
 
 /// memcpy() is the safe way of moving potentially unaligned 32b memory.
+///
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to at least 4 initialized bytes
+/// within a single live allocation.
 #[inline(always)]
-pub fn webp_mem_to_uint32(ptr: *const u8) -> u32 {
+pub unsafe fn webp_mem_to_uint32(ptr: *const u8) -> u32 {
+    // SAFETY: Caller guarantees `ptr` points to at least 4 initialized bytes
+    // within a single live allocation.
     unsafe { ptr.cast::<u32>().read_unaligned() }
 }
 
@@ -617,6 +706,19 @@ pub fn BitsCtz(n: u32) -> c_int {
 //------------------------------------------------------------------------------
 // Pixel copying.
 
+/// Returns true if |stride| >= step * width.
+#[must_use]
+#[inline(always)]
+pub fn check_stride(stride: c_int, step: c_int, width: c_int) -> bool {
+    if width <= 0 || step <= 0 {
+        return false;
+    }
+    let min_stride = (step as u64) * (width as u64);
+    // Do not use abs(stride) as abs(INT_MIN) is undefined behavior.
+    let abs_stride = if stride < 0 { -(stride as i64) as u64 } else { stride as u64 };
+    abs_stride >= min_stride
+}
+
 /// Copy width x height pixels from 'src' to 'dst' honoring the strides.
 #[unsafe(export_name = prefix!(WebPCopyPlane))]
 pub extern "C" fn WebPCopyPlane(
@@ -628,7 +730,7 @@ pub extern "C" fn WebPCopyPlane(
     mut height: c_int,
 ) {
     debug_assert!(!src.is_null() && !dst.is_null());
-    debug_assert!(src_stride.abs() >= width && dst_stride.abs() >= width);
+    debug_assert!(check_stride(src_stride, 1, width) && check_stride(dst_stride, 1, width));
 
     loop {
         if height <= 0 {

@@ -8,7 +8,7 @@
 //! PNG decode.
 
 #[cfg(feature = "have_png")]
-use libc::{c_char, c_double, c_void, free, malloc, strcmp, strtol};
+use libc::{c_char, c_double, c_long, c_void, free, malloc, strcmp, strtol, INT_MAX};
 use libc::{c_int, size_t};
 #[cfg(feature = "have_png")]
 use std::ffi::CStr;
@@ -21,14 +21,20 @@ use std::ptr::{self, null, null_mut};
 use crate::example_format_decode::imageio_util::ImgIoUtilCheckSizeArgumentsOverflow;
 use crate::example_format_decode::metadata::Metadata;
 #[cfg(feature = "have_png")]
-use crate::example_format_decode::metadata::{MetadataCopy, MetadataFree, MetadataPayload};
+use crate::example_format_decode::metadata::MetadataPayload;
 #[cfg(feature = "have_png")]
 use crate::example_format_decode::png_ffi::*;
 use webp_rs::webp::encode::WebPPicture;
 #[cfg(feature = "have_png")]
 use webp_rs::webp::encode::{WebPPictureImportRGB, WebPPictureImportRGBA};
 
+// libpng calls the callbacks in this file through the C forwarders in
+// imageio/png_cfi_shims.c, which refer to them by their exported names.
+
 #[cfg(feature = "have_png")]
+// SAFETY: Only png_cfi_shims.c refers to this symbol, with this signature.
+// TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[unsafe(export_name = prefix!(ImgIoPngDecErrorFunction))]
 extern "C" fn error_function(png: png_structp, error: png_const_charp) {
     if !error.is_null() {
         let err_str = unsafe { CStr::from_ptr(error).to_string_lossy() };
@@ -38,6 +44,9 @@ extern "C" fn error_function(png: png_structp, error: png_const_charp) {
 }
 
 #[cfg(feature = "have_png")]
+// SAFETY: Only png_cfi_shims.c refers to this symbol, with this signature.
+// TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[unsafe(export_name = prefix!(ImgIoPngDecMallocFunc))]
 extern "C" fn malloc_func(_png_ptr: png_structp, size: LocalPngAllocSize) -> png_voidp {
     if size != size as size_t {
         return null_mut();
@@ -49,6 +58,9 @@ extern "C" fn malloc_func(_png_ptr: png_structp, size: LocalPngAllocSize) -> png
 }
 
 #[cfg(feature = "have_png")]
+// SAFETY: Only png_cfi_shims.c refers to this symbol, with this signature.
+// TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[unsafe(export_name = prefix!(ImgIoPngDecFreeFunc))]
 extern "C" fn free_func(_png_ptr: png_structp, ptr: png_voidp) {
     unsafe { free(ptr) };
 }
@@ -108,15 +120,23 @@ pub unsafe extern "C" fn HexStringToBytes(
 
 /// ImageMagick formats 'raw profiles' as
 /// '\n<name>\n<length>(%8lu)\n<hex payload>\n'.
+///
+/// # Safety
+/// If `profile` is non-null and `profile_len > 0`, `profile` must point to at
+/// least `profile_len` readable bytes followed by a NUL terminator (as libpng
+/// guarantees for text chunks), and `payload` must be a valid, writable
+/// `MetadataPayload`.
 #[cfg(feature = "have_png")]
-unsafe fn process_raw_profile(
+#[doc(hidden)]
+pub unsafe fn process_raw_profile(
     profile: *const c_char,
     profile_len: size_t,
     payload: *mut MetadataPayload,
 ) -> c_int {
     let mut src = profile;
     let mut end: *mut c_char = null_mut();
-    let expected_length: c_int;
+    let name_and_length_size: size_t;
+    let payload_size: size_t;
 
     if profile.is_null() || profile_len == 0 {
         return 0;
@@ -136,14 +156,34 @@ unsafe fn process_raw_profile(
                 break;
             }
         }
-        expected_length = strtol(src, &mut end, 10) as c_int;
+        // libpng guarantees 'profile' ends with '\0' so the loop above and strtol()
+        // below cannot read outside of the buffer.
+        let expected_length: c_long = strtol(src, &mut end, 10);
         if *end != b'\n' as c_char {
             eprintln!("Malformed raw profile, expected '\\n' got '\\x{:02X}'", *end as u8);
             return 0;
         }
         end = end.add(1);
+        if expected_length <= 0
+            || expected_length > c_long::from(INT_MAX)
+            || (expected_length as size_t) > profile_len / 2
+        {
+            eprintln!("Malformed raw profile, invalid length {expected_length}");
+            return 0;
+        }
 
         // 'end' now points to the profile payload.
+        name_and_length_size = end.offset_from(profile) as size_t;
+        debug_assert!(name_and_length_size <= profile_len);
+        payload_size = profile_len - name_and_length_size;
+        if (expected_length as size_t) * 2 - 1 > payload_size {
+            eprintln!(
+                "Truncated raw profile, expected at least {} hex chars, got {}",
+                (expected_length as size_t) * 2 - 1,
+                payload_size
+            );
+            return 0;
+        }
         (*payload).bytes = HexStringToBytes(end, expected_length as size_t);
         if (*payload).bytes.is_null() {
             return 0;
@@ -164,13 +204,42 @@ struct PngMetadataMapEntry {
     storage_offset: size_t,
 }
 
+/// Copies raw `profile` bytes of length `profile_len` into `payload`.
+///
+/// # Safety
+///
+/// When `profile` is non-null, `profile_len > 0`, `profile_len <= isize::MAX`,
+/// and `payload` is non-null:
+/// - `profile` must point to at least `profile_len` consecutive initialized
+///   bytes within a single live allocation of size `<= isize::MAX`, valid for
+///   reads and not mutated concurrently for the duration of this call.
+/// - `payload` must be properly aligned, dereferenceable, initialized, valid for
+///   exclusive reads and writes of a [`MetadataPayload`] for the duration of
+///   this call, and disjoint from `profile[..profile_len]`.
 #[cfg(feature = "have_png")]
 unsafe fn metadata_copy_adapter(
     profile: *const c_char,
     profile_len: size_t,
     payload: *mut MetadataPayload,
 ) -> c_int {
-    unsafe { MetadataCopy(profile, profile_len, payload) }
+    if profile.is_null()
+        || profile_len == 0
+        || profile_len > isize::MAX as usize
+        || payload.is_null()
+        || !payload.is_aligned()
+    {
+        return 0;
+    }
+    // SAFETY: `profile` is non-null, `c_char`/`u8` has alignment 1,
+    // `profile_len <= isize::MAX as usize`, and the caller guarantees `profile`
+    // points to `profile_len` consecutive initialized, immutably valid bytes
+    // within a single live allocation, disjoint from `payload`.
+    let src = unsafe { std::slice::from_raw_parts(profile.cast::<u8>(), profile_len) };
+    // SAFETY: `payload` is non-null, aligned, disjoint from `profile`, and the
+    // caller guarantees exclusive access to an initialized `MetadataPayload` for
+    // the duration of this call.
+    let payload_ref = unsafe { &mut *payload };
+    c_int::from(payload_ref.copy_from(src))
 }
 
 #[cfg(feature = "have_png")]
@@ -232,10 +301,20 @@ unsafe fn extract_metadata_from_png(
                 let mut len: png_uint_32 = 0;
 
                 if png_get_eXIf_1(png, info, &mut len, &mut exif) == PNG_INFO_eXIf {
-                    if MetadataCopy(exif as *const c_char, len as size_t, &mut (*metadata).exif)
-                        == 0
-                    {
+                    if !(*metadata).exif.bytes.is_null() {
+                        eprintln!("Ignoring additional eXIf");
+                    } else if exif.is_null() || len == 0 || isize::try_from(len).is_err() {
                         return 0;
+                    } else {
+                        // SAFETY: `exif` is non-null (checked above), `u8` has alignment 1,
+                        // `len as size_t <= isize::MAX` (checked via `isize::try_from`), and
+                        // `png_get_eXIf_1` guarantees `exif` points to `len` initialized,
+                        // non-concurrently-mutated bytes in a live libpng allocation disjoint
+                        // from `*metadata`.
+                        let exif_slice = std::slice::from_raw_parts(exif, len as size_t);
+                        if !(*metadata).exif.copy_from(exif_slice) {
+                            return 0;
+                        }
                     }
                 }
             }
@@ -287,10 +366,20 @@ unsafe fn extract_metadata_from_png(
                 if png_get_iCCP(png, info, &mut name, &mut comp_type, &mut profile, &mut len)
                     == PNG_INFO_iCCP
                 {
-                    if MetadataCopy(profile as *const c_char, len as size_t, &mut (*metadata).iccp)
-                        == 0
-                    {
+                    if !(*metadata).iccp.bytes.is_null() {
+                        eprintln!("Ignoring additional iCCP");
+                    } else if profile.is_null() || len == 0 || isize::try_from(len).is_err() {
                         return 0;
+                    } else {
+                        // SAFETY: `profile` is non-null (checked above), `u8` has alignment 1,
+                        // `len as size_t <= isize::MAX` (checked via `isize::try_from`), and
+                        // `png_get_iCCP` guarantees `profile` points to `len` initialized,
+                        // non-concurrently-mutated bytes in a live libpng allocation disjoint
+                        // from `*metadata`.
+                        let profile_slice = std::slice::from_raw_parts(profile, len as size_t);
+                        if !(*metadata).iccp.copy_from(profile_slice) {
+                            return 0;
+                        }
                     }
                 }
             }
@@ -308,6 +397,9 @@ struct PngReadContext {
 }
 
 #[cfg(feature = "have_png")]
+// SAFETY: Only png_cfi_shims.c refers to this symbol, with this signature.
+// TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[unsafe(export_name = prefix!(ImgIoPngDecReadFunc))]
 extern "C" fn read_func(png_ptr: png_structp, data: png_bytep, length: size_t) {
     unsafe {
         let ctx = png_get_io_ptr(png_ptr) as *mut PngReadContext;
@@ -328,21 +420,34 @@ struct ReadPngCleanupState {
     rgb: *mut u8,
 }
 
-/// Reads a PNG from 'data', returning the decoded output in 'pic'.
-/// Output is RGBA or YUVA, depending on pic->use_argb value.
-/// If 'keep_alpha' is true and the PNG has an alpha channel, the output is RGBA
-/// or YUVA. Otherwise, alpha channel is dropped and output is RGB or YUV.
-/// Returns true on success.
 #[cfg(feature = "have_png")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ReadPNG(
+// SAFETY: Only png_cfi_shims.c refers to this symbol, with this signature.
+// TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[unsafe(export_name = prefix!(ImgIoPngDecErrorFunctionSilent))]
+extern "C" fn error_function_silent(png: png_structp, _error: png_const_charp) {
+    unsafe { png_longjmp(png, 1) };
+}
+
+#[cfg(feature = "have_png")]
+// SAFETY: Only png_cfi_shims.c refers to this symbol, with this signature.
+// TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[unsafe(export_name = prefix!(ImgIoPngDecWarningFunctionSilent))]
+extern "C" fn warning_function_silent(_png: png_structp, _warning: png_const_charp) {}
+
+#[cfg(feature = "have_png")]
+unsafe fn ReadPNGInternal(
     data: *const u8,
     data_size: size_t,
     pic: *mut WebPPicture,
     keep_alpha: c_int,
     metadata: *mut Metadata,
+    width_out: *mut c_int,
+    height_out: *mut c_int,
 ) -> c_int {
-    if data.is_null() || data_size == 0 || pic.is_null() {
+    if data.is_null() || data_size < 8 || unsafe { png_sig_cmp(data as png_bytep, 0, 8) } != 0 {
+        return 0;
+    }
+    if pic.is_null() && (width_out.is_null() || height_out.is_null()) {
         return 0;
     }
 
@@ -380,27 +485,40 @@ pub unsafe extern "C" fn ReadPNG(
             None,
             None,
             null_mut(),
-            Some(malloc_func),
-            Some(free_func),
+            Some(ImgIoPngDecMallocShim),
+            Some(ImgIoPngDecFreeShim),
         );
         if png.is_null() {
             return 0;
         }
         ptr::write_volatile(&raw mut (*state_ptr).png, png);
 
-        png_set_error_fn(png, null_mut(), Some(error_function), None);
+        if pic.is_null() {
+            png_set_error_fn(
+                png,
+                null_mut(),
+                Some(ImgIoPngDecErrorSilentShim),
+                Some(ImgIoPngDecWarningSilentShim),
+            );
+        } else {
+            png_set_error_fn(png, null_mut(), Some(ImgIoPngDecErrorShim), None);
+        }
 
-        let jmpbuf_ptr =
-            png_set_longjmp_fn(png, Some(longjmp), std::mem::size_of::<[libc::c_long; 64]>());
+        let jmpbuf_ptr = png_jmpbuf(png);
         if _setjmp(jmpbuf_ptr) != 0 {
             if !metadata.is_null() {
-                MetadataFree(metadata);
+                // SAFETY: `metadata` is non-null (checked above) and points to an
+                // aligned, initialized, exclusively accessible `Metadata` whose
+                // payloads are either null or `malloc`-owned per `ReadPNG`'s caller
+                // contract.
+                (*metadata).free();
             }
             cleanup(state_ptr);
             return 0;
         }
 
-        if data_size > png_get_chunk_malloc_max(png) && data_size < (1usize << 24) {
+        if !pic.is_null() && data_size > png_get_chunk_malloc_max(png) && data_size < (1usize << 24)
+        {
             png_set_chunk_malloc_max(png, data_size);
         }
 
@@ -411,13 +529,20 @@ pub unsafe extern "C" fn ReadPNG(
             }
             ptr::write_volatile(&raw mut (*state_ptr).info, info);
 
-            let end_info = png_create_info_struct(png);
-            if end_info.is_null() {
-                break 'error_block;
+            let mut end_info: png_infop = null_mut();
+            if !pic.is_null() {
+                end_info = png_create_info_struct(png);
+                if end_info.is_null() {
+                    break 'error_block;
+                }
+                ptr::write_volatile(&raw mut (*state_ptr).end_info, end_info);
             }
-            ptr::write_volatile(&raw mut (*state_ptr).end_info, end_info);
 
-            png_set_read_fn(png, &mut context as *mut PngReadContext as png_voidp, Some(read_func));
+            png_set_read_fn(
+                png,
+                &mut context as *mut PngReadContext as png_voidp,
+                Some(ImgIoPngDecReadShim),
+            );
             png_read_info(png, info);
 
             let mut width: png_uint_32 = 0;
@@ -438,6 +563,17 @@ pub unsafe extern "C" fn ReadPNG(
             ) == 0
             {
                 break 'error_block;
+            }
+
+            if !width_out.is_null() {
+                *width_out = width as c_int;
+            }
+            if !height_out.is_null() {
+                *height_out = height as c_int;
+            }
+            if pic.is_null() {
+                cleanup(state_ptr);
+                return 1;
             }
 
             png_set_strip_16(png);
@@ -524,15 +660,50 @@ pub unsafe extern "C" fn ReadPNG(
 
         // Error path
         if !metadata.is_null() {
-            MetadataFree(metadata);
+            // SAFETY: `metadata` is non-null (checked above) and points to an
+            // aligned, initialized, exclusively accessible `Metadata` whose
+            // payloads are either null or `malloc`-owned per `ReadPNG`'s caller
+            // contract.
+            (*metadata).free();
         }
         cleanup(state_ptr);
     }
     0
 }
 
+/// Reads a PNG from 'data', returning the decoded output in 'pic'.
+/// Output is RGBA or YUVA, depending on pic->use_argb value.
+/// If 'keep_alpha' is true and the PNG has an alpha channel, the output is RGBA
+/// or YUVA. Otherwise, alpha channel is dropped and output is RGB or YUV.
+/// Returns true on success.
+#[cfg(feature = "have_png")]
+#[unsafe(export_name = prefix!(ReadPNG))]
+pub unsafe extern "C" fn ReadPNG(
+    data: *const u8,
+    data_size: size_t,
+    pic: *mut WebPPicture,
+    keep_alpha: c_int,
+    metadata: *mut Metadata,
+) -> c_int {
+    if pic.is_null() {
+        return 0;
+    }
+    unsafe { ReadPNGInternal(data, data_size, pic, keep_alpha, metadata, null_mut(), null_mut()) }
+}
+
+#[cfg(feature = "have_png")]
+#[unsafe(export_name = prefix!(ReadPngDimensions))]
+pub unsafe extern "C" fn ReadPngDimensions(
+    data: *const u8,
+    data_size: size_t,
+    width: *mut c_int,
+    height: *mut c_int,
+) -> c_int {
+    unsafe { ReadPNGInternal(data, data_size, null_mut(), 0, null_mut(), width, height) }
+}
+
 #[cfg(not(feature = "have_png"))]
-#[unsafe(no_mangle)]
+#[unsafe(export_name = prefix!(ReadPNG))]
 pub unsafe extern "C" fn ReadPNG(
     _data: *const u8,
     _data_size: size_t,
@@ -543,6 +714,17 @@ pub unsafe extern "C" fn ReadPNG(
     eprintln!(
         "PNG support not compiled. Please install the libpng development package before building."
     );
+    0
+}
+
+#[cfg(not(feature = "have_png"))]
+#[unsafe(export_name = prefix!(ReadPngDimensions))]
+pub unsafe extern "C" fn ReadPngDimensions(
+    _data: *const u8,
+    _data_size: size_t,
+    _width: *mut c_int,
+    _height: *mut c_int,
+) -> c_int {
     0
 }
 
@@ -604,7 +786,7 @@ mod tests {
         expect_eq!(pic.height, 1);
 
         unsafe { WebPPictureFree(&mut pic) };
-        unsafe { MetadataFree(&mut metadata) };
+        unsafe { metadata.free() };
     }
 
     #[cfg(feature = "have_png")]
@@ -623,7 +805,7 @@ mod tests {
         expect_eq!(pic.height, 1);
 
         unsafe { WebPPictureFree(&mut pic) };
-        unsafe { MetadataFree(&mut metadata) };
+        unsafe { metadata.free() };
     }
 
     #[cfg(feature = "have_png")]
@@ -642,7 +824,7 @@ mod tests {
         expect_eq!(pic.height, 1);
 
         unsafe { WebPPictureFree(&mut pic) };
-        unsafe { MetadataFree(&mut metadata) };
+        unsafe { metadata.free() };
     }
 
     #[cfg(feature = "have_png")]

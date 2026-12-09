@@ -27,9 +27,17 @@ pub use sharpyuv::{
     SharpYuvTransferFunctionType, SHARPYUV_VERSION, SHARPYUV_VERSION_MAJOR, SHARPYUV_VERSION_MINOR,
     SHARPYUV_VERSION_PATCH,
 };
-pub use sharpyuv_cpu::{SharpYuvGetCPUInfo, VP8CPUInfo};
-pub use sharpyuv_csp::{SharpYuvColorSpace, SharpYuvMatrixType, SharpYuvRange};
-pub use sharpyuv_csp_impl::{SharpYuvComputeConversionMatrix, SharpYuvGetConversionMatrix};
+pub use sharpyuv_cpu::VP8CPUInfo;
+pub use sharpyuv_csp::{
+    SharpYuvColorSpace, SharpYuvMatrixType, SharpYuvRange, PREDEFINED_MATRIX_TYPES,
+};
+pub use sharpyuv_csp_impl::{
+    sharp_yuv_compute_conversion_matrix, sharp_yuv_get_conversion_matrix,
+    SharpYuvComputeConversionMatrix, SharpYuvGetConversionMatrix,
+};
+pub(crate) use sharpyuv_gamma_impl::{
+    gamma_tables, SHARPYUV_GAMMA_TO_LINEAR_BITS, SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS,
+};
 pub use sharpyuv_gamma_impl::{
     SharpYuvGammaToLinear, SharpYuvInitGammaTables, SharpYuvLinearToGamma,
 };
@@ -38,12 +46,14 @@ pub use sharpyuv_impl::{
     SharpYuvOptionsInitInternal,
 };
 
+pub(crate) use sharpyuv_avx2::*;
 pub(crate) use sharpyuv_cpu::*;
 pub(crate) use sharpyuv_dsp::*;
 pub(crate) use sharpyuv_neon::*;
 pub(crate) use sharpyuv_sse2::*;
 
 mod sharpyuv;
+mod sharpyuv_avx2;
 mod sharpyuv_cpu;
 mod sharpyuv_csp;
 mod sharpyuv_csp_impl;

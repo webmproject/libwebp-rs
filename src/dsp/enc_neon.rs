@@ -859,7 +859,7 @@ unsafe fn collect_histogram_neon(
     pred: *const u8,    // WEBP_RESTRICT
     start_block: c_int,
     end_block: c_int,
-    histo: *mut VP8Histogram, // WEBP_RESTRICT
+    histo: &mut VP8Histogram, // WEBP_RESTRICT
 ) {
     unsafe {
         let max_coeff_thresh = vdupq_n_u16(MAX_COEFF_THRESH as u16);

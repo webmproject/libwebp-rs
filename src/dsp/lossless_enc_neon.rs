@@ -8,17 +8,18 @@
 //! NEON variant of methods for lossless encoder
 
 use crate::dsp::{
-    VP8LMultipliers, VP8LSubtractGreenFromBlueAndRed, VP8LSubtractGreenFromBlueAndRed_C,
-    VP8LTransformColor, VP8LTransformColor_C,
+    vp8l_fast_s_log2, VP8LCombinedShannonEntropy, VP8LMultipliers, VP8LSubtractGreenFromBlueAndRed,
+    VP8LSubtractGreenFromBlueAndRed_C, VP8LTransformColor, VP8LTransformColor_C, WEBP_AARCH64,
 };
 use libc::c_int;
 #[cfg(target_feature = "neon")]
 use std::arch::aarch64::{
-    uint8x16_t, uint8x8_t, vaddq_s8, vandq_u32, vcombine_u8, vdupq_n_u32, vget_high_u8,
-    vget_low_u8, vld1_u8, vld1q_s16, vld1q_u8, vqdmulhq_s16, vreinterpretq_s16_u8,
-    vreinterpretq_s8_s16, vreinterpretq_s8_u32, vreinterpretq_s8_u8, vreinterpretq_u32_s16,
-    vreinterpretq_u32_s8, vshlq_n_s16, vshrq_n_u32, vst1q_s8, vst1q_u8, vsubq_s8, vsubq_u8,
-    vtbl1_u8,
+    uint32x4_t, uint8x16_t, uint8x8_t, vadd_u32, vaddq_s8, vaddq_u32, vaddvq_u32, vandq_u32,
+    vcombine_u8, vdupq_n_u32, vget_high_u32, vget_high_u8, vget_lane_u32, vget_low_u32,
+    vget_low_u8, vgetq_lane_u32, vld1_u8, vld1q_s16, vld1q_u32, vld1q_u8, vorr_u32, vorrq_u32,
+    vpadd_u32, vqdmulhq_s16, vreinterpretq_s16_u8, vreinterpretq_s8_s16, vreinterpretq_s8_u32,
+    vreinterpretq_s8_u8, vreinterpretq_u32_s16, vreinterpretq_u32_s8, vshlq_n_s16, vshrq_n_u32,
+    vst1q_s8, vst1q_u8, vsubq_s8, vsubq_u8, vtbl1_u8,
 };
 
 //------------------------------------------------------------------------------
@@ -166,6 +167,117 @@ unsafe fn transform_color_neon(
 }
 
 //------------------------------------------------------------------------------
+// Shannon entropy
+
+#[inline(always)]
+#[cfg(target_feature = "neon")]
+unsafe fn horizontal_sum_neon(v: uint32x4_t) -> u32 {
+    unsafe {
+        if WEBP_AARCH64 {
+            vaddvq_u32(v)
+        } else {
+            let sum2 = vadd_u32(vget_low_u32(v), vget_high_u32(v));
+            let sum1 = vpadd_u32(sum2, sum2);
+            vget_lane_u32(sum1, 0)
+        }
+    }
+}
+
+/// Unconditional scalar sum of VP8LFastSLog2() over the 4 lanes
+#[inline(always)]
+#[cfg(target_feature = "neon")]
+unsafe fn sum_fast_s_log2x4_neon(v: uint32x4_t) -> u64 {
+    unsafe {
+        vp8l_fast_s_log2(vgetq_lane_u32(v, 0))
+            .wrapping_add(vp8l_fast_s_log2(vgetq_lane_u32(v, 1)))
+            .wrapping_add(vp8l_fast_s_log2(vgetq_lane_u32(v, 2)))
+            .wrapping_add(vp8l_fast_s_log2(vgetq_lane_u32(v, 3)))
+    }
+}
+
+#[cfg(target_feature = "neon")]
+unsafe fn combined_shannon_entropy_neon(x: &[u32; 256], y: &[u32; 256]) -> u64 {
+    unsafe {
+        let mut retval = 0u64;
+        let sum_x;
+        let sum_xy;
+        let x_ptr = x.as_ptr();
+        let y_ptr = y.as_ptr();
+
+        // unconditionally process the non-zero elements of the array.
+        // C uses WEBP_NO_UNROLL on the two 256-element loops below to avoid
+        // 11x bloated code; stable Rust has no loop-unroll pragma counterpart.
+        {
+            let mut acc_x0 = vdupq_n_u32(0);
+            let mut acc_x1 = vdupq_n_u32(0);
+            let mut acc_x2 = vdupq_n_u32(0);
+            let mut acc_x3 = vdupq_n_u32(0);
+            let mut acc_y0 = vdupq_n_u32(0);
+            let mut acc_y1 = vdupq_n_u32(0);
+            let mut acc_y2 = vdupq_n_u32(0);
+            let mut acc_y3 = vdupq_n_u32(0);
+            let mut i = 0;
+            while i < 256 {
+                acc_x0 = vaddq_u32(acc_x0, vld1q_u32(x_ptr.add(i + 0)));
+                acc_x1 = vaddq_u32(acc_x1, vld1q_u32(x_ptr.add(i + 4)));
+                acc_x2 = vaddq_u32(acc_x2, vld1q_u32(x_ptr.add(i + 8)));
+                acc_x3 = vaddq_u32(acc_x3, vld1q_u32(x_ptr.add(i + 12)));
+                acc_y0 = vaddq_u32(acc_y0, vld1q_u32(y_ptr.add(i + 0)));
+                acc_y1 = vaddq_u32(acc_y1, vld1q_u32(y_ptr.add(i + 4)));
+                acc_y2 = vaddq_u32(acc_y2, vld1q_u32(y_ptr.add(i + 8)));
+                acc_y3 = vaddq_u32(acc_y3, vld1q_u32(y_ptr.add(i + 12)));
+                i += 16;
+            }
+            sum_x = horizontal_sum_neon(vaddq_u32(
+                vaddq_u32(acc_x0, acc_x1),
+                vaddq_u32(acc_x2, acc_x3),
+            ));
+            sum_xy = sum_x.wrapping_add(horizontal_sum_neon(vaddq_u32(
+                vaddq_u32(acc_y0, acc_y1),
+                vaddq_u32(acc_y2, acc_y3),
+            )));
+        }
+
+        let mut i = 0;
+        while i < 256 {
+            let x0 = vld1q_u32(x_ptr.add(i + 0));
+            let x1 = vld1q_u32(x_ptr.add(i + 4));
+            let x2 = vld1q_u32(x_ptr.add(i + 8));
+            let x3 = vld1q_u32(x_ptr.add(i + 12));
+            let y0 = vld1q_u32(y_ptr.add(i + 0));
+            let y1 = vld1q_u32(y_ptr.add(i + 4));
+            let y2 = vld1q_u32(y_ptr.add(i + 8));
+            let y3 = vld1q_u32(y_ptr.add(i + 12));
+            // skip SLog2() if the 16-wide chunk is zero in both X and Y
+            let or_xy = vorrq_u32(
+                vorrq_u32(vorrq_u32(x0, x1), vorrq_u32(x2, x3)),
+                vorrq_u32(vorrq_u32(y0, y1), vorrq_u32(y2, y3)),
+            );
+            let or2 = vorr_u32(vget_low_u32(or_xy), vget_high_u32(or_xy));
+            if (vget_lane_u32(or2, 0) | vget_lane_u32(or2, 1)) != 0 {
+                let xy0 = vaddq_u32(x0, y0);
+                let xy1 = vaddq_u32(x1, y1);
+                let xy2 = vaddq_u32(x2, y2);
+                let xy3 = vaddq_u32(x3, y3);
+                retval = retval
+                    .wrapping_add(sum_fast_s_log2x4_neon(x0))
+                    .wrapping_add(sum_fast_s_log2x4_neon(xy0))
+                    .wrapping_add(sum_fast_s_log2x4_neon(x1))
+                    .wrapping_add(sum_fast_s_log2x4_neon(xy1))
+                    .wrapping_add(sum_fast_s_log2x4_neon(x2))
+                    .wrapping_add(sum_fast_s_log2x4_neon(xy2))
+                    .wrapping_add(sum_fast_s_log2x4_neon(x3))
+                    .wrapping_add(sum_fast_s_log2x4_neon(xy3));
+            }
+            i += 16;
+        }
+        retval =
+            vp8l_fast_s_log2(sum_x).wrapping_add(vp8l_fast_s_log2(sum_xy)).wrapping_sub(retval);
+        retval
+    }
+}
+
+//------------------------------------------------------------------------------
 // Entry point
 
 #[cfg(target_feature = "neon")]
@@ -173,6 +285,7 @@ pub unsafe fn VP8LEncDspInitNEON() {
     unsafe {
         VP8LSubtractGreenFromBlueAndRed = Some(subtract_green_from_blue_and_red_neon);
         VP8LTransformColor = Some(transform_color_neon);
+        VP8LCombinedShannonEntropy = Some(combined_shannon_entropy_neon);
     }
 }
 

@@ -35,6 +35,7 @@ pub struct VP8LColorCache {
 /// Initializes the color cache with 'hash_bits' bits for the keys.
 ///
 /// Returns false in case of memory error.
+#[must_use]
 pub unsafe fn vp8l_color_cache_init(color_cache: *mut VP8LColorCache, hash_bits: c_int) -> c_int {
     unsafe {
         let hash_size = 1 << hash_bits;

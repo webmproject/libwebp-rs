@@ -438,8 +438,8 @@ mod gif_impl {
                     write_stdout(format_args!(
                         "libsharpyuv: {}.{}.{}\n",
                         (sharpyuv_version >> 24) & 0xff,
-                        (sharpyuv_version >> 16) & 0xffff,
-                        sharpyuv_version & 0xff
+                        (sharpyuv_version >> 16) & 0xff,
+                        sharpyuv_version & 0xffff
                     ));
                     let _ = io::stdout().flush();
                     return EXIT_SUCCESS;
@@ -815,6 +815,7 @@ mod gif_impl {
                 let _ = stderr.write_all(b"Error flushing WebP muxer.\n");
                 let _ = stderr.write_all(err_msg);
                 let _ = stderr.write_all(b"\n");
+                break 'end;
             }
 
             // SAFETY: `enc` is null or valid; `webp_data` is a valid `WebPData`.
@@ -1181,8 +1182,8 @@ mod tests {
             (mux_version >> 8) & 0xff,
             mux_version & 0xff,
             (sharpyuv_version >> 24) & 0xff,
-            (sharpyuv_version >> 16) & 0xffff,
-            sharpyuv_version & 0xff,
+            (sharpyuv_version >> 16) & 0xff,
+            sharpyuv_version & 0xffff,
         );
         expect_eq!(out_ver, expected_ver);
     }

@@ -117,7 +117,7 @@ mod tests {
         let mut options = SharpYuvOptions {
             yuv_matrix: ptr::null(),
             // Initialize with something else.
-            transfer_type: SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt709,
+            transfer_type: SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb,
         };
 
         let matrix = get_test_matrix();
@@ -127,7 +127,7 @@ mod tests {
             verify_eq!(res, 1)?;
             verify_eq!(
                 options.transfer_type,
-                SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb
+                SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt709
             )?;
             verify_eq!(options.yuv_matrix, &matrix as *const _)?;
         }
@@ -144,7 +144,7 @@ mod tests {
     fn test_sharp_yuv_options_init_internal() -> Result<()> {
         let mut options = SharpYuvOptions {
             yuv_matrix: ptr::null(),
-            transfer_type: SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt709,
+            transfer_type: SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb,
         };
 
         let matrix = get_test_matrix();
@@ -156,7 +156,7 @@ mod tests {
         verify_eq!(res, 1)?;
         verify_eq!(
             options.transfer_type,
-            SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb
+            SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt709
         )?;
         verify_eq!(options.yuv_matrix, &matrix as *const _)?;
 
@@ -187,6 +187,7 @@ mod tests {
 
     #[gtest]
     fn test_sharp_yuv_convert_with_options() -> Result<()> {
+        let _lock = crate::SHARPYUV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let matrix = get_test_matrix();
         let options = SharpYuvOptions {
             yuv_matrix: &matrix,
@@ -243,12 +244,119 @@ mod tests {
                 &options,
             );
             verify_eq!(res_invalid_depth, 0)?;
+
+            // Null options in SharpYuvConvertWithOptions.
+            verify_eq!(
+                SharpYuvConvertWithOptions(
+                    r.as_ptr() as *const c_void,
+                    g.as_ptr() as *const c_void,
+                    b.as_ptr() as *const c_void,
+                    2,
+                    width * 2,
+                    16,
+                    y.as_mut_ptr() as *mut c_void,
+                    width * 2,
+                    u.as_mut_ptr() as *mut c_void,
+                    width,
+                    v.as_mut_ptr() as *mut c_void,
+                    width,
+                    10,
+                    width,
+                    height,
+                    ptr::null(),
+                ),
+                0
+            )?;
+
+            // Null yuv_matrix in SharpYuvOptions.
+            let null_matrix_options = SharpYuvOptions {
+                yuv_matrix: ptr::null(),
+                transfer_type: SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb,
+            };
+            verify_eq!(
+                SharpYuvConvertWithOptions(
+                    r.as_ptr() as *const c_void,
+                    g.as_ptr() as *const c_void,
+                    b.as_ptr() as *const c_void,
+                    2,
+                    width * 2,
+                    16,
+                    y.as_mut_ptr() as *mut c_void,
+                    width * 2,
+                    u.as_mut_ptr() as *mut c_void,
+                    width,
+                    v.as_mut_ptr() as *mut c_void,
+                    width,
+                    10,
+                    width,
+                    height,
+                    &null_matrix_options,
+                ),
+                0
+            )?;
+
+            // Out-of-bounds transfer_type in SharpYuvOptions.
+            let invalid_transfer_options = SharpYuvOptions {
+                yuv_matrix: &matrix,
+                transfer_type: SharpYuvTransferFunctionType::SharpYuvTransferFunctionNum,
+            };
+            verify_eq!(
+                SharpYuvConvertWithOptions(
+                    r.as_ptr() as *const c_void,
+                    g.as_ptr() as *const c_void,
+                    b.as_ptr() as *const c_void,
+                    2,
+                    width * 2,
+                    16,
+                    y.as_mut_ptr() as *mut c_void,
+                    width * 2,
+                    u.as_mut_ptr() as *mut c_void,
+                    width,
+                    v.as_mut_ptr() as *mut c_void,
+                    width,
+                    10,
+                    width,
+                    height,
+                    &invalid_transfer_options,
+                ),
+                0
+            )?;
+
+            // Negative transfer_type arriving over FFI via C-layout stand-in.
+            #[repr(C)]
+            struct RawOpts {
+                yuv_matrix: *const SharpYuvConversionMatrix,
+                transfer_type: c_int,
+            }
+            let raw = RawOpts { yuv_matrix: &matrix, transfer_type: -1 };
+            verify_eq!(
+                SharpYuvConvertWithOptions(
+                    r.as_ptr() as *const c_void,
+                    g.as_ptr() as *const c_void,
+                    b.as_ptr() as *const c_void,
+                    2,
+                    width * 2,
+                    16,
+                    y.as_mut_ptr() as *mut c_void,
+                    width * 2,
+                    u.as_mut_ptr() as *mut c_void,
+                    width,
+                    v.as_mut_ptr() as *mut c_void,
+                    width,
+                    10,
+                    width,
+                    height,
+                    &raw const raw as *const SharpYuvOptions,
+                ),
+                0
+            )?;
         }
         Ok(())
     }
 
     #[gtest]
     fn test_sharp_yuv_convert() -> Result<()> {
+        let _lock = crate::SHARPYUV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let matrix = get_test_matrix();
         let width = 16;
         let height = 16;

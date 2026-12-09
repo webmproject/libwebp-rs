@@ -7,8 +7,8 @@
 //
 //! Rescaling functions
 
-use crate::utils::check_size_overflow;
-use libc::c_int;
+use crate::utils::{check_size_overflow, webp_is_aligned, WEBP_ALIGN_CST};
+use libc::{c_int, c_uint};
 
 use crate::dsp::{WebPRescalerDspInit, WebPRescalerExportRow, WebPRescalerImportRow};
 
@@ -24,6 +24,8 @@ pub fn webp_rescaler_frac(x: u32, y: u32) -> u32 {
 /// Structure used for on-the-fly rescaling
 /// type for side-buffer
 pub type RescalerT = u32;
+/// type for 64-bit accumulator buffer
+pub type RescalerAccumT = u64;
 
 #[repr(C)]
 pub struct WebPRescaler {
@@ -31,6 +33,8 @@ pub struct WebPRescaler {
     pub x_expand: c_int,
     /// true if we're expanding in the y direction
     pub y_expand: c_int,
+    /// true if 64-bit accumulator is used
+    pub use_64bit: c_int,
     /// bytes to jump between pixels
     pub num_channels: c_int,
     /// fixed-point scaling factors
@@ -59,12 +63,80 @@ pub struct WebPRescaler {
     /// work buffer
     pub irow: *mut RescalerT,
     pub frow: *mut RescalerT,
+    pub irow64: *mut RescalerAccumT,
 }
 
 use std::ptr;
 
+/// Returns 1 if a 64-bit accumulator is needed to avoid integer overflow during
+/// scaling, 0 otherwise.
+#[unsafe(export_name = prefix!(WebPRescalerNeeds64Bit))]
+pub extern "C" fn WebPRescalerNeeds64Bit(
+    src_width: c_int,
+    src_height: c_int,
+    dst_width: c_int,
+    dst_height: c_int,
+) -> c_int {
+    if src_height >= dst_height && dst_height > 0 {
+        // In horizontal downscaling (src_width >= dst_width), each input row
+        // contributes at most 255 * src_width + dst_width / 2 to frow (due to
+        // MULT_FIX rounding). In horizontal upscaling (src_width < dst_width),
+        // bilinear expansion scales contributions by x_add = dst_width - 1, giving
+        // at most 255 * (dst_width - 1) per row.
+        // During vertical downscaling, EXPORT_ROW_SHRINK initializes irow with the
+        // fractional carry-over 'frac' (< frow) from the previous export cycle, and
+        // WebPRescalerImport then adds up to ceil(src_height / dst_height) full
+        // frow rows to irow before the next export subtracts the new frac.
+        let max_row_contrib = if src_width >= dst_width {
+            255u64.wrapping_mul(src_width as i64 as u64).wrapping_add((dst_width as i64 as u64) / 2)
+        } else {
+            255u64.wrapping_mul(dst_width.wrapping_sub(1) as i64 as u64)
+        };
+        let num_rows =
+            (((src_height as i64 as u64).wrapping_add(dst_height as u64).wrapping_sub(1))
+                / (dst_height as u64))
+                .wrapping_add(1);
+        let max_accum = max_row_contrib.wrapping_mul(num_rows);
+        return (max_accum > c_uint::MAX as u64) as c_int;
+    }
+    0
+}
+
+/// Returns the required scratch work buffer size in bytes for the given
+/// scaling dimensions and channel count.
+#[unsafe(export_name = prefix!(WebPRescalerWorkSize))]
+pub extern "C" fn WebPRescalerWorkSize(
+    src_width: c_int,
+    src_height: c_int,
+    dst_width: c_int,
+    dst_height: c_int,
+    num_channels: c_int,
+) -> u64 {
+    let num_elements = (dst_width as i64 as u64).wrapping_mul(num_channels as i64 as u64);
+    let element_size = (if WebPRescalerNeeds64Bit(src_width, src_height, dst_width, dst_height) != 0
+    {
+        std::mem::size_of::<RescalerAccumT>()
+    } else {
+        std::mem::size_of::<RescalerT>()
+    }) + std::mem::size_of::<RescalerT>();
+    let work_size = num_elements.wrapping_mul(element_size as u64);
+    (work_size.wrapping_add(WEBP_ALIGN_CST as u64)) & !(WEBP_ALIGN_CST as u64)
+}
+
 /// Initialize a rescaler given scratch area 'work' and dimensions of src & dst.
 /// Returns false in case of error.
+///
+/// # Safety
+///
+/// - `rescaler` must be non-null, properly aligned, valid for writes of `size_of::<WebPRescaler>()`
+///   bytes, unaliased, and non-overlapping with `work`.
+/// - `work` must be valid for writes of `WebPRescalerWorkSize(src_width, src_height, dst_width,
+///   dst_height, num_channels)` bytes and aligned to `align_of::<RescalerAccumT>()` (8 bytes) when
+///   `WebPRescalerNeeds64Bit(src_width, src_height, dst_width, dst_height) != 0` (since it is
+///   reinterpreted as `*mut RescalerAccumT` for `irow64`), or `align_of::<RescalerT>()` (4 bytes)
+///   otherwise.
+/// - `dst` must be valid for writes of the output rows/stride written by later export calls.
+#[must_use]
 pub unsafe fn webp_rescaler_init(
     rescaler: *mut WebPRescaler,
     src_width: c_int,
@@ -76,10 +148,10 @@ pub unsafe fn webp_rescaler_init(
     num_channels: c_int,
     work: *mut RescalerT,
 ) -> c_int {
-    let total_size =
-        2 * (dst_width as u64) * (num_channels as u64) * (std::mem::size_of::<RescalerT>() as u64);
+    let total_size_bytes =
+        WebPRescalerWorkSize(src_width, src_height, dst_width, dst_height, num_channels);
 
-    if !check_size_overflow(total_size) {
+    if !check_size_overflow(total_size_bytes) {
         return 0;
     }
 
@@ -88,19 +160,37 @@ pub unsafe fn webp_rescaler_init(
     let rescaler = unsafe { &mut *rescaler };
     rescaler.x_expand = (src_width < dst_width) as c_int;
     rescaler.y_expand = (src_height < dst_height) as c_int;
+    rescaler.use_64bit = WebPRescalerNeeds64Bit(src_width, src_height, dst_width, dst_height);
     rescaler.src_width = src_width;
     rescaler.src_height = src_height;
-    rescaler.dst_width = dst_width;
-    rescaler.dst_height = dst_height;
     rescaler.src_y = 0;
     rescaler.dst_y = 0;
     rescaler.dst = dst;
     rescaler.dst_stride = dst_stride;
-    rescaler.num_channels = num_channels;
-    rescaler.irow = work;
+    rescaler.dst_height = dst_height;
+    if rescaler.use_64bit != 0 {
+        debug_assert!(webp_is_aligned::<RescalerAccumT>(work));
+        rescaler.dst_width = dst_width;
+        rescaler.num_channels = num_channels;
+        rescaler.irow = ptr::null_mut();
+        rescaler.frow = unsafe {
+            (work as *mut u8).add(
+                (num_channels as usize)
+                    * (dst_width as usize)
+                    * std::mem::size_of::<RescalerAccumT>(),
+            ) as *mut RescalerT
+        };
+        rescaler.irow64 = work as *mut RescalerAccumT;
+    } else {
+        debug_assert!(webp_is_aligned::<RescalerT>(work));
+        rescaler.dst_width = dst_width;
+        rescaler.num_channels = num_channels;
+        rescaler.irow = work;
+        rescaler.frow = unsafe { work.add((num_channels as usize) * (dst_width as usize)) };
+        rescaler.irow64 = ptr::null_mut();
+    }
     unsafe {
-        rescaler.frow = work.add((num_channels * dst_width) as usize);
-        ptr::write_bytes(work as *mut u8, 0, total_size as usize);
+        ptr::write_bytes(work as *mut u8, 0, total_size_bytes as usize);
     }
 
     // for 'x_expand', we use bilinear interpolation
@@ -146,6 +236,7 @@ pub unsafe fn webp_rescaler_init(
 /// left unmodified. Returns true on success, false if either value is 0 after
 /// performing the scaling calculation.
 #[unsafe(export_name = prefix!(WebPRescalerGetScaledDimensions))]
+#[must_use]
 pub unsafe extern "C" fn WebPRescalerGetScaledDimensions(
     src_width: c_int,
     src_height: c_int,
@@ -225,9 +316,16 @@ pub unsafe fn WebPRescalerImport(
             WebPRescalerImportRow(rescaler, src);
             if (*rescaler).y_expand == 0 {
                 // Accumulate the contribution of the new row.
-                for x in 0..((*rescaler).num_channels * (*rescaler).dst_width) {
-                    *(*rescaler).irow.add(x as usize) = (*(*rescaler).irow.add(x as usize))
-                        .wrapping_add(*(*rescaler).frow.add(x as usize));
+                if (*rescaler).use_64bit != 0 {
+                    for x in 0..((*rescaler).num_channels * (*rescaler).dst_width) {
+                        *(*rescaler).irow64.add(x as usize) = (*(*rescaler).irow64.add(x as usize))
+                            .wrapping_add(*(*rescaler).frow.add(x as usize) as u64);
+                    }
+                } else {
+                    for x in 0..((*rescaler).num_channels * (*rescaler).dst_width) {
+                        *(*rescaler).irow.add(x as usize) = (*(*rescaler).irow.add(x as usize))
+                            .wrapping_add(*(*rescaler).frow.add(x as usize));
+                    }
                 }
             }
             (*rescaler).src_y += 1;
@@ -252,8 +350,17 @@ pub unsafe fn webp_rescaler_export(rescaler: *mut WebPRescaler) -> c_int {
 }
 
 /// Return true if input is finished
+///
+/// # Safety
+///
+/// For the duration of this call, the caller must ensure that `rescaler` is
+/// non-null, properly aligned, and points to an initialized `WebPRescaler`
+/// within a single live allocation, without concurrent mutation.
 #[inline(always)]
-pub fn webp_rescaler_input_done(rescaler: *const WebPRescaler) -> bool {
+pub unsafe fn webp_rescaler_input_done(rescaler: *const WebPRescaler) -> bool {
+    // SAFETY: By `# Safety`, `rescaler` is non-null, aligned, and points to an
+    // initialized `WebPRescaler` without concurrent mutation, so reading
+    // `src_y` and `src_height` is in bounds and initialized.
     unsafe { (*rescaler).src_y >= (*rescaler).src_height }
 }
 
@@ -281,7 +388,7 @@ mod tests {
     struct TestRescaler {
         rescaler: WebPRescaler,
         dst: Vec<u8>,
-        work: Vec<u32>,
+        work: Vec<u64>,
     }
 
     fn setup_rescaler(
@@ -293,7 +400,10 @@ mod tests {
     ) -> TestRescaler {
         let dst_stride = dst_width * num_channels;
         let mut dst: Vec<u8> = vec![0; (dst_height * dst_stride) as usize];
-        let mut work: Vec<u32> = vec![0; (2 * dst_width * num_channels) as usize];
+        let work_size_bytes =
+            WebPRescalerWorkSize(src_width, src_height, dst_width, dst_height, num_channels)
+                as usize;
+        let mut work: Vec<u64> = vec![0; (work_size_bytes + 7) / 8];
         let mut rescaler_uninit = MaybeUninit::<WebPRescaler>::zeroed();
 
         let result = unsafe {
@@ -306,7 +416,7 @@ mod tests {
                 dst_height,
                 dst_stride,
                 num_channels,
-                work.as_mut_ptr(),
+                work.as_mut_ptr() as *mut RescalerT,
             )
         };
         assert_eq!(result, 1);
@@ -640,6 +750,34 @@ mod tests {
         verify_that!(exported2, eq(2))?;
         verify_that!(rescaler.dst_y, eq(3))?;
         verify_that!(webp_rescaler_has_pending_output(rescaler), eq(false))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_web_p_rescaler_64bit_downscale() -> Result<()> {
+        let src_width = 8192;
+        let src_height = 8192;
+        let dst_width = 1;
+        let dst_height = 1;
+        let num_channels = 1;
+        let mut test_rescaler =
+            setup_rescaler(src_width, src_height, dst_width, dst_height, num_channels);
+        let rescaler = &mut test_rescaler.rescaler;
+
+        verify_that!(rescaler.use_64bit, eq(1))?;
+        verify_that!(rescaler.irow.is_null(), eq(true))?;
+        verify_that!(rescaler.irow64.is_null(), eq(false))?;
+
+        let src_val: u8 = 200;
+        let src_row: Vec<u8> = vec![src_val; (src_width * num_channels) as usize];
+        let imported = unsafe { WebPRescalerImport(rescaler, src_height, src_row.as_ptr(), 0) };
+        verify_that!(imported, eq(src_height))?;
+        verify_that!(webp_rescaler_has_pending_output(rescaler), eq(true))?;
+
+        let exported = unsafe { webp_rescaler_export(rescaler) };
+        verify_that!(exported, eq(1))?;
+        verify_that!(rescaler.dst_y, eq(1))?;
+        verify_that!(test_rescaler.dst, eq(&vec![src_val]))?;
         Ok(())
     }
 }

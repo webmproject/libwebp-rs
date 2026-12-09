@@ -10,8 +10,8 @@
 #![allow(edition_2024_expr_fragment_specifier)]
 
 use crate::dsp::{
-    vp8l_fast_s_log2, webp_offset_ptr, VP8LAddVector, VP8LAddVectorEq, VP8LBundleColorMap,
-    VP8LBundleColorMap_SSE, VP8LCollectColorBlueTransforms, VP8LCollectColorBlueTransforms_SSE,
+    vp8l_fast_s_log2, VP8LAddVector, VP8LAddVectorEq, VP8LBundleColorMap, VP8LBundleColorMap_SSE,
+    VP8LCollectColorBlueTransforms, VP8LCollectColorBlueTransforms_SSE,
     VP8LCollectColorRedTransforms, VP8LCollectColorRedTransforms_SSE, VP8LCombinedShannonEntropy,
     VP8LMultipliers, VP8LPredictorsSub, VP8LPredictorsSub_SSE, VP8LProcessEncBlueAndRedFunc,
     VP8LSubtractGreenFromBlueAndRed, VP8LSubtractGreenFromBlueAndRed_SSE, VP8LTransformColor,
@@ -136,7 +136,7 @@ unsafe fn collect_color_blue_transforms_avx2(
         if tile_width >= 8 {
             for y in 0..tile_height {
                 let mut values = [0u8; 32];
-                let src = argb.add((y * stride) as usize);
+                let src = argb.offset(y as isize * stride as isize);
                 let a1 = _mm256_loadu_si256(src as *const __m256i);
                 let b1 = _mm256_shuffle_epi8(a1, perm);
                 let c1 = _mm256_mulhi_epi16(b1, mult);
@@ -193,7 +193,7 @@ unsafe fn collect_color_red_transforms_avx2(
         if tile_width >= 8 {
             for y in 0..tile_height {
                 let mut values = [0u8; 32];
-                let src = argb.add((y * stride) as usize);
+                let src = argb.offset(y as isize * stride as isize);
                 let a1 = _mm256_loadu_si256(src as *const __m256i);
                 let b1 = _mm256_and_si256(a1, mask_g);
                 let c1 = _mm256_madd_epi16(b1, mult);
@@ -662,7 +662,8 @@ macro_rules! generate_predictor_1 {
                 if i != num_pixels {
                     VP8LPredictorsSub_SSE[$idx].expect("VP8LPredictorsSub_SSE[$idx] must be set")(
                         $in_var.add(i as usize),
-                        webp_offset_ptr($upper_var, i as isize),
+                        // Equivalent to C `WEBP_OFFSET_PTR(upper, i)`.
+                        if $upper_var.is_null() { ptr::null() } else { $upper_var.add(i as usize) },
                         num_pixels - i,
                         out.add(i as usize),
                     );

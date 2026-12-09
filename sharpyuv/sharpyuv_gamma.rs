@@ -35,7 +35,7 @@ mod tests {
             SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb,
         );
         verify_eq!(linear0, 0)?;
-        verify_eq!(linear_max, 65020)?;
+        verify_eq!(linear_max, 64955)?;
         Ok(())
     }
 
@@ -52,7 +52,7 @@ mod tests {
             SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb,
         );
         verify_eq!(gamma0, 0)?;
-        verify_eq!(gamma_max, 256)?;
+        verify_eq!(gamma_max, 255)?;
         Ok(())
     }
 

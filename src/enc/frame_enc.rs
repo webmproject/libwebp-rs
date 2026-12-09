@@ -492,6 +492,7 @@ unsafe fn record_residuals(it: &mut VP8EncIterator, rd: &VP8ModeScore) {
 // Token buffer
 
 #[cfg(not(feature = "webp_disable_token_buffer"))]
+#[must_use]
 unsafe fn record_tokens(
     it: &mut VP8EncIterator,
     rd: &VP8ModeScore,
@@ -687,16 +688,20 @@ fn set_loop_params(enc: &mut VP8Encoder, q: c_float) {
     reset_sse(enc);
 }
 
+/// Returns false if user aborted. '*size_p0' is partition #0's estimated size,
+/// legitimately 0 with RD_OPT_NONE.
+#[must_use]
 unsafe fn one_stat_pass(
     enc: &mut VP8Encoder,
     rd_opt: VP8RDLevel,
     mut nb_mbs: c_int,
     percent_delta: c_int,
     s: &mut PassStats,
-) -> u64 {
+    size_p0: &mut u64,
+) -> c_int {
     let mut it = unsafe { MaybeUninit::<VP8EncIterator>::zeroed().assume_init() };
     let mut size = 0;
-    let mut size_p0 = 0;
+    let mut p0 = 0;
     let mut distortion = 0;
     let pixel_count = nb_mbs as u64 * 384;
 
@@ -711,7 +716,7 @@ unsafe fn one_stat_pass(
         }
         unsafe { record_residuals(&mut it, &info) };
         size += (info.r + info.h) as u64;
-        size_p0 += info.h as u64;
+        p0 += info.h as u64;
         distortion += info.d as u64;
         if percent_delta != 0 && unsafe { vp8_iterator_progress(&it, percent_delta) } == 0 {
             return 0;
@@ -723,18 +728,20 @@ unsafe fn one_stat_pass(
         }
     }
 
-    size_p0 += enc.segment_hdr.size as u64;
+    p0 += enc.segment_hdr.size as u64;
     if s.do_size_search != 0 {
         size += finalize_skip_proba(enc) as u64;
         size += finalize_token_probas(&mut enc.proba) as u64;
-        size = ((size + size_p0 + 1024) >> 11) + HEADER_SIZE_ESTIMATE;
+        size = ((size + p0 + 1024) >> 11) + HEADER_SIZE_ESTIMATE;
         s.value = size as c_double;
     } else {
         s.value = get_psnr(distortion, pixel_count);
     }
-    size_p0
+    *size_p0 = p0;
+    1
 }
 
+#[must_use]
 fn stat_loop(enc: &mut VP8Encoder) -> c_int {
     let method = enc.method;
     let do_search = enc.do_search;
@@ -765,9 +772,11 @@ fn stat_loop(enc: &mut VP8Encoder) -> c_int {
         num_pass_left -= 1;
         let is_last_pass =
             stats.dq.abs() <= DQ_LIMIT || num_pass_left == 0 || enc.max_i4_header_bits == 0;
-        let size_p0 =
-            unsafe { one_stat_pass(enc, rd_opt.clone(), nb_mbs, percent_per_pass, &mut stats) };
-        if size_p0 == 0 {
+        let mut size_p0 = 0;
+        if unsafe {
+            one_stat_pass(enc, rd_opt.clone(), nb_mbs, percent_per_pass, &mut stats, &mut size_p0)
+        } == 0
+        {
             return 0;
         }
         if cfg!(DEBUG_SEARCH) {
@@ -808,7 +817,9 @@ fn stat_loop(enc: &mut VP8Encoder) -> c_int {
 
 const AVERAGE_BYTES_PER_MB: [u8; 8] = [50, 24, 16, 9, 7, 5, 3, 2];
 
-fn pre_loop_initialize(enc: &mut VP8Encoder) -> c_int {
+/// Uses 'base_quant' -> must be called after vp8_set_segment_params().
+#[must_use]
+fn init_bit_writers(enc: &mut VP8Encoder) -> c_int {
     let mut ok = 1;
     let average_bytes_per_mb = AVERAGE_BYTES_PER_MB[enc.base_quant as usize >> 4] as c_int;
     let bytes_per_parts = enc.mb_w * enc.mb_h * average_bytes_per_mb / enc.num_parts;
@@ -830,6 +841,7 @@ fn pre_loop_initialize(enc: &mut VP8Encoder) -> c_int {
     ok
 }
 
+#[must_use]
 fn post_loop_finalize(it: &mut VP8EncIterator, mut ok: c_int) -> c_int {
     let enc = unsafe { &mut *it.enc };
     if ok != 0 {
@@ -883,15 +895,19 @@ fn reset_after_skip(it: &mut VP8EncIterator) {
 }
 
 /// Main coding calls
+#[must_use]
 pub unsafe fn vp8_enc_loop(enc: &mut VP8Encoder) -> c_int {
     unsafe {
         let mut it = MaybeUninit::<VP8EncIterator>::zeroed().assume_init();
-        let mut ok = pre_loop_initialize(enc);
-        if ok == 0 {
+        let mut ok = 1;
+
+        if stat_loop(enc) == 0 {
+            // stats-collection loop
             return 0;
         }
-
-        stat_loop(enc); // stats-collection loop
+        if init_bit_writers(enc) == 0 {
+            return 0;
+        }
 
         vp8_iterator_init(enc, &mut it);
         vp8_init_filter(&mut it);
@@ -937,6 +953,7 @@ const MIN_COUNT: c_int = 96;
 
 /// Main coding calls
 #[cfg(not(feature = "webp_disable_token_buffer"))]
+#[must_use]
 pub unsafe fn vp8_enc_token_loop(enc: *mut VP8Encoder) -> c_int {
     unsafe {
         // Roughly refresh the proba eight times per pass
@@ -949,12 +966,9 @@ pub unsafe fn vp8_enc_token_loop(enc: *mut VP8Encoder) -> c_int {
         let rd_opt = (*enc).rd_opt_level.clone();
         let pixel_count = (*enc).mb_w as u64 * (*enc).mb_h as u64 * 384;
         let mut stats = PassStats::default();
+        let mut ok: c_int = 1;
 
         init_pass_stats(&*enc, &mut stats);
-        let mut ok = pre_loop_initialize(&mut *enc);
-        if ok == 0 {
-            return 0;
-        }
 
         if (max_count < MIN_COUNT) {
             max_count = MIN_COUNT;
@@ -1063,12 +1077,14 @@ pub unsafe fn vp8_enc_token_loop(enc: *mut VP8Encoder) -> c_int {
             if stats.do_size_search == 0 {
                 finalize_token_probas(&mut (*enc).proba);
             }
-            ok = vp8_emit_tokens(
-                &mut (*enc).tokens,
-                (*enc).parts.as_mut_ptr(),
-                (*proba).coeffs.as_ptr() as *const u8,
-                1,
-            );
+            // writer only needed now, when 'base_quant' is final
+            ok = (init_bit_writers(&mut *enc) != 0
+                && vp8_emit_tokens(
+                    &mut (*enc).tokens,
+                    (*enc).parts.as_mut_ptr(),
+                    (*proba).coeffs.as_ptr() as *const u8,
+                    1,
+                ) != 0) as c_int;
         }
         ok = (ok != 0
             && webp_report_progress(
@@ -1082,6 +1098,7 @@ pub unsafe fn vp8_enc_token_loop(enc: *mut VP8Encoder) -> c_int {
 
 /// Main coding calls
 #[cfg(feature = "webp_disable_token_buffer")]
+#[must_use]
 pub unsafe fn vp8_enc_token_loop(enc: *mut VP8Encoder) -> c_int {
     unsafe {
         0 // we shouldn't be here.
