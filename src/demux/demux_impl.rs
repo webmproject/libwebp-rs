@@ -264,27 +264,33 @@ unsafe fn add_frame(dmux: *mut WebPDemuxer, frame: *mut Frame) -> bool {
     }
 }
 
-unsafe fn set_frame_info(
+fn set_frame_info(
     start_offset: size_t,
     size: size_t,
     frame_num: c_int,
     complete: c_int,
-    features: *const WebPBitstreamFeatures,
-    frame: *mut Frame,
+    features: &WebPBitstreamFeatures,
+    frame: &mut Frame,
 ) {
-    unsafe {
-        (*frame).img_components[0].offset = start_offset;
-        (*frame).img_components[0].size = size;
-        (*frame).width = (*features).width;
-        (*frame).height = (*features).height;
-        (*frame).has_alpha |= (*features).has_alpha;
-        (*frame).frame_num = frame_num;
-        (*frame).complete = complete;
-    }
+    frame.img_components[0].offset = start_offset;
+    frame.img_components[0].size = size;
+    frame.width = features.width;
+    frame.height = features.height;
+    frame.has_alpha |= features.has_alpha;
+    frame.frame_num = frame_num;
+    frame.complete = complete;
 }
 
 /// Store image bearing chunks to 'frame'. 'min_size' is an optional size
 /// requirement, it may be zero.
+///
+/// # Safety
+///
+/// The caller must ensure that `frame` is non-null, properly aligned for `Frame`, dereferenceable
+/// for reads and writes of `size_of::<Frame>()` bytes within a single live allocation, points to a
+/// valid, initialized `Frame` value (including valid `WebPMuxAnimDispose` and `WebPMuxAnimBlend`
+/// discriminants), and is exclusively accessible with no aliasing references for the duration of
+/// this call.
 unsafe fn store_frame(
     frame_num: c_int,
     min_size: u32,
@@ -362,13 +368,19 @@ unsafe fn store_frame(
                         return ParseStatus::ParseError;
                     }
                     image_chunks += 1;
+                    // SAFETY: The caller of `store_frame` guarantees `frame` is non-null, properly
+                    // aligned, dereferenceable for reads and writes of `size_of::<Frame>()` bytes
+                    // within a single live allocation, points to a valid, initialized `Frame`
+                    // value (including valid `WebPMuxAnimDispose` and `WebPMuxAnimBlend`
+                    // discriminants), and is exclusively accessible with no aliasing references
+                    // during this call.
                     set_frame_info(
                         chunk_start_offset,
                         chunk_size,
                         frame_num,
                         (status == ParseStatus::ParseOk) as c_int,
                         &features,
-                        frame,
+                        &mut *frame,
                     );
                     mem.skip(payload_available);
                 } else {
@@ -1015,13 +1027,19 @@ unsafe fn create_raw_image_demuxer(
         }
 
         init_demux(dmux, mem);
+        // SAFETY: `frame` was just allocated by `webp_safe_calloc(1, size_of::<Frame>())`,
+        // checked non-null, is properly aligned and dereferenceable for reads and writes of
+        // `size_of::<Frame>()` bytes within a single live allocation, is fully initialized (all
+        // zero bytes are valid for every `Frame` field, including
+        // `WebPMuxAnimDispose::WebpMuxDisposeNone` and `WebPMuxAnimBlend::WebpMuxBlend`), and has
+        // not yet been linked into `dmux`, so no aliasing references exist.
         set_frame_info(
             0,
             mem.buf_size(),
             1, /* frame_num */
             1, /* complete */
             &features,
-            frame,
+            &mut *frame,
         );
         if !add_frame(dmux, frame) {
             webp_safe_free(dmux as *mut c_void);

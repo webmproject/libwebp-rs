@@ -7,22 +7,21 @@
 //
 //! Coding trees and probas
 
+#![deny(unsafe_code)]
+
 use crate::dec::{
-    VP8Decoder, VP8Proba, B_DC_PRED, B_HD_PRED, B_HE_PRED, B_HU_PRED, B_LD_PRED, B_RD_PRED,
-    B_TM_PRED, B_VE_PRED, B_VL_PRED, B_VR_PRED, DC_PRED, H_PRED, NUM_BANDS, NUM_BMODES, NUM_CTX,
-    NUM_PROBAS, NUM_TYPES, TM_PRED, V_PRED,
+    VP8BandProbas, VP8Decoder, VP8MBData, VP8Proba, B_DC_PRED, B_HD_PRED, B_HE_PRED, B_HU_PRED,
+    B_LD_PRED, B_RD_PRED, B_TM_PRED, B_VE_PRED, B_VL_PRED, B_VR_PRED, DC_PRED, H_PRED,
+    MB_FEATURE_TREE_PROBS, NUM_BANDS, NUM_BMODES, NUM_CTX, NUM_PROBAS, NUM_TYPES, TM_PRED, V_PRED,
 };
 use crate::utils::{vp8_get, vp8_get_bit, vp8_get_value, VP8BitReader};
-use libc::{c_int, c_void, memcpy, memset};
-use std::mem::size_of_val;
+use libc::c_int;
+use std::ffi::CStr;
+use std::mem::MaybeUninit;
 
 // using a table is ~1-2% slower on ARM. Prefer the coded-tree approach then.
 const USE_GENERIC_TREE: bool =
-    if cfg!(not(any(target_arch = "arm", target_arch = "aarch64", target_family = "wasm"))) {
-        true
-    } else {
-        false
-    };
+    cfg!(not(any(target_arch = "arm", target_arch = "aarch64", target_family = "wasm")));
 
 const YMODES_INTRA4: [i8; 18] = [
     -B_DC_PRED as i8,
@@ -345,141 +344,260 @@ const BMODES_PROBA: [[[u8; NUM_BMODES as usize - 1]; NUM_BMODES as usize]; NUM_B
     ],
 ];
 
-pub unsafe fn vp8_reset_proba(proba: *mut VP8Proba) {
-    unsafe {
-        memset((*proba).segments.as_mut_ptr() as *mut c_void, 255, size_of_val(&(*proba).segments));
-    }
+/// Resets the segment probabilities in `proba` to their default values.
+pub fn vp8_reset_proba(proba: &mut VP8Proba) {
+    proba.segments.fill(255);
     // proba->bands[][] is initialized later
 }
 
-unsafe fn parse_intra_mode(br: *mut VP8BitReader, dec: *mut VP8Decoder, mb_x: c_int) {
-    unsafe {
-        let top = (*dec).intra_t.offset(4 * mb_x as isize);
-        let left = (*dec).intra_l.as_mut_ptr();
-        let block = (*dec).mb_data.offset(mb_x as isize);
-
-        // Note: we don't save segment map (yet), as we don't expect
-        // to decode more than 1 keyframe.
-        if (*dec).segment_hdr.update_map {
-            // Hardcoded tree parsing
-            (*block).segment =
-                if vp8_get_bit(br, (*dec).proba.segments[0] as c_int, c"segments".as_ptr()) == 0 {
-                    vp8_get_bit(br, (*dec).proba.segments[1] as c_int, c"segments".as_ptr()) as u8
-                } else {
-                    vp8_get_bit(br, (*dec).proba.segments[2] as c_int, c"segments".as_ptr()) as u8
-                        + 2
-                };
-        } else {
-            (*block).segment = 0; // default for intra
+#[inline(always)]
+fn decode_intra4_mode<const USE_GENERIC: bool>(
+    prob: &[u8; NUM_BMODES as usize - 1],
+    read_bit: &mut impl FnMut(u8, &'static CStr) -> c_int,
+) -> u8 {
+    if USE_GENERIC {
+        // Generic tree-parsing
+        let mut i = YMODES_INTRA4[read_bit(prob[0], c"pred-modes") as usize] as c_int;
+        while i > 0 {
+            i = YMODES_INTRA4[(2 * i + read_bit(prob[i as usize], c"pred-modes")) as usize]
+                as c_int;
         }
-        if (*dec).use_skip_proba {
-            (*block).skip = vp8_get_bit(br, (*dec).skip_p as c_int, c"skip".as_ptr()) as u8;
-        }
-
-        (*block).is_i4x4 = if vp8_get_bit(br, 145, c"block-size".as_ptr()) == 0 { 1 } else { 0 };
-        if (*block).is_i4x4 == 0 {
-            // Hardcoded 16x16 intra-mode decision tree.
-            let ymode = if vp8_get_bit(br, 156, c"pred-modes".as_ptr()) != 0 {
-                (if vp8_get_bit(br, 128, c"pred-modes".as_ptr()) != 0 { TM_PRED } else { H_PRED })
-            } else {
-                (if vp8_get_bit(br, 163, c"pred-modes".as_ptr()) != 0 { V_PRED } else { DC_PRED })
-            };
-            (*block).imodes[0] = ymode as u8;
-            memset(top as *mut c_void, ymode, 4 * size_of_val(&(*top)));
-            left.write_bytes(ymode as u8, 4);
+        (-i) as u8
+    } else if read_bit(prob[0], c"pred-modes") == 0 {
+        B_DC_PRED as u8
+    } else if read_bit(prob[1], c"pred-modes") == 0 {
+        B_TM_PRED as u8
+    } else if read_bit(prob[2], c"pred-modes") == 0 {
+        B_VE_PRED as u8
+    } else if read_bit(prob[3], c"pred-modes") == 0 {
+        if read_bit(prob[4], c"pred-modes") == 0 {
+            B_HE_PRED as u8
+        } else if read_bit(prob[5], c"pred-modes") == 0 {
+            B_RD_PRED as u8
         } else {
-            let mut modes = (*block).imodes.as_mut_ptr();
-            for y in 0..4 {
-                let mut ymode = *left.offset(y) as c_int;
-                for x in 0..4 {
-                    let prob = BMODES_PROBA[*(top.add(x)) as usize][ymode as usize];
-                    if USE_GENERIC_TREE {
-                        // Generic tree-parsing
-                        let mut i = YMODES_INTRA4
-                            [vp8_get_bit(br, prob[0] as c_int, c"pred-modes".as_ptr()) as usize]
-                            as c_int;
-                        while (i > 0) {
-                            i = YMODES_INTRA4[(2 * i
-                                + vp8_get_bit(
-                                    br,
-                                    prob[i as usize] as c_int,
-                                    c"pred-modes".as_ptr(),
-                                )) as usize] as c_int;
-                        }
-                        ymode = -i;
-                    } else {
-                        // Hardcoded tree parsing
-                        ymode = if vp8_get_bit(br, prob[0] as c_int, c"pred-modes".as_ptr()) == 0 {
-                            B_DC_PRED
-                        } else if vp8_get_bit(br, prob[1] as c_int, c"pred-modes".as_ptr()) == 0 {
-                            B_TM_PRED
-                        } else if vp8_get_bit(br, prob[2] as c_int, c"pred-modes".as_ptr()) == 0 {
-                            B_VE_PRED
-                        } else if vp8_get_bit(br, prob[3] as c_int, c"pred-modes".as_ptr()) == 0 {
-                            if vp8_get_bit(br, prob[4] as c_int, c"pred-modes".as_ptr()) == 0 {
-                                B_HE_PRED
-                            } else {
-                                if vp8_get_bit(br, prob[5] as c_int, c"pred-modes".as_ptr()) == 0 {
-                                    B_RD_PRED
-                                } else {
-                                    B_VR_PRED
-                                }
-                            }
-                        } else {
-                            if vp8_get_bit(br, prob[6] as c_int, c"pred-modes".as_ptr()) == 0 {
-                                B_LD_PRED
-                            } else {
-                                if vp8_get_bit(br, prob[7] as c_int, c"pred-modes".as_ptr()) == 0 {
-                                    B_VL_PRED
-                                } else {
-                                    if vp8_get_bit(br, prob[8] as c_int, c"pred-modes".as_ptr())
-                                        == 0
-                                    {
-                                        B_HD_PRED
-                                    } else {
-                                        B_HU_PRED
-                                    }
-                                }
-                            }
-                        };
-                    }
-                    *top.add(x) = ymode as u8;
-                }
-                memcpy(
-                    modes as *mut c_void,
-                    top as *const _ as *const c_void,
-                    4 * size_of_val(&(*top)),
-                );
-                modes = modes.add(4);
-                *(left.offset(y)) = ymode as u8;
-            }
+            B_VR_PRED as u8
         }
-        // Hardcoded UVMode decision tree
-        (*block).uvmode = if vp8_get_bit(br, 142, c"pred-modes-uv".as_ptr()) == 0 {
-            DC_PRED as u8
-        } else if vp8_get_bit(br, 114, c"pred-modes-uv".as_ptr()) == 0 {
-            V_PRED as u8
-        } else if vp8_get_bit(br, 183, c"pred-modes-uv".as_ptr()) != 0 {
-            TM_PRED as u8
-        } else {
-            H_PRED as u8
-        };
+    } else if read_bit(prob[6], c"pred-modes") == 0 {
+        B_LD_PRED as u8
+    } else if read_bit(prob[7], c"pred-modes") == 0 {
+        B_VL_PRED as u8
+    } else if read_bit(prob[8], c"pred-modes") == 0 {
+        B_HD_PRED as u8
+    } else {
+        B_HU_PRED as u8
     }
 }
 
-/// parses one row of intra mode data in partition 0, returns !eof
-#[must_use]
-pub unsafe fn vp8_parse_intra_mode_row(br: *mut VP8BitReader, dec: *mut VP8Decoder) -> c_int {
-    unsafe {
-        for mb_x in 0..(*dec).mb_w {
-            parse_intra_mode(br, dec, mb_x);
-        }
-        if (*dec).br.eof == 0 {
-            1
+struct ParsedIntraMode {
+    segment: u8,
+    skip: Option<u8>,
+    is_i4x4: u8,
+    imodes: [u8; 16],
+    uvmode: u8,
+}
+
+fn parse_intra_mode(
+    read_bit: &mut impl FnMut(u8, &'static CStr) -> c_int,
+    top: &mut [u8],
+    left: &mut [u8; 4],
+    update_map: bool,
+    segment_probas: &[u8; MB_FEATURE_TREE_PROBS as usize],
+    skip_proba: Option<u8>,
+) -> ParsedIntraMode {
+    // Note: we don't save segment map (yet), as we don't expect
+    // to decode more than 1 keyframe.
+    let segment = if update_map {
+        // Hardcoded tree parsing
+        if read_bit(segment_probas[0], c"segments") == 0 {
+            read_bit(segment_probas[1], c"segments") as u8
         } else {
-            0
+            read_bit(segment_probas[2], c"segments") as u8 + 2
+        }
+    } else {
+        0 // default for intra
+    };
+    let skip = skip_proba.map(|skip_p| read_bit(skip_p, c"skip") as u8);
+
+    let is_i4x4 = u8::from(read_bit(145, c"block-size") == 0);
+    let mut imodes = [0u8; 16];
+    if is_i4x4 == 0 {
+        // Hardcoded 16x16 intra-mode decision tree.
+        let ymode = if read_bit(156, c"pred-modes") != 0 {
+            if read_bit(128, c"pred-modes") != 0 {
+                TM_PRED
+            } else {
+                H_PRED
+            }
+        } else if read_bit(163, c"pred-modes") != 0 {
+            V_PRED
+        } else {
+            DC_PRED
+        } as u8;
+        imodes[0] = ymode;
+        top.fill(ymode);
+        left.fill(ymode);
+    } else {
+        for (left_mode, modes_row) in left.iter_mut().zip(imodes.chunks_exact_mut(4)) {
+            let mut ymode = *left_mode;
+            for top_mode in top.iter_mut() {
+                let prob = &BMODES_PROBA[*top_mode as usize][ymode as usize];
+                ymode = decode_intra4_mode::<USE_GENERIC_TREE>(prob, read_bit);
+                *top_mode = ymode;
+            }
+            modes_row.copy_from_slice(top);
+            *left_mode = ymode;
         }
     }
+    // Hardcoded UVMode decision tree
+    let uvmode = if read_bit(142, c"pred-modes-uv") == 0 {
+        DC_PRED as u8
+    } else if read_bit(114, c"pred-modes-uv") == 0 {
+        V_PRED as u8
+    } else if read_bit(183, c"pred-modes-uv") != 0 {
+        TM_PRED as u8
+    } else {
+        H_PRED as u8
+    };
+    ParsedIntraMode { segment, skip, is_i4x4, imodes, uvmode }
+}
+
+#[allow(unsafe_code)]
+fn write_mb_intra_mode(slot: &mut MaybeUninit<VP8MBData>, parsed: &ParsedIntraMode) {
+    let block_ptr = slot.as_mut_ptr();
+    // SAFETY: `block_ptr` comes from an exclusive `&mut MaybeUninit<VP8MBData>` aligned for
+    // `VP8MBData`, so writing `segment` via `&raw mut` does not read uninitialized fields or
+    // form `&mut VP8MBData`.
+    unsafe { (&raw mut (*block_ptr).segment).write(parsed.segment) };
+    if let Some(skip) = parsed.skip {
+        // SAFETY: `block_ptr` is valid for aligned writes to `VP8MBData::skip` without reading
+        // uninitialized fields.
+        unsafe { (&raw mut (*block_ptr).skip).write(skip) };
+    }
+    // SAFETY: `block_ptr` is valid for aligned writes to `VP8MBData::is_i4x4` without reading
+    // uninitialized fields.
+    unsafe { (&raw mut (*block_ptr).is_i4x4).write(parsed.is_i4x4) };
+    if parsed.is_i4x4 == 0 {
+        // SAFETY: `block_ptr` is valid for aligned writes to `VP8MBData::imodes[0]` without
+        // reading uninitialized fields.
+        unsafe { (&raw mut (*block_ptr).imodes).cast::<u8>().write(parsed.imodes[0]) };
+    } else {
+        // SAFETY: `block_ptr` is valid for aligned writes to `VP8MBData::imodes` without
+        // reading uninitialized fields.
+        unsafe { (&raw mut (*block_ptr).imodes).write(parsed.imodes) };
+    }
+    // SAFETY: `block_ptr` is valid for aligned writes to `VP8MBData::uvmode` without reading
+    // uninitialized fields.
+    unsafe { (&raw mut (*block_ptr).uvmode).write(parsed.uvmode) };
+}
+
+/// Parses one row of intra mode data in partition 0, returning `!eof` (`1` when not at EOF,
+/// `0` on EOF or invalid arguments).
+///
+/// # Safety
+///
+/// - `br` and `dec` must be non-null (null pointers return `0`), properly aligned, and point to
+///   live, initialized `VP8BitReader` and `VP8Decoder` structs for the duration of the call.
+///   `(*dec).mb_w` must remain immutable (no concurrent writes; concurrent reads in MT mode are
+///   sound), and there must be no concurrent accesses to `*br` or the remaining `VP8Decoder` fields
+///   accessed here (`segment_hdr.update_map`, `proba.segments`, `use_skip_proba`, `skip_p`,
+///   `intra_l`, `intra_t`, `mb_data`, `br.eof`). `br` may alias `&raw mut (*dec).br` because
+///   `(*dec).br.eof` is only read after all `br` accesses complete.
+/// - `*br` must hold valid internal bit-reader state (as initialized and maintained by
+///   `vp8_init_bit_reader` and `vp8_get*`) whose buffer pointers (`buf`, `buf_end`, `buf_max`)
+///   refer to a live, readable byte buffer for the duration of the call.
+/// - When `(*dec).mb_w > 0`, `(*dec).intra_t` must be non-null and valid for reads and writes of
+///   `4 * (*dec).mb_w as usize` initialized `u8` elements in a single allocation, and
+///   `(*dec).mb_data` must be non-null, aligned for `VP8MBData`, and valid for writes of
+///   `(*dec).mb_w as usize` `VP8MBData` elements (which may be uninitialized) in a single
+///   allocation.
+/// - `*br`, `(*dec).intra_t`, `(*dec).mb_data`, and `(*dec).intra_l` must be mutually disjoint,
+///   and `(*dec).intra_t` and `(*dec).mb_data` must also be disjoint from `(*dec).mb_w`,
+///   `(*dec).segment_hdr.update_map`, `(*dec).proba.segments`, `(*dec).use_skip_proba`,
+///   `(*dec).skip_p`, and `(*dec).br.eof`.
+#[allow(unsafe_code)]
+#[must_use]
+pub unsafe fn vp8_parse_intra_mode_row(br: *mut VP8BitReader, dec: *mut VP8Decoder) -> c_int {
+    if br.is_null() || dec.is_null() {
+        return 0;
+    }
+    // SAFETY: `dec` is non-null (checked above) and by `# Safety` points to an aligned,
+    // initialized `VP8Decoder` whose `mb_w` field is valid for reads without aliasing `br`.
+    let mb_w_raw = unsafe { *(&raw const (*dec).mb_w) };
+    if let Ok(mb_w) = usize::try_from(mb_w_raw)
+        && mb_w > 0
+    {
+        let Some(intra_t_len) = mb_w.checked_mul(4) else {
+            return 0;
+        };
+        let Some(mb_data_bytes) = mb_w.checked_mul(size_of::<VP8MBData>()) else {
+            return 0;
+        };
+        if intra_t_len > isize::MAX as usize || mb_data_bytes > isize::MAX as usize {
+            return 0;
+        }
+        // SAFETY: `dec` is non-null, aligned, and `(*dec).intra_t` is initialized per `# Safety`.
+        let intra_t_ptr = unsafe { *(&raw mut (*dec).intra_t) };
+        // SAFETY: `dec` is non-null, aligned, and `(*dec).mb_data` is initialized per `# Safety`.
+        let mb_data_ptr = unsafe { *(&raw mut (*dec).mb_data) };
+        if intra_t_ptr.is_null() || mb_data_ptr.is_null() || !mb_data_ptr.is_aligned() {
+            return 0;
+        }
+        // SAFETY: `intra_t_ptr` is non-null, `u8` has alignment 1, `intra_t_len <= isize::MAX`,
+        // and by `# Safety` `intra_t_ptr` points to `4 * mb_w` initialized `u8` values in one
+        // live allocation disjoint from `mb_data`, `intra_l`, `br`, and the other accessed
+        // `VP8Decoder` fields for this call.
+        let intra_t = unsafe { core::slice::from_raw_parts_mut(intra_t_ptr, intra_t_len) };
+        // SAFETY: `mb_data_ptr` is non-null, aligned for `VP8MBData` (and `MaybeUninit<VP8MBData>`),
+        // `mb_data_bytes <= isize::MAX`, and `MaybeUninit<VP8MBData>` requires no initialization;
+        // by `# Safety`, `mb_data_ptr` points to `mb_w` writable `VP8MBData` slots in one live
+        // allocation disjoint from `intra_t`, `intra_l`, `br`, and the other accessed `VP8Decoder`
+        // fields for this call.
+        let mb_data = unsafe {
+            core::slice::from_raw_parts_mut(mb_data_ptr.cast::<MaybeUninit<VP8MBData>>(), mb_w)
+        };
+        // SAFETY: `dec` is non-null and aligned, and `(*dec).intra_l` is an initialized `[u8; 4]`
+        // disjoint from `intra_t`, `mb_data`, and `br`; copy to/from a stack `[u8; 4]` so no
+        // `&mut` borrow of `(*dec).intra_l` or `*br` is held across the row loop while a worker
+        // thread may access disjoint fields of `dec`.
+        let mut intra_l = unsafe { *(&raw const (*dec).intra_l) };
+        // SAFETY: `dec` is non-null and aligned, and `segment_hdr.update_map` is initialized.
+        let update_map = unsafe { *(&raw const (*dec).segment_hdr.update_map) };
+        // SAFETY: `dec` is non-null and aligned, and `proba.segments` is initialized.
+        let segment_probas = unsafe { *(&raw const (*dec).proba.segments) };
+        // SAFETY: `dec` is non-null and aligned, and `use_skip_proba` is initialized.
+        let use_skip_proba = unsafe { *(&raw const (*dec).use_skip_proba) };
+        let skip_proba = if use_skip_proba {
+            // SAFETY: `dec` is non-null and aligned, and `skip_p` is initialized.
+            Some(unsafe { *(&raw const (*dec).skip_p) })
+        } else {
+            None
+        };
+        let mut read_bit = |prob: u8, label: &'static CStr| {
+            // SAFETY: `br` is non-null (checked above), aligned, and points to a valid
+            // `VP8BitReader` with valid buffer state and no concurrent accesses per `# Safety`,
+            // and `label` is a `'static` NUL-terminated string literal.
+            unsafe { vp8_get_bit(br, prob as c_int, label.as_ptr()) }
+        };
+        for (top, slot) in intra_t.chunks_exact_mut(4).zip(mb_data.iter_mut()) {
+            let parsed = parse_intra_mode(
+                &mut read_bit,
+                top,
+                &mut intra_l,
+                update_map,
+                &segment_probas,
+                skip_proba,
+            );
+            write_mb_intra_mode(slot, &parsed);
+        }
+        // SAFETY: `dec` is non-null and aligned, and `(*dec).intra_l` is writable and disjoint
+        // from `intra_t`, `mb_data`, and `br` per `# Safety`.
+        unsafe { *(&raw mut (*dec).intra_l) = intra_l };
+    }
+    // SAFETY: `dec` is non-null and aligned, all `br` accesses finished in the loop above (so
+    // reading `(*dec).br.eof` cannot alias any live `&mut` borrow of `br`), and `eof` is an
+    // initialized `c_int`.
+    let eof = unsafe { *(&raw const (*dec).br.eof) };
+    c_int::from(eof == 0)
 }
 
 //------------------------------------------------------------------------------
@@ -663,119 +781,456 @@ const BANDS: [u8; 16 + 1] = [
     0, // extra entry as sentinel
 ];
 
+/// Parses coefficient update probabilities and skip probability from `br` into `dec`.
+///
+/// # Safety
+///
+/// - `br` and `dec` must be non-null (null pointers return early), properly aligned, and point
+///   to live, initialized structs for the duration of the call with no concurrent accesses to
+///   `*br` or `(*dec).proba`, `(*dec).use_skip_proba`, and `(*dec).skip_p`.
+/// - `*br` must hold valid internal bit-reader state (as initialized and maintained by
+///   `vp8_init_bit_reader` and `vp8_get*`) whose buffer pointers (`buf`, `buf_end`, `buf_max`)
+///   refer to a live, readable byte buffer for the duration of the call.
+/// - `*br` must be disjoint from `(*dec).proba`, `(*dec).use_skip_proba`, and `(*dec).skip_p`;
+///   `br` may alias `&raw mut (*dec).br` because `vp8_parse_proba` only accesses `proba`,
+///   `use_skip_proba`, and `skip_p` on `dec` via disjoint field accesses.
+#[allow(unsafe_code)]
 pub unsafe fn vp8_parse_proba(br: *mut VP8BitReader, dec: *mut VP8Decoder) {
-    unsafe {
-        let proba = &raw mut (*dec).proba;
-        for t in 0..NUM_TYPES as usize {
-            for b in 0..NUM_BANDS as usize {
-                for c in 0..NUM_CTX as usize {
-                    for p in 0..NUM_PROBAS as usize {
-                        let v = if vp8_get_bit(
-                            br,
-                            COEFFS_UPDATE_PROBA[t][b][c][p] as c_int,
-                            c"global-header".as_ptr(),
-                        ) != 0
-                        {
-                            vp8_get_value(br, 8, c"global-header".as_ptr())
+    if br.is_null() || dec.is_null() {
+        return;
+    }
+    {
+        // SAFETY: `dec` is non-null (checked above), aligned, and by `# Safety`
+        // `(*dec).proba.bands` is initialized and disjoint from `br`. This mutable borrow ends at
+        // the end of the block before `bands_ptr` is populated from raw pointers.
+        let bands = unsafe { &mut *(&raw mut (*dec).proba.bands) };
+        for ((band_dsts, update_bands), default_bands) in
+            bands.iter_mut().zip(COEFFS_UPDATE_PROBA.iter()).zip(COEFFS_PROBA0.iter())
+        {
+            for ((band_dst, update_ctxs), default_ctxs) in
+                band_dsts.iter_mut().zip(update_bands.iter()).zip(default_bands.iter())
+            {
+                for ((ctx_dst, update_probs), default_probs) in
+                    band_dst.probas.iter_mut().zip(update_ctxs.iter()).zip(default_ctxs.iter())
+                {
+                    for ((dst, &update_prob), &default_prob) in
+                        ctx_dst.iter_mut().zip(update_probs.iter()).zip(default_probs.iter())
+                    {
+                        // SAFETY: `br` is a valid `*mut VP8BitReader` per `# Safety`, and
+                        // `"global-header"` is a `'static` NUL-terminated string literal.
+                        let updated = unsafe {
+                            vp8_get_bit(br, update_prob as c_int, c"global-header".as_ptr())
+                        } != 0;
+                        *dst = if updated {
+                            // SAFETY: `vp8_get_value` is a safe `fn` that dereferences `br`; `br`
+                            // satisfies `vp8_parse_proba`'s `# Safety` contract and
+                            // `"global-header"` is a `'static` NUL-terminated string literal.
+                            vp8_get_value(br, 8, c"global-header".as_ptr()) as u8
                         } else {
-                            COEFFS_PROBA0[t][b][c][p] as u32
+                            default_prob
                         };
-                        (*proba).bands[t][b].probas[c][p] = v as u8;
                     }
                 }
             }
-            for b in 0..(16 + 1) {
-                (*proba).bands_ptr[t][b] = &(*proba).bands[t][BANDS[b] as usize];
+        }
+    }
+    // SAFETY: `dec` is non-null and aligned, and no `&mut` borrow of `(*dec).proba` is live.
+    // Projecting directly from `dec` preserves `dec`'s raw provenance across subsequent
+    // `&mut *dec` reborrows in `vp8_init_frame`.
+    let bands_base: *const [VP8BandProbas; NUM_BANDS as usize] =
+        unsafe { (&raw const (*dec).proba.bands).cast() };
+    // SAFETY: `dec` is non-null and aligned, and `(*dec).proba.bands_ptr` is writable and
+    // disjoint from `(*dec).proba.bands`.
+    let bands_ptr_base: *mut [*const VP8BandProbas; 16 + 1] =
+        unsafe { (&raw mut (*dec).proba.bands_ptr).cast() };
+    for t in 0..NUM_TYPES as usize {
+        // SAFETY: `t < NUM_TYPES`, so `.add(t)` stays within `bands` and `bands_ptr`.
+        let type_bands: *const VP8BandProbas = unsafe { bands_base.add(t).cast() };
+        // SAFETY: `t < NUM_TYPES`, so `.add(t)` stays within `bands_ptr`.
+        let type_ptrs: *mut *const VP8BandProbas = unsafe { bands_ptr_base.add(t).cast() };
+        for (b, &band_idx) in BANDS.iter().enumerate() {
+            // SAFETY: `band_idx < NUM_BANDS` (`0..=7`) and `b < 17`, so `.add(...)` stays within
+            // the inner arrays of `bands` and `bands_ptr`.
+            unsafe {
+                type_ptrs.add(b).write(type_bands.add(band_idx as usize));
             }
         }
-        (*dec).use_skip_proba = vp8_get(br, c"global-header".as_ptr()) != 0;
-        if (*dec).use_skip_proba {
-            (*dec).skip_p = vp8_get_value(br, 8, c"global-header".as_ptr()) as u8;
-        }
+    }
+    // SAFETY: `vp8_get` is a safe `fn` that dereferences `br`; `br` satisfies
+    // `vp8_parse_proba`'s `# Safety` contract and `"global-header"` is a `'static` NUL-terminated
+    // string literal.
+    let use_skip = vp8_get(br, c"global-header".as_ptr()) != 0;
+    // SAFETY: `dec` is non-null, aligned, and `(*dec).use_skip_proba` is writable and disjoint
+    // from `br` per `# Safety`.
+    unsafe { *(&raw mut (*dec).use_skip_proba) = use_skip };
+    if use_skip {
+        // SAFETY: `vp8_get_value` is a safe `fn` that dereferences `br`; `br` satisfies
+        // `vp8_parse_proba`'s `# Safety` contract and `"global-header"` is a `'static`
+        // NUL-terminated string literal.
+        let skip_val = vp8_get_value(br, 8, c"global-header".as_ptr()) as u8;
+        // SAFETY: `dec` is non-null, aligned, and `(*dec).skip_p` is writable and disjoint from
+        // `br` per `# Safety`.
+        unsafe { *(&raw mut (*dec).skip_p) = skip_val };
     }
 }
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
 mod tests {
+    use super::{decode_intra4_mode, parse_intra_mode, BANDS, COEFFS_PROBA0};
     use crate::dec::{
         vp8_delete, vp8_init_frame, vp8_init_io_internal, vp8_new, vp8_parse_intra_mode_row,
-        vp8_parse_proba, vp8_reset_proba, VP8Decoder, VP8Io, VP8MBData, VP8Proba, VP8SegmentHeader,
-        MB_FEATURE_TREE_PROBS,
+        vp8_parse_proba, vp8_reset_proba, VP8BandProbas, VP8Decoder, VP8Io, VP8Proba, B_DC_PRED,
+        B_HD_PRED, B_HE_PRED, B_HU_PRED, B_LD_PRED, B_RD_PRED, B_TM_PRED, B_VE_PRED, B_VL_PRED,
+        B_VR_PRED, DC_PRED, H_PRED, MB_FEATURE_TREE_PROBS, NUM_BMODES, NUM_CTX, NUM_PROBAS,
+        NUM_TYPES, TM_PRED, V_PRED,
     };
     use crate::dsp::VP8DspInit;
     use crate::utils::{vp8_init_bit_reader, VP8BitReader};
     use crate::webp::decode::WEBP_DECODER_ABI_VERSION;
     use googletest::prelude::*;
     use libc::c_int;
+    use std::ffi::CStr;
+    use std::ptr;
 
 
     #[gtest]
     fn test_vp8_reset_proba() {
-        let mut proba: VP8Proba = unsafe { std::mem::zeroed() };
-        unsafe {
-            vp8_reset_proba(&mut proba);
-        }
-        for i in 0..MB_FEATURE_TREE_PROBS as usize {
-            expect_eq!(proba.segments[i], 255);
+        let mut proba = VP8Proba {
+            segments: [0; MB_FEATURE_TREE_PROBS as usize],
+            bands: std::array::from_fn(|_| {
+                std::array::from_fn(|_| VP8BandProbas {
+                    probas: [[0; NUM_PROBAS as usize]; NUM_CTX as usize],
+                })
+            }),
+            bands_ptr: [[ptr::null(); 16 + 1]; NUM_TYPES as usize],
+        };
+        proba.bands[0][0].probas[0][0] = 42;
+
+        vp8_reset_proba(&mut proba);
+
+        expect_eq!(proba.segments, [255; MB_FEATURE_TREE_PROBS as usize]);
+        expect_eq!(proba.bands[0][0].probas[0][0], 42);
+    }
+
+    #[gtest]
+    fn test_decode_intra4_mode_generic_matches_hardcoded() {
+        let prob: [u8; NUM_BMODES as usize - 1] = std::array::from_fn(|i| 10 + (i as u8) * 20);
+        let paths: &[(&[c_int], &[usize], u8)] = &[
+            (&[0], &[0], B_DC_PRED as u8),
+            (&[1, 0], &[0, 1], B_TM_PRED as u8),
+            (&[1, 1, 0], &[0, 1, 2], B_VE_PRED as u8),
+            (&[1, 1, 1, 0, 0], &[0, 1, 2, 3, 4], B_HE_PRED as u8),
+            (&[1, 1, 1, 0, 1, 0], &[0, 1, 2, 3, 4, 5], B_RD_PRED as u8),
+            (&[1, 1, 1, 0, 1, 1], &[0, 1, 2, 3, 4, 5], B_VR_PRED as u8),
+            (&[1, 1, 1, 1, 0], &[0, 1, 2, 3, 6], B_LD_PRED as u8),
+            (&[1, 1, 1, 1, 1, 0], &[0, 1, 2, 3, 6, 7], B_VL_PRED as u8),
+            (&[1, 1, 1, 1, 1, 1, 0], &[0, 1, 2, 3, 6, 7, 8], B_HD_PRED as u8),
+            (&[1, 1, 1, 1, 1, 1, 1], &[0, 1, 2, 3, 6, 7, 8], B_HU_PRED as u8),
+        ];
+
+        for &(bits, expected_indices, expected_mode) in paths {
+            let expected_probs: Vec<u8> = expected_indices.iter().map(|&idx| prob[idx]).collect();
+
+            let mut gen_iter = bits.iter().copied();
+            let mut gen_probs = Vec::new();
+            let mut gen_read = |p: u8, _: &'static CStr| {
+                gen_probs.push(p);
+                gen_iter.next().unwrap_or(0)
+            };
+            let generic_mode = decode_intra4_mode::<true>(&prob, &mut gen_read);
+
+            let mut hard_iter = bits.iter().copied();
+            let mut hard_probs = Vec::new();
+            let mut hard_read = |p: u8, _: &'static CStr| {
+                hard_probs.push(p);
+                hard_iter.next().unwrap_or(0)
+            };
+            let hardcoded_mode = decode_intra4_mode::<false>(&prob, &mut hard_read);
+
+            expect_eq!(generic_mode, expected_mode);
+            expect_eq!(hardcoded_mode, expected_mode);
+            expect_eq!(gen_probs, expected_probs);
+            expect_eq!(hard_probs, expected_probs);
+            expect_eq!(gen_iter.next(), None);
+            expect_eq!(hard_iter.next(), None);
         }
     }
 
     #[gtest]
-    fn test_vp8_parse_intra_mode_row_simple() {
-        VP8DspInit();
-        let dec = unsafe { vp8_new() };
-        debug_assert!(!dec.is_null());
+    fn test_parse_intra_mode_i16x16_updates_context_and_segment() {
+        // segment: [1, 1] -> 3, skip: 1, block-size: 1 (is_i4x4 = 0),
+        // ymode: [1, 1] -> TM_PRED, uvmode: [1, 0] -> V_PRED.
+        let bits = [1, 1, 1, 1, 1, 1, 1, 0];
+        let mut iter = bits.iter().copied();
+        let mut read_bit = |_: u8, _: &'static CStr| iter.next().unwrap_or(0);
+
+        let mut top = [9u8; 4];
+        let mut left = [8u8; 4];
+        let segment_probas = [100, 110, 120];
+
+        let parsed =
+            parse_intra_mode(&mut read_bit, &mut top, &mut left, true, &segment_probas, Some(200));
+
+        expect_eq!(parsed.segment, 3);
+        expect_eq!(parsed.skip, Some(1));
+        expect_eq!(parsed.is_i4x4, 0);
+        expect_eq!(parsed.imodes[0], TM_PRED as u8);
+        expect_eq!(top, [TM_PRED as u8; 4]);
+        expect_eq!(left, [TM_PRED as u8; 4]);
+        expect_eq!(parsed.uvmode, V_PRED as u8);
+        expect_eq!(iter.next(), None);
+    }
+
+    #[gtest]
+    fn test_parse_intra_mode_i4x4_updates_rows_top_and_left() {
+        // update_map=false, skip_proba=None, block-size=0 (is_i4x4=1),
+        // 16 subblocks: alternate [0] (B_DC_PRED) and [1, 0] (B_TM_PRED),
+        // uvmode: [1, 1, 0] -> H_PRED (and check DC_PRED/TM_PRED branches separately).
+        let mut bits = vec![0]; // is_i4x4 = 1
+        let expected_modes = [B_DC_PRED as u8, B_TM_PRED as u8, B_VE_PRED as u8, B_HE_PRED as u8];
+        // Row 0..3 each decode 4 modes: DC, TM, VE, HE
+        for _ in 0..4 {
+            bits.extend_from_slice(&[0]); // B_DC_PRED
+            bits.extend_from_slice(&[1, 0]); // B_TM_PRED
+            bits.extend_from_slice(&[1, 1, 0]); // B_VE_PRED
+            bits.extend_from_slice(&[1, 1, 1, 0, 0]); // B_HE_PRED
+        }
+        bits.extend_from_slice(&[1, 1, 0]); // uvmode: H_PRED
+
+        let mut iter = bits.iter().copied();
+        let mut read_bit = |_: u8, _: &'static CStr| iter.next().unwrap_or(0);
+
+        let mut top = [B_DC_PRED as u8; 4];
+        let mut left = [B_DC_PRED as u8; 4];
+
+        let parsed = parse_intra_mode(&mut read_bit, &mut top, &mut left, false, &[0; 3], None);
+
+        expect_eq!(parsed.segment, 0);
+        expect_eq!(parsed.skip, None);
+        expect_eq!(parsed.is_i4x4, 1);
+        for row in parsed.imodes.chunks_exact(4) {
+            expect_eq!(row, expected_modes);
+        }
+        expect_eq!(top, expected_modes);
+        expect_eq!(left, [B_HE_PRED as u8; 4]);
+        expect_eq!(parsed.uvmode, H_PRED as u8);
+        expect_eq!(iter.next(), None);
+    }
+
+    #[gtest]
+    fn test_parse_intra_mode_uv_and_16x16_variants() {
+        // Test DC_PRED + uvmode DC_PRED and H_PRED + uvmode TM_PRED.
+        let bits = [1, 0, 0, 0, 0]; // is_i4x4=0, ymode=[0, 0]->DC_PRED, uvmode=[0]->DC_PRED
+        let mut iter = bits.iter().copied();
+        let mut read_bit = |_: u8, _: &'static CStr| iter.next().unwrap_or(0);
+        let mut top = [0u8; 4];
+        let mut left = [0u8; 4];
+        let parsed = parse_intra_mode(&mut read_bit, &mut top, &mut left, false, &[0; 3], None);
+        expect_eq!(parsed.imodes[0], DC_PRED as u8);
+        expect_eq!(parsed.uvmode, DC_PRED as u8);
+
+        let bits2 = [1, 1, 0, 1, 1, 1]; // is_i4x4=0, ymode=[1, 0]->H_PRED, uvmode=[1, 1, 1]->TM_PRED
+        let mut iter2 = bits2.iter().copied();
+        let mut read_bit2 = |_: u8, _: &'static CStr| iter2.next().unwrap_or(0);
+        let parsed2 = parse_intra_mode(&mut read_bit2, &mut top, &mut left, false, &[0; 3], None);
+        expect_eq!(parsed2.imodes[0], H_PRED as u8);
+        expect_eq!(parsed2.uvmode, TM_PRED as u8);
+    }
+
+    struct TestDecoder(*mut VP8Decoder);
+
+    impl Drop for TestDecoder {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `vp8_new()` and has not been freed yet.
+                unsafe { vp8_delete(self.0) };
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn create_initialized_decoder(mb_w: c_int, mb_h: c_int) -> Result<TestDecoder> {
+        {
+            let _lock = crate::CPU_TEST_LOCK.lock().expect("CPU_TEST_LOCK poisoned");
+            VP8DspInit();
+        }
+        // SAFETY: `vp8_new` allocates and initializes a `VP8Decoder` or returns null on OOM.
+        let raw_dec = unsafe { vp8_new() };
+        let dec = TestDecoder(raw_dec);
+        verify_false!(dec.0.is_null())?;
+        // SAFETY: `VP8Io` is a `#[repr(C)]` FFI struct whose zeroed representation is valid for
+        // `vp8_init_io_internal`.
+        let mut io: VP8Io = unsafe { std::mem::zeroed() };
+        // SAFETY: `io` points to a valid `VP8Io` struct for initialization.
+        let io_res = unsafe { vp8_init_io_internal(&mut io, WEBP_DECODER_ABI_VERSION) };
+        verify_eq!(io_res, 1)?;
+        // SAFETY: `dec.0` is non-null (verified above) and exclusively owned here.
+        let dec_ref = unsafe { &mut *dec.0 };
+        dec_ref.mb_w = mb_w;
+        dec_ref.mb_h = mb_h;
+        // SAFETY: `dec.0` and `io` point to valid initialized structs.
+        let frame_res = unsafe { vp8_init_frame(dec.0, &mut io) };
+        verify_eq!(frame_res, 1)?;
+        Ok(dec)
+    }
+
+    #[allow(unsafe_code)]
+    #[gtest]
+    fn test_vp8_parse_intra_mode_row_simple() -> Result<()> {
+        let dec = create_initialized_decoder(1, 1)?;
+        // SAFETY: `VP8BitReader` is `#[repr(C)]` and zeroed storage is valid before init.
         let mut br: VP8BitReader = unsafe { std::mem::zeroed() };
         let data: [u8; 20] = [
             0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
             0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13,
         ];
+        // SAFETY: `br` and `data` are valid and live for this initialization.
+        verify_eq!(unsafe { vp8_init_bit_reader(&mut br, data.as_ptr(), data.len()) }, 1)?;
+        // SAFETY: `dec.0` is valid and exclusively owned here.
+        let dec_ref = unsafe { &mut *dec.0 };
+        dec_ref.segment_hdr.update_map = false;
+        dec_ref.use_skip_proba = false;
 
-        unsafe {
-            expect_eq!(vp8_init_bit_reader(&mut br, data.as_ptr(), data.len()), 1);
-            let mut io: VP8Io = std::mem::zeroed();
-            let res = vp8_init_io_internal(&mut io, WEBP_DECODER_ABI_VERSION);
-            expect_eq!(res, 1);
-            (*dec).mb_w = 1;
-            (*dec).mb_h = 1;
-            let res = vp8_init_frame(dec, &mut io);
-            expect_eq!(res, 1);
-            (*dec).segment_hdr.update_map = false;
-            (*dec).use_skip_proba = false;
-        }
-
-        let res = unsafe { vp8_parse_intra_mode_row(&mut br, dec) };
+        // SAFETY: `br` and `dec.0` satisfy all preconditions of `vp8_parse_intra_mode_row`.
+        let res = unsafe { vp8_parse_intra_mode_row(&mut br, dec.0) };
         expect_ne!(res, 0);
-        unsafe { vp8_delete(dec) };
+        Ok(())
     }
 
+    #[allow(unsafe_code)]
     #[gtest]
-    fn test_vp8_parse_proba_no_skip() {
-        VP8DspInit();
-        let dec = unsafe { vp8_new() };
-        debug_assert!(!dec.is_null());
+    fn test_vp8_parse_intra_mode_row_guards_and_aliased_br() -> Result<()> {
+        let dec = create_initialized_decoder(2, 1)?;
+        // SAFETY: `VP8BitReader` is `#[repr(C)]` and zeroed storage is valid.
+        let mut br: VP8BitReader = unsafe { std::mem::zeroed() };
+        // Null pointers fail closed with `0`.
+        // SAFETY: Null pointers are explicitly accepted and return `0`.
+        expect_eq!(unsafe { vp8_parse_intra_mode_row(ptr::null_mut(), dec.0) }, 0);
+        // SAFETY: Null pointers are explicitly accepted and return `0`.
+        expect_eq!(unsafe { vp8_parse_intra_mode_row(&mut br, ptr::null_mut()) }, 0);
+
+        // Real decoder callers pass `&raw mut (*dec).br` alongside `dec`; test non-EOF and EOF.
+        let data = [0x00u8; 32];
+        // SAFETY: `dec.0` is valid and `(&raw mut (*dec.0).br)` is valid and disjoint from `data`.
+        let br_ptr = unsafe { &raw mut (*dec.0).br };
+        // SAFETY: `br_ptr` and `data` are valid and live for this initialization.
+        verify_eq!(unsafe { vp8_init_bit_reader(br_ptr, data.as_ptr(), data.len()) }, 1)?;
+        // SAFETY: `br_ptr` aliases `&raw mut (*dec.0).br` per the function's `# Safety` contract.
+        let ok_res = unsafe { vp8_parse_intra_mode_row(br_ptr, dec.0) };
+        expect_eq!(ok_res, 1);
+
+        let tiny = [0x00u8; 1];
+        // SAFETY: `br_ptr` and `tiny` are valid and live for this initialization.
+        verify_eq!(unsafe { vp8_init_bit_reader(br_ptr, tiny.as_ptr(), tiny.len()) }, 1)?;
+        // SAFETY: `br_ptr` is valid and exclusively owned here; force EOF on the next bit read.
+        let br_mut = unsafe { &mut *br_ptr };
+        br_mut.buf = br_mut.buf_end;
+        br_mut.bits = -1;
+        // SAFETY: `br_ptr` aliases `&raw mut (*dec.0).br` and `dec.0` has valid `mb_w = 2` buffers.
+        let eof_res = unsafe { vp8_parse_intra_mode_row(br_ptr, dec.0) };
+        expect_eq!(eof_res, 0);
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    #[gtest]
+    fn test_vp8_parse_proba_no_skip() -> Result<()> {
+        let dec = create_initialized_decoder(1, 1)?;
+        // SAFETY: `VP8BitReader` is `#[repr(C)]` and zeroed storage is valid before init.
         let mut br: VP8BitReader = unsafe { std::mem::zeroed() };
         // This data is just a placeholder to initialize the bit reader.
         // The actual probabilities will be read from the stream.
         let data: [u8; 1024] = [0; 1024];
+        // SAFETY: `br` and `data` are valid and live for this initialization.
+        verify_eq!(unsafe { vp8_init_bit_reader(&mut br, data.as_ptr(), data.len()) }, 1)?;
 
-        unsafe {
-            expect_eq!(vp8_init_bit_reader(&mut br, data.as_ptr(), data.len()), 1);
-            let mut io: VP8Io = std::mem::zeroed();
-            let res = vp8_init_io_internal(&mut io, WEBP_DECODER_ABI_VERSION);
-            expect_eq!(res, 1);
-            (*dec).mb_w = 1;
-            (*dec).mb_h = 1;
-            let res = vp8_init_frame(dec, &mut io);
-            expect_eq!(res, 1);
-        }
+        // SAFETY: `dec.0` is valid and exclusively owned here.
+        let dec_ref = unsafe { &mut *dec.0 };
+        dec_ref.use_skip_proba = true;
+        // SAFETY: `br` and `dec.0` satisfy all preconditions of `vp8_parse_proba`.
+        unsafe { vp8_parse_proba(&mut br, dec.0) };
 
-        unsafe {
-            (*dec).use_skip_proba = false;
-            vp8_parse_proba(&mut br, dec);
-            expect_false!((*dec).use_skip_proba);
-            vp8_delete(dec);
+        // SAFETY: `dec.0` is valid and no live mutable reference aliases `(*dec.0)`.
+        let proba = unsafe { &*(&raw const (*dec.0).proba) };
+        // SAFETY: `dec.0` is valid and no live mutable reference aliases `use_skip_proba`.
+        expect_false!(unsafe { *(&raw const (*dec.0).use_skip_proba) });
+        for ((band_ptrs, band_arr), default_bands) in
+            proba.bands_ptr.iter().zip(proba.bands.iter()).zip(COEFFS_PROBA0.iter())
+        {
+            for (&band_ptr, &band_idx) in band_ptrs.iter().zip(BANDS.iter()) {
+                let expected_ptr: *const VP8BandProbas = &raw const band_arr[band_idx as usize];
+                expect_eq!(band_ptr, expected_ptr);
+            }
+            for (band, default_ctxs) in band_arr.iter().zip(default_bands.iter()) {
+                expect_eq!(band.probas, *default_ctxs);
+            }
         }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    #[gtest]
+    fn test_vp8_parse_proba_with_skip_and_null_guards() -> Result<()> {
+        let dec = create_initialized_decoder(1, 1)?;
+        // SAFETY: `VP8BitReader` is `#[repr(C)]` and zeroed storage is valid before init.
+        let mut br: VP8BitReader = unsafe { std::mem::zeroed() };
+        // Null pointers return without UB.
+        // SAFETY: Null pointers are explicitly handled by early return.
+        unsafe { vp8_parse_proba(ptr::null_mut(), dec.0) };
+        // SAFETY: Null pointers are explicitly handled by early return.
+        unsafe { vp8_parse_proba(&mut br, ptr::null_mut()) };
+
+        // All-ones (except first byte != 0xff for vp8_init_bit_reader) updates probabilities and
+        // sets `use_skip_proba = true` and `skip_p`.
+        let mut data = [0xffu8; 2048];
+        data[0] = 0xfe;
+        // SAFETY: `br` and `data` are valid and live for this initialization.
+        verify_eq!(unsafe { vp8_init_bit_reader(&mut br, data.as_ptr(), data.len()) }, 1)?;
+        // SAFETY: `br` and `dec.0` satisfy all preconditions of `vp8_parse_proba`.
+        unsafe { vp8_parse_proba(&mut br, dec.0) };
+        // SAFETY: `dec.0` is valid and no live mutable reference aliases `use_skip_proba`.
+        expect_true!(unsafe { *(&raw const (*dec.0).use_skip_proba) });
+        // SAFETY: `dec.0` is valid and no live mutable reference aliases `skip_p`.
+        expect_eq!(unsafe { *(&raw const (*dec.0).skip_p) }, 255);
+        Ok(())
+    }
+
+    // Regression test specifically for Miri under Stacked Borrows: normal builds (and Tree
+    // Borrows) pass even on the pre-fix code because stored addresses match, whereas Stacked
+    // Borrows catches `&mut *dec` reborrows invalidating `bands_ptr` provenance.
+    #[allow(unsafe_code)]
+    #[gtest]
+    fn test_vp8_parse_proba_pointers_remain_valid_after_vp8_init_frame() -> Result<()> {
+        let dec = create_initialized_decoder(1, 1)?;
+        // SAFETY: `VP8BitReader` is `#[repr(C)]` and zeroed storage is valid before init.
+        let mut br: VP8BitReader = unsafe { std::mem::zeroed() };
+        let data = [0x00u8; 1024];
+        // SAFETY: `br` and `data` are valid and live for this initialization.
+        verify_eq!(unsafe { vp8_init_bit_reader(&mut br, data.as_ptr(), data.len()) }, 1)?;
+        // SAFETY: `br` and `dec.0` satisfy all preconditions of `vp8_parse_proba`.
+        unsafe { vp8_parse_proba(&mut br, dec.0) };
+
+        // Mimic `vp8_get_headers` -> `vp8_init_frame`, which creates `&mut *dec` over `VP8Decoder`.
+        // SAFETY: `VP8Io` is `#[repr(C)]` and zeroed storage is valid for `vp8_init_io_internal`.
+        let mut io: VP8Io = unsafe { std::mem::zeroed() };
+        // SAFETY: `io` points to a valid `VP8Io` struct.
+        verify_eq!(unsafe { vp8_init_io_internal(&mut io, WEBP_DECODER_ABI_VERSION) }, 1)?;
+        // SAFETY: `dec.0` and `io` point to valid initialized structs.
+        verify_eq!(unsafe { vp8_init_frame(dec.0, &mut io) }, 1)?;
+
+        for (t, default_bands) in COEFFS_PROBA0.iter().enumerate() {
+            for (b, &band_idx) in BANDS.iter().enumerate() {
+                // SAFETY: `dec.0` is valid, `t < NUM_TYPES`, `b < 17`, and `bands_ptr[t][b]`
+                // retains raw provenance from `dec.0` across `vp8_init_frame`.
+                let band_ptr = unsafe { *(&raw const (*dec.0).proba.bands_ptr[t][b]) };
+                // SAFETY: `band_ptr` points to `(*dec.0).proba.bands[t][band_idx]` with valid
+                // raw provenance.
+                let probas = unsafe { (*band_ptr).probas };
+                expect_eq!(probas, default_bands[band_idx as usize]);
+            }
+        }
+        Ok(())
     }
 }

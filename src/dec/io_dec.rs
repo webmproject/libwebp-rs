@@ -33,9 +33,17 @@ use std::{mem, ptr};
 //------------------------------------------------------------------------------
 // Main YUV<->RGB conversion functions
 
-unsafe fn emit_yuv(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
+/// Copies unscaled Y, U, and V macroblock band planes into `p.output`.
+///
+/// # Safety
+///
+/// `io.y`, `io.u`, and `io.v` must be valid for reads of `io.mb_w` x `io.mb_h`
+/// (and chroma `(io.mb_w + 1) / 2` x `(io.mb_h + 1) / 2`) using `io.y_stride`
+/// and `io.uv_stride`. `p.output` must point to an initialized, aligned
+/// `WebPDecBuffer` with the `yuva` union variant active whose `y`, `u`, and `v`
+/// buffers are writable for the destination rows at `io.mb_y` and disjoint from
+/// the input planes, with no concurrent aliasing accesses.
+unsafe fn emit_yuv(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     let output: &mut WebPDecBuffer = unsafe { &mut *p.output };
     let buf: &WebPYUVABuffer = unsafe { &output.u.yuva };
     let y_dst =
@@ -56,9 +64,16 @@ unsafe fn emit_yuv(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
 }
 
 /// Point-sampling U/V sampler.
-unsafe fn emit_sampled_rgb(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
+///
+/// # Safety
+///
+/// `io.y`, `io.u`, and `io.v` must be valid for reads of the `io.mb_w` x
+/// `io.mb_h` band at `io.y_stride` and `io.uv_stride`. `p.output` must point to
+/// an initialized, aligned `WebPDecBuffer` with the `rgba` union variant active
+/// whose `rgba` buffer is writable starting at row `io.mb_y` and disjoint from
+/// the input planes. `WebPSamplers[output.colorspace as usize]` must be
+/// initialized and free of concurrent mutation.
+unsafe fn emit_sampled_rgb(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     let output: &WebPDecBuffer = unsafe { &*p.output };
     let buf: &WebPRGBABuffer = unsafe { &output.u.rgba };
     let dst = unsafe { buf.rgba.offset((io.mb_y as ptrdiff_t * buf.stride as ptrdiff_t) as isize) };
@@ -82,10 +97,21 @@ unsafe fn emit_sampled_rgb(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
 //------------------------------------------------------------------------------
 // Fancy upsampling
 
+/// Fancy-upsampling YUV-to-RGB emitter for one macroblock band.
+///
+/// # Safety
+///
+/// `io.y`, `io.u`, and `io.v` must be valid for reads of the `io.mb_w` x
+/// `io.mb_h` band (with consistent `io.crop_top` / `io.crop_bottom`). `p.output`
+/// must point to an initialized, aligned `WebPDecBuffer` with the `rgba` union
+/// variant active and writable rows covering the emitted band (including row
+/// `io.mb_y - 1` when `io.mb_y > 0`). `p.tmp_y`, `p.tmp_u`, and `p.tmp_v` must
+/// be writable (and initialized from the prior band when `io.mb_y > 0`) for
+/// `io.mb_w`, `(io.mb_w + 1) / 2`, and `(io.mb_w + 1) / 2` bytes, disjoint from
+/// input and output planes. `WebPUpsamplers[(*p.output).colorspace as usize]`
+/// must be set and not concurrently mutated.
 #[cfg(feature = "fancy_upsampling")]
-unsafe fn emit_fancy_rgb(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
+unsafe fn emit_fancy_rgb(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     let mut num_lines_out = io.mb_h; // a priori guess
     let buf: &WebPRGBABuffer = unsafe { &(*p.output).u.rgba };
     let mut dst =
@@ -210,13 +236,22 @@ fn fill_alpha_plane(mut dst: *mut u8, w: c_int, h: c_int, stride: c_int) {
     }
 }
 
+/// Copies or opaque-fills the unscaled YUVA alpha plane for one band.
+///
+/// # Safety
+///
+/// `p.output` must point to an initialized, aligned `WebPDecBuffer` with the
+/// `yuva` union variant active. If `io.a` is non-null, it must be valid for
+/// reads of `io.mb_h` rows of `io.mb_w` bytes at stride `io.width`, and `buf.a`
+/// must be writable for the matching destination rows starting at `io.mb_y`
+/// without overlapping `io.a`. If `io.a` is null and `buf.a` is non-null,
+/// `buf.a` must be writable for those rows. No concurrent aliasing accesses may
+/// occur during the call.
 unsafe fn emit_alpha_yuv(
-    io: *const VP8Io,
-    p: *mut WebPDecParams,
+    io: &VP8Io,
+    p: &mut WebPDecParams,
     expected_num_lines_out: c_int,
 ) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
     let mut alpha = io.a;
     let buf: &WebPYUVABuffer = unsafe { &(*p.output).u.yuva };
     let mb_w = io.mb_w;
@@ -268,13 +303,23 @@ fn get_alpha_source_row(io: &VP8Io, alpha: &mut *const u8, num_rows: &mut c_int)
     start_y
 }
 
+/// Writes unscaled alpha samples into an 8-bit-per-channel RGB/RGBA buffer.
+///
+/// # Safety
+///
+/// When `io.a` is non-null, `io.a` must be valid for reads covering the source
+/// rows selected by `get_alpha_source_row` (including one preceding row of
+/// stride `io.width` when `io.fancy_upsampling != 0 && io.mb_y > 0`), `p.output`
+/// must point to an initialized, aligned `WebPDecBuffer` with the `rgba` union
+/// variant active whose destination rows are valid for writes (and initialized
+/// reads when premultiplying) and disjoint from `io.a`, and `WebPDispatchAlpha`
+/// (plus `WebPApplyAlphaMultiply` for premultiplied modes) must be set and free
+/// of concurrent mutation.
 unsafe fn emit_alpha_rgb(
-    io: *const VP8Io,
-    p: *mut WebPDecParams,
+    io: &VP8Io,
+    p: &mut WebPDecParams,
     expected_num_lines_out: c_int,
 ) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
     let mut alpha = io.a;
     if !alpha.is_null() {
         let mb_w = io.mb_w;
@@ -309,13 +354,22 @@ unsafe fn emit_alpha_rgb(
     0
 }
 
+/// Writes unscaled 4-bit alpha samples into an RGBA4444 destination buffer.
+///
+/// # Safety
+///
+/// When `io.a` is non-null, `io.a` must be valid for reads covering the source
+/// rows selected by `get_alpha_source_row` (including one preceding row of
+/// stride `io.width` when `io.fancy_upsampling != 0 && io.mb_y > 0`), `p.output`
+/// must point to an initialized, aligned `WebPDecBuffer` with the `rgba` union
+/// variant active whose destination rows are initialized and valid for reads and
+/// writes without overlapping `io.a`, and `WebPApplyAlphaMultiply4444` (for
+/// premultiplied modes) must be set and free of concurrent mutation.
 unsafe fn emit_alpha_rgba4444(
-    io: *const VP8Io,
-    p: *mut WebPDecParams,
+    io: &VP8Io,
+    p: &mut WebPDecParams,
     expected_num_lines_out: c_int,
 ) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
     let mut alpha = io.a;
     if !alpha.is_null() {
         let mb_w = io.mb_w;
@@ -387,10 +441,20 @@ fn rescale(
     num_lines_out
 }
 
+/// Rescales and emits Y, U, and V macroblock band planes into `p.output`.
+///
+/// # Safety
+///
+/// `io.y`, `io.u`, and `io.v` (plus `io.a` when non-null in alpha modes) must
+/// be valid for reads of the current band (`io.y` must also be exclusively
+/// writable when `p.output` has an alpha colorspace and `io.a` is non-null).
+/// `p.output` must point to an initialized, aligned `WebPDecBuffer` with the
+/// `yuva` union variant active whose destination planes are writable for the
+/// exported rows. `p.scaler_y`, `p.scaler_u`, and `p.scaler_v` must point to
+/// distinct, initialized, aligned `WebPRescaler` instances disjoint from input
+/// and output planes, with `WebPMultRows` initialized when premultiplying luma.
 #[cfg(not(feature = "webp_reduce_size"))]
-unsafe fn emit_rescaled_yuv(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
+unsafe fn emit_rescaled_yuv(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     let buf: &WebPYUVABuffer = unsafe { &(*p.output).u.yuva };
     let mb_h = io.mb_h;
     let uv_mb_h = (mb_h + 1) >> 1;
@@ -409,14 +473,25 @@ unsafe fn emit_rescaled_yuv(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
     num_lines_out
 }
 
+/// Rescales or opaque-fills the YUVA alpha plane and unmultiplies exported luma.
+///
+/// # Safety
+///
+/// `p.output` must point to an initialized, aligned `WebPDecBuffer` with the
+/// `yuva` union variant active. If `io.a` is non-null, it must be valid for
+/// reads of `io.mb_h` rows at stride `io.width`, `p.scaler_a` must point to an
+/// initialized, aligned, exclusively accessible `WebPRescaler` disjoint from
+/// `io.a` and output planes, `buf.a` and `buf.y` must be valid for the exported
+/// rows starting at `p.last_y` (`buf.y` readable/writable for unmultiplication),
+/// and `WebPMultRows` must be initialized. If `io.a` is null and `buf.a` is
+/// non-null, `buf.a` must be writable for `expected_num_lines_out` rows at
+/// `p.last_y`.
 #[cfg(not(feature = "webp_reduce_size"))]
 unsafe fn emit_rescaled_alpha_yuv(
-    io: *const VP8Io,
-    p: *mut WebPDecParams,
+    io: &VP8Io,
+    p: &mut WebPDecParams,
     expected_num_lines_out: c_int,
 ) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
     let buf: &WebPYUVABuffer = unsafe { &(*p.output).u.yuva };
     let dst_a =
         unsafe { buf.a.offset((p.last_y as ptrdiff_t * buf.a_stride as ptrdiff_t) as isize) };
@@ -601,10 +676,20 @@ fn export_rgb(p: &mut WebPDecParams, y_pos: c_int) -> c_int {
     num_lines_out
 }
 
+/// Rescales YUV planes into scratch rows and converts exported rows to RGB.
+///
+/// # Safety
+///
+/// `io.y`, `io.u`, and `io.v` must be valid for reads of the current band using
+/// `io.y_stride` and `io.uv_stride`. `p.output` must point to an initialized,
+/// aligned `WebPDecBuffer` with the `rgba` union variant active whose buffer is
+/// writable starting at row `p.last_y`. `p.scaler_y`, `p.scaler_u`, and
+/// `p.scaler_v` must point to distinct, initialized, aligned `WebPRescaler`
+/// instances with disjoint scratch destinations, and
+/// `WebPYUV444Converters[(*p.output).colorspace as usize]` must be set and free
+/// of concurrent mutation.
 #[cfg(not(feature = "webp_reduce_size"))]
-unsafe fn emit_rescaled_rgb(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
+unsafe fn emit_rescaled_rgb(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
     let mb_h = io.mb_h;
     let uv_mb_h = (mb_h + 1) >> 1;
     let mut j = 0;
@@ -645,9 +730,20 @@ unsafe fn emit_rescaled_rgb(io: *const VP8Io, p: *mut WebPDecParams) -> c_int {
     num_lines_out
 }
 
+/// Exports up to `max_lines_out` rescaled 8-bit alpha rows starting at `y_pos`.
+///
+/// # Safety
+///
+/// `p.output` must point to an initialized, aligned `WebPDecBuffer` with the
+/// `rgba` union variant active whose buffer is writable (and initialized when
+/// premultiplying) for up to `max_lines_out` rows of width
+/// `(*p.scaler_a).dst_width` starting at `y_pos`. `p.scaler_a` must point to an
+/// initialized, aligned, exclusively accessible `WebPRescaler` disjoint from
+/// `p.output` and its destination buffer. `WebPDispatchAlpha` (and
+/// `WebPApplyAlphaMultiply` for premultiplied modes) must be set and free of
+/// concurrent mutation.
 #[cfg(not(feature = "webp_reduce_size"))]
-unsafe fn export_alpha(p: *mut WebPDecParams, y_pos: c_int, max_lines_out: c_int) -> c_int {
-    let p = unsafe { &mut *p };
+unsafe fn export_alpha(p: &mut WebPDecParams, y_pos: c_int, max_lines_out: c_int) -> c_int {
     let buf: &WebPRGBABuffer = unsafe { &(*p.output).u.rgba };
     let base_rgba =
         unsafe { buf.rgba.offset((y_pos as ptrdiff_t * buf.stride as ptrdiff_t) as isize) };
@@ -689,13 +785,23 @@ unsafe fn export_alpha(p: *mut WebPDecParams, y_pos: c_int, max_lines_out: c_int
     num_lines_out
 }
 
+/// Exports up to `max_lines_out` rescaled 4-bit alpha rows into RGBA4444.
+///
+/// # Safety
+///
+/// `p.output` must point to an initialized, aligned `WebPDecBuffer` with the
+/// `rgba` union variant active whose buffer is initialized and valid for reads
+/// and writes of up to `max_lines_out` rows of width `(*p.scaler_a).dst_width`
+/// starting at `y_pos`. `p.scaler_a` must point to an initialized, aligned,
+/// exclusively accessible `WebPRescaler` disjoint from `p.output` and its
+/// destination buffer. `WebPApplyAlphaMultiply4444` (for premultiplied modes)
+/// must be set and free of concurrent mutation.
 #[cfg(not(feature = "webp_reduce_size"))]
 unsafe fn export_alpha_rgba4444(
-    p: *mut WebPDecParams,
+    p: &mut WebPDecParams,
     y_pos: c_int,
     max_lines_out: c_int,
 ) -> c_int {
-    let p = unsafe { &mut *p };
     let buf: &WebPRGBABuffer = unsafe { &(*p.output).u.rgba };
     let base_rgba =
         unsafe { buf.rgba.offset((y_pos as ptrdiff_t * buf.stride as ptrdiff_t) as isize) };
@@ -738,36 +844,65 @@ unsafe fn export_alpha_rgba4444(
     num_lines_out
 }
 
+/// Imports alpha rows into `p.scaler_a` and emits them via `p.emit_alpha_row`.
+///
+/// # Safety
+///
+/// When `io.a` is non-null:
+/// - If `io.mb_h > 0`, `0 <= io.mb_w <= io.width`, `io.mb_h * io.width <= isize::MAX`,
+///   and `io.a` must point within a single allocated object valid for reads of
+///   `io.mb_h * io.width` initialized bytes (i.e. `io.mb_h` rows at stride
+///   `io.width`) with no concurrent mutation for the duration of the call.
+/// - `p.scaler_a` must point to an aligned, initialized, exclusively accessible
+///   `WebPRescaler` configured via `webp_rescaler_init` for `io.mb_w`-wide
+///   single-channel alpha input (with valid internal work buffers and `y_sub > 0`),
+///   disjoint from `io.a` and `p.output`.
+/// - Required rescaler and alpha-processing DSP dispatch pointers must be
+///   initialized and not concurrently mutated during the call.
+/// - `p.emit_alpha_row` must be `Some`, and the selected `OutputRowFunc` contract
+///   must hold for rows in `p.last_y..p.last_y + expected_num_out_lines`.
 #[cfg(not(feature = "webp_reduce_size"))]
 unsafe fn emit_rescaled_alpha_rgb(
-    io: *const VP8Io,
-    p: *mut WebPDecParams,
+    io: &VP8Io,
+    p: &mut WebPDecParams,
     expected_num_out_lines: c_int,
 ) -> c_int {
-    let io = unsafe { &*io };
-    let p = unsafe { &mut *p };
     if !io.a.is_null() {
-        let scaler = unsafe { &mut *p.scaler_a };
         let mut lines_left = expected_num_out_lines;
         let y_end = p.last_y + lines_left;
         let mut j = 0;
-        debug_assert!(scaler.src_y == io.mb_y);
+        // SAFETY: `p.scaler_a` is readable and initialized per `# Safety`.
+        debug_assert!(unsafe { (*p.scaler_a).src_y } == io.mb_y);
         while j < io.mb_h {
+            // SAFETY:
+            // - `io.a` is non-null and `0 <= j < io.mb_h` (`j` starts at 0 and
+            //   `WebPRescalerImport` returns an imported line count in
+            //   `0..=(io.mb_h - j)`). Per `# Safety`, `io.a` covers a single
+            //   allocated object of `io.mb_h * io.width <= isize::MAX` readable
+            //   initialized bytes with `0 <= io.mb_w <= io.width` and no concurrent
+            //   mutation, so `(j as ptrdiff_t) * (io.width as isize)` fits in
+            //   `0..=(io.mb_h * io.width - io.width)`, `io.a.offset(...)` stays in
+            //   bounds with `io.mb_h - j` readable rows at stride `io.width` (and
+            //   the final pointer increment reaches at most one-past-the-end).
+            // - Per `# Safety`, `p.scaler_a` is non-null, aligned, initialized for
+            //   `io.mb_w`-wide single-channel alpha input with valid work buffers
+            //   and `y_sub > 0`, disjoint from `io.a` and `p.output`, and valid for
+            //   exclusive mutable access (no Rust reference aliases `*p.scaler_a`).
+            // - Required rescaler DSP dispatch pointers are initialized and not
+            //   concurrently mutated per `# Safety`.
             j += unsafe {
                 WebPRescalerImport(
-                    scaler,
+                    p.scaler_a,
                     io.mb_h - j,
                     io.a.offset((j as ptrdiff_t) * (io.width as isize)),
                     io.width,
                 )
             };
-            lines_left -= unsafe {
-                p.emit_alpha_row.expect("p.emit_alpha_row is not set")(
-                    p,
-                    y_end - lines_left,
-                    lines_left,
-                )
-            };
+            let emit_alpha_row = p.emit_alpha_row.expect("p.emit_alpha_row is not set");
+            // SAFETY: No `&mut WebPRescaler` borrow of `p.scaler_a` spans this call;
+            // caller preconditions discharge `emit_alpha_row`'s contract for the
+            // remaining slice starting at `y_end - lines_left` of at most `lines_left` rows.
+            lines_left -= unsafe { emit_alpha_row(p, y_end - lines_left, lines_left) };
         }
         debug_assert!(lines_left == 0);
     }
@@ -908,7 +1043,7 @@ fn init_rgb_rescaler(io: &VP8Io, p: &mut WebPDecParams) -> c_int {
 // Default custom functions
 
 #[must_use]
-unsafe fn custom_setup(io: *mut VP8Io) -> c_int {
+unsafe extern "C" fn custom_setup(io: *mut VP8Io) -> c_int {
     let p = unsafe { &mut *((*io).opaque as *mut WebPDecParams) };
     let colorspace = unsafe { (*p.output).colorspace };
     let is_rgb = webp_is_rgb_mode(colorspace);
@@ -996,19 +1131,37 @@ unsafe fn custom_setup(io: *mut VP8Io) -> c_int {
 
 //------------------------------------------------------------------------------
 
+/// Default `VP8Io::put` hook dispatching into `p.emit` and optional `p.emit_alpha`.
+///
+/// # Safety
+///
+/// `io` must be non-null, aligned, and valid for reads of an initialized `VP8Io`
+/// without concurrent mutation of the struct for this call. `(*io).opaque` must
+/// be a non-null, aligned pointer to an initialized `WebPDecParams` configured by
+/// `custom_setup`, disjoint from `*io` and exclusively accessible for this call.
+/// When `(*io).mb_w > 0 && (*io).mb_h > 0`, `p.emit` must be `Some` and the
+/// `# Safety` preconditions of `OutputFunc` (and `OutputAlphaFunc` when
+/// `p.emit_alpha` is `Some`) must hold for the band described by `*io`.
 #[must_use]
-unsafe fn custom_put(io: *const VP8Io) -> c_int {
-    let p = unsafe { &mut *((*io).opaque as *mut WebPDecParams) };
-    let mb_w = unsafe { (*io).mb_w };
-    let mb_h = unsafe { (*io).mb_h };
-    debug_assert!((unsafe { (*io).mb_y } & 1) == 0);
+unsafe extern "C" fn custom_put(io: *const VP8Io) -> c_int {
+    // SAFETY: `io` is non-null, aligned, initialized, and readable for this call per `# Safety`.
+    let io = unsafe { &*io };
+    // SAFETY: `io.opaque` points to an initialized, aligned, exclusively accessible
+    // `WebPDecParams` disjoint from `*io` per `# Safety`.
+    let p = unsafe { &mut *(io.opaque as *mut WebPDecParams) };
+    let mb_w = io.mb_w;
+    let mb_h = io.mb_h;
+    debug_assert!((io.mb_y & 1) == 0);
 
     if mb_w <= 0 || mb_h <= 0 {
         return 0;
     }
-    let num_lines_out = unsafe { p.emit.expect("p.emit is not set")(io, p) };
-    if p.emit_alpha.is_some() {
-        unsafe { p.emit_alpha.expect("p.emit_alpha is not set")(io, p, num_lines_out) };
+    let emit = p.emit.expect("p.emit is not set");
+    // SAFETY: `mb_w > 0 && mb_h > 0`; `OutputFunc` preconditions hold per `# Safety`.
+    let num_lines_out = unsafe { emit(io, p) };
+    if let Some(emit_alpha) = p.emit_alpha {
+        // SAFETY: `mb_w > 0 && mb_h > 0`; `OutputAlphaFunc` preconditions hold per `# Safety`.
+        unsafe { emit_alpha(io, p, num_lines_out) };
     }
     p.last_y += num_lines_out;
     1
@@ -1016,7 +1169,7 @@ unsafe fn custom_put(io: *const VP8Io) -> c_int {
 
 //------------------------------------------------------------------------------
 
-unsafe fn custom_teardown(io: *const VP8Io) {
+unsafe extern "C" fn custom_teardown(io: *const VP8Io) {
     let p = unsafe { &mut *((*io).opaque as *mut WebPDecParams) };
     WebPSafeFree(p.memory as *mut c_void);
     p.memory = ptr::null_mut();
@@ -1052,12 +1205,9 @@ mod tests {
 
     #[gtest]
     fn test_web_p_init_custom_io_initializes_io_hooks() {
-        let mut io = mem::MaybeUninit::<VP8Io>::uninit();
+        let mut io = VP8Io::default();
         // vp8_init_io returns 1 on success.
-        // SAFETY: `io.as_mut_ptr()` is valid for writes of `size_of::<VP8Io>()`
-        // bytes; `vp8_init_io` zero-fills it without reading.
-        expect_eq!(unsafe { vp8_init_io(io.as_mut_ptr()) }, 1);
-        let mut io = unsafe { io.assume_init() };
+        expect_eq!(vp8_init_io(&mut io), 1);
 
         let mut params = mem::MaybeUninit::<WebPDecParams>::uninit();
         unsafe { webp_reset_dec_params(params.as_mut_ptr()) };

@@ -321,6 +321,14 @@ pub fn check_size_arguments_overflow(nmemb: u64, size: size_t) -> bool {
 /// somewhere (like: malloc(num_pixels * sizeof(*something))). That's why this
 /// safe malloc() borrows the signature from calloc(), pointing at the dangerous
 /// underlying multiply involved.
+///
+/// # Safety-usable invariant
+///
+/// Any non-null pointer returned by `WebPSafeMalloc(nmemb, size)` points to an
+/// exclusively owned, live, writable allocation of `nmemb * size` bytes (with
+/// `nmemb > 0`, `size > 0`, and `nmemb * size <= isize::MAX` without overflow),
+/// aligned to at least `align_of::<u64>()`, `align_of::<f64>()`, and
+/// `align_of::<*const ()>()`.
 #[must_use]
 pub fn WebPSafeMalloc(nmemb: u64, size: size_t) -> *mut c_void {
     webp_safe_malloc(nmemb, size)
@@ -403,6 +411,13 @@ pub fn WebPSafeCalloc(nmemb: u64, size: size_t) -> *mut c_void {
     webp_safe_calloc(nmemb, size)
 }
 
+/// # Safety-usable invariant
+///
+/// Any non-null pointer returned by `webp_safe_calloc(nmemb, size)` points to an
+/// exclusively owned, live, zero-initialized, writable allocation of
+/// `nmemb * size` bytes (with `nmemb > 0`, `size > 0`, and
+/// `nmemb * size <= isize::MAX` without overflow), aligned to at least
+/// `align_of::<u64>()`, `align_of::<f64>()`, and `align_of::<*const ()>()`.
 #[must_use]
 pub fn webp_safe_calloc(nmemb: u64, size: size_t) -> *mut c_void {
     increment(&raw mut NUM_CALLOC_CALLS);

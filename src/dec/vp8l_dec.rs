@@ -31,7 +31,7 @@ use crate::utils::{
     HUFFMAN_PACKED_BITS, HUFFMAN_PACKED_TABLE_SIZE, HUFFMAN_TABLE_BITS, HUFFMAN_TABLE_MASK,
     LENGTHS_TABLE_BITS, LENGTHS_TABLE_MASK, VP8L_LBITS, WEBP_ALIGN_CST,
 };
-use crate::utils::{WebPSafeCalloc, WebPSafeFree, WebPSafeMalloc};
+use crate::utils::{WebPSafeFree, WebPSafeMalloc};
 use crate::webp::decode::{
     webp_is_alpha_mode, webp_is_premultiplied_mode, webp_is_rgb_mode, VP8StatusCode, WebPDecBuffer,
     WebPYUVABuffer, WebpCspMode,
@@ -2634,21 +2634,67 @@ fn clear_metadata(hdr: &mut VP8LMetadata) {
 // -----------------------------------------------------------------------------
 // VP8LDecoder
 
-/// Allocates and initialize a new lossless decoder instance.
+/// Allocates and initializes a new lossless decoder instance, or returns null
+/// on allocation failure. Callers should release any non-null return value via
+/// `VP8LDelete` when finished to avoid leaking memory.
+///
+/// # Safety
+///
+/// The caller must ensure all of the following during this call (while
+/// `VP8LDspInit` runs):
+/// - No other thread concurrently writes to `static mut VP8GetCPUInfo`
+///   (`VP8LDspInit` reads it non-atomically).
+/// - Whenever `VP8LDspInit` has not yet completed for the current
+///   `VP8GetCPUInfo`, no other thread concurrently reads or writes the lossless
+///   DSP `static mut` function-pointer tables initialized by `VP8LDspInit`
+///   (such as `VP8LPredictors`, `VP8LPredictorsAdd`,
+///   `VP8LTransformColorInverse`, and related lossless DSP tables) unless
+///   synchronized with `VP8LDspInit`'s internal mutex; that mutex serializes
+///   `VP8LDspInit` calls against one another, not against unsynchronized table
+///   reads or writes.
+///
+/// If the returned pointer is non-null, it is exclusively owned, properly
+/// aligned, and points to an initialized `VP8LDecoder` valid for reads and
+/// writes.
+// SAFETY: `prefix!(VP8LNew)` yields the unique C-ABI symbol `VP8LNew` (or
+// `R_VP8LNew` under `capi_prefix`) matching `src/dec/vp8li_dec.h`.
 #[unsafe(export_name = prefix!(VP8LNew))]
 pub unsafe extern "C" fn VP8LNew() -> *mut VP8LDecoder {
-    unsafe {
-        let dec = WebPSafeCalloc(1, size_of::<VP8LDecoder>()) as *mut VP8LDecoder;
-        if dec.is_null() {
-            return ptr::null_mut();
-        }
-        (*dec).status = VP8StatusCode::Vp8StatusOk;
-        (*dec).state = VP8LDecodeState::ReadDim;
-
-        VP8LDspInit(); // Init critical function pointers.
-
-        dec
+    const {
+        assert!(size_of::<VP8LDecoder>() > 0);
+        assert!(align_of::<VP8LDecoder>() <= align_of::<u64>());
     }
+    let dec = WebPSafeMalloc(1, size_of::<VP8LDecoder>()) as *mut VP8LDecoder;
+    if dec.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY:
+    // - `dec` was checked non-null above.
+    // - By `WebPSafeMalloc`'s `# Safety-usable invariant`, `dec` points to an
+    //   exclusively owned, live, writable allocation of
+    //   `1 * size_of::<VP8LDecoder>()` bytes (confirmed non-zero by the `const`
+    //   assertion above) aligned to at least `align_of::<u64>()`, which
+    //   satisfies `align_of::<VP8LDecoder>()` per the `const` assertion above.
+    // - Postcondition: `*dec` is initialized to a valid `VP8LDecoder`.
+    unsafe {
+        ptr::write(dec, VP8LDecoder { state: VP8LDecodeState::ReadDim, ..VP8LDecoder::default() });
+    }
+
+    // SAFETY:
+    // - `VP8LDspInit` reads `static mut VP8GetCPUInfo` and writes the lossless
+    //   DSP `static mut` function-pointer tables under `LAST_CPU_INFO_USED`'s
+    //   mutex only when `VP8GetCPUInfo` differs from the last completed init.
+    // - The caller's `# Safety` contract guarantees no concurrent writes to
+    //   `VP8GetCPUInfo` and no concurrent unsynchronized reads or writes of the
+    //   lossless DSP function-pointer tables when `VP8LDspInit` has not yet
+    //   completed for the current `VP8GetCPUInfo`.
+    // - Postcondition: The lossless DSP function-pointer tables are initialized
+    //   for the current `VP8GetCPUInfo`.
+    unsafe {
+        VP8LDspInit(); // Init critical function pointers.
+    }
+
+    dec
 }
 
 /// Frees dec.pixels along with the sub-slice pointers derived from it, to

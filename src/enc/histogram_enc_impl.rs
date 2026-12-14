@@ -311,9 +311,7 @@ unsafe fn histogram_add_single_pix_or_copy(
             *histo.literal.offset(literal_ix as isize) += 1;
         }
     } else {
-        let mut code: c_int = 0;
-        let mut extra_bits: c_int = 0;
-        vp8l_prefix_encode_bits(pix_or_copy_length(v) as c_int, &mut code, &mut extra_bits);
+        let code = vp8l_prefix_encode_bits(pix_or_copy_length(v) as c_int).code;
         // SAFETY: By `# Safety`, `0 <= code < NUM_LENGTH_CODES`, so
         // `NUM_LITERAL_CODES + code < vp8l_histogram_num_codes(histo.palette_code_bits)`, and
         // `histo.literal` is non-null, aligned for `u32`, initialized, and exclusively accessible
@@ -334,7 +332,7 @@ unsafe fn histogram_add_single_pix_or_copy(
                 }
             }
         };
-        vp8l_prefix_encode_bits(dist, &mut code, &mut extra_bits);
+        let code = vp8l_prefix_encode_bits(dist).code;
         histo.distance[code as usize] += 1;
     }
 }
@@ -378,7 +376,12 @@ pub unsafe fn vp8l_histogram_store_refs(
                 distance_modifier_arg0,
             );
         }
-        vp8l_refs_cursor_next(&mut c);
+        // SAFETY: `c` was returned by `vp8l_refs_cursor_init(refs)` on valid `refs` (per
+        // `# Safety`) and is disjoint from the referenced blocks. Every block linked into a
+        // `VP8LBackwardRefs` list has `size >= 1` (`vp8l_refs_cursor_init` and
+        // `vp8l_refs_cursor_next_block` set `cur_pos = start`, `last_pos = start + size`), so
+        // `vp8l_refs_cursor_ok(&c)` ensures `c.cur_pos` is strictly before `c.last_pos`.
+        unsafe { vp8l_refs_cursor_next(&mut c) };
     }
 }
 
@@ -988,7 +991,12 @@ unsafe fn histogram_build(
             x -= xsize;
             y += 1;
         }
-        vp8l_refs_cursor_next(&mut c);
+        // SAFETY: `c` was returned by `vp8l_refs_cursor_init(backward_refs)` on valid
+        // `backward_refs` (per `# Safety`) and is disjoint from the referenced blocks. Every block
+        // linked into a `VP8LBackwardRefs` list has `size >= 1` (`vp8l_refs_cursor_init` and
+        // `vp8l_refs_cursor_next_block` set `cur_pos = start`, `last_pos = start + size`), so
+        // `vp8l_refs_cursor_ok(&c)` ensures `c.cur_pos` is strictly before `c.last_pos`.
+        unsafe { vp8l_refs_cursor_next(&mut c) };
     }
 }
 

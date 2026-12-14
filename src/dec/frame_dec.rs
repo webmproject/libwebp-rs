@@ -15,9 +15,8 @@ use crate::dec::{
 };
 use crate::dsp::{vp8_dec_dsp, VP8DspInit, Vp8DecDsp, BPS, VP8_DITHER_AMP_BITS};
 use crate::utils::{
-    check_size_overflow, vp8_init_random, vp8_random_bits2, webp_align, VP8Random,
-    WebPGetWorkerInterface, WebPSafeFree, WebPSafeMalloc, WebPWorkerStatus, VP8_RANDOM_DITHER_FIX,
-    WEBP_ALIGN_CST,
+    check_size_overflow, webp_align, VP8Random, WebPGetWorkerInterface, WebPSafeFree,
+    WebPSafeMalloc, WebPWorkerStatus, VP8_RANDOM_DITHER_FIX, WEBP_ALIGN_CST,
 };
 use crate::webp::decode::{VP8StatusCode, WebPDecoderOptions};
 use crate::webp::format_constants::{ALPHA_HEADER_LEN, ALPHA_PREPROCESSED_LEVELS};
@@ -157,13 +156,37 @@ unsafe fn do_uv_transform(dsp: &Vp8DecDsp, bits: u32, src: *const i16, dst: *mut
     }
 }
 
-fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
+/// Reconstructs one macroblock row into the worker's cache window.
+///
+/// # Safety
+///
+/// - `dec` must be non-null, aligned, and point to a live `VP8Decoder` whose geometry and buffer
+///   fields (`yuv_b`, `yuv_t`, `mb_w`, `mb_h`, `cache_y_stride`, `cache_uv_stride`, `cache_y`,
+///   `cache_u`, `cache_v`) are initialized, remain immutable during row reconstruction, and refer
+///   to valid allocations sized for `mb_w`, `mb_h`, and `ctx.id`.
+/// - `ctx` must reference this row's `VP8ThreadContext` with `ctx.mb_data` and the cache slice
+///   for `ctx.id` exclusively accessible to the calling thread.
+unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
     let dsp = vp8_dec_dsp();
     let mb_y = ctx.mb_y;
     let cache_id = ctx.id;
-    let y_dst = unsafe { dec.yuv_b.offset(Y_OFF as isize) };
-    let u_dst = unsafe { dec.yuv_b.offset(U_OFF as isize) };
-    let v_dst = unsafe { dec.yuv_b.offset(V_OFF as isize) };
+    // SAFETY: `dec` is valid per `# Safety` and these fields are immutable during row decoding.
+    let (yuv_b, mb_w, mb_h, yuv_t, cache_y_stride, cache_uv_stride, cache_y, cache_u, cache_v) = unsafe {
+        (
+            (*dec).yuv_b,
+            (*dec).mb_w,
+            (*dec).mb_h,
+            (*dec).yuv_t,
+            (*dec).cache_y_stride,
+            (*dec).cache_uv_stride,
+            (*dec).cache_y,
+            (*dec).cache_u,
+            (*dec).cache_v,
+        )
+    };
+    let y_dst = unsafe { yuv_b.offset(Y_OFF as isize) };
+    let u_dst = unsafe { yuv_b.offset(U_OFF as isize) };
+    let v_dst = unsafe { yuv_b.offset(V_OFF as isize) };
 
     // Initialize left-most block.
     for j in 0..16 {
@@ -196,7 +219,7 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
     }
 
     // Reconstruct one row.
-    for mb_x in 0..dec.mb_w {
+    for mb_x in 0..mb_w {
         let block = unsafe { &*ctx.mb_data.add(mb_x as usize) };
 
         // Rotate in the left samples from previously decoded block. We move four
@@ -224,7 +247,7 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
 
         {
             // bring top samples into the cache
-            let top_yuv = unsafe { dec.yuv_t.add(mb_x as usize) };
+            let top_yuv = unsafe { yuv_t.add(mb_x as usize) };
             let coeffs = block.coeffs.as_ptr();
             let mut bits = block.non_zero_y;
 
@@ -255,7 +278,7 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
 
                 if mb_y > 0 {
                     unsafe {
-                        if mb_x >= dec.mb_w - 1 {
+                        if mb_x >= mb_w - 1 {
                             // on rightmost border
                             memset(
                                 top_right as *mut c_void,
@@ -336,7 +359,7 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
             }
 
             // stash away top samples for next block
-            if mb_y < dec.mb_h - 1 {
+            if mb_y < mb_h - 1 {
                 unsafe {
                     memcpy(
                         (*top_yuv).y.as_mut_ptr() as *mut c_void,
@@ -357,27 +380,27 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
             }
         }
         // Transfer reconstructed samples from yuv_b cache to final destination.
-        let y_offset = cache_id * 16 * dec.cache_y_stride;
-        let uv_offset = cache_id * 8 * dec.cache_uv_stride;
+        let y_offset = cache_id * 16 * cache_y_stride;
+        let uv_offset = cache_id * 8 * cache_uv_stride;
         unsafe {
-            let y_out = dec.cache_y.offset((mb_x * 16 + y_offset) as isize);
-            let u_out = dec.cache_u.offset((mb_x * 8 + uv_offset) as isize);
-            let v_out = dec.cache_v.offset((mb_x * 8 + uv_offset) as isize);
+            let y_out = cache_y.offset((mb_x * 16 + y_offset) as isize);
+            let u_out = cache_u.offset((mb_x * 8 + uv_offset) as isize);
+            let v_out = cache_v.offset((mb_x * 8 + uv_offset) as isize);
             for j in 0..16 {
                 memcpy(
-                    y_out.offset((j * dec.cache_y_stride) as isize) as *mut c_void,
+                    y_out.offset((j * cache_y_stride) as isize) as *mut c_void,
                     y_dst.offset((j * BPS as c_int) as isize) as *const c_void,
                     16,
                 );
             }
             for j in 0..8 {
                 memcpy(
-                    u_out.offset((j * dec.cache_uv_stride) as isize) as *mut c_void,
+                    u_out.offset((j * cache_uv_stride) as isize) as *mut c_void,
                     u_dst.offset((j * BPS as c_int) as isize) as *const c_void,
                     8,
                 );
                 memcpy(
-                    v_out.offset((j * dec.cache_uv_stride) as isize) as *mut c_void,
+                    v_out.offset((j * cache_uv_stride) as isize) as *mut c_void,
                     v_dst.offset((j * BPS as c_int) as isize) as *const c_void,
                     8,
                 );
@@ -396,31 +419,34 @@ fn reconstruct_row(dec: &VP8Decoder, ctx: &VP8ThreadContext) {
 ///                 U/V, so it's 8 samples total (because of the 2x upsampling).
 const K_FILTER_EXTRA_ROWS: [u8; 3] = [0, 2, 8];
 
-/// Applies the in-loop deblocking filter to macroblock `(mb_x, mb_y)`.
+/// Applies the loop filter to macroblock `(mb_x, mb_y)` in the worker's cache window.
 ///
 /// # Safety
 ///
-/// - `dec.thread_ctx.f_info` must be valid for reads at index `mb_x as usize`.
-/// - `dec.cache_y`, `dec.cache_u`, and `dec.cache_v` (with row strides `dec.cache_y_stride` and
-///   `dec.cache_uv_stride`) must be valid for reads and writes across the macroblock and filter
-///   margin rows for worker slice `dec.thread_ctx.id` at column `mb_x`, and exclusively writable
-///   by the caller for the duration of the call.
-/// - The selected loop-filter kernels in `dsp` (`simple_*` when `dec.filter_type == 1`, otherwise
-///   `hfilter*`/`vfilter*`) must be safe to invoke under those buffer preconditions.
-unsafe fn do_filter(dec: &VP8Decoder, dsp: &Vp8DecDsp, mb_x: c_int, mb_y: c_int) {
+/// - `dec` must satisfy `filter_row`'s preconditions.
+/// - `ctx` must reference this row's `VP8ThreadContext` with `ctx.f_info` valid for `mb_x` and
+///   the cache slice for `ctx.id` exclusively accessible to this worker.
+/// - The selected loop-filter kernels in `dsp` (`simple_*` when `(*dec).filter_type == 1`,
+///   otherwise `hfilter*`/`vfilter*`) must be safe to invoke under those buffer preconditions.
+unsafe fn do_filter(
+    dec: *const VP8Decoder,
+    ctx: &VP8ThreadContext,
+    dsp: &Vp8DecDsp,
+    mb_x: c_int,
+    mb_y: c_int,
+) {
     unsafe {
-        let ctx = &dec.thread_ctx;
         let cache_id = ctx.id;
-        let y_bps = dec.cache_y_stride;
+        let y_bps = (*dec).cache_y_stride;
         let f_info = &*ctx.f_info.add(mb_x as usize);
-        let y_dst = dec.cache_y.offset((cache_id * 16 * y_bps + mb_x * 16) as isize);
+        let y_dst = (*dec).cache_y.offset((cache_id * 16 * y_bps + mb_x * 16) as isize);
         let ilevel = f_info.f_ilevel as c_int;
         let limit = f_info.f_limit as c_int;
         if limit == 0 {
             return;
         }
         debug_assert!(limit >= 3);
-        if dec.filter_type == 1 {
+        if (*dec).filter_type == 1 {
             // simple
             if mb_x > 0 {
                 (dsp.simple_hfilter16.expect("VP8SimpleHFilter16 function not set"))(
@@ -448,9 +474,9 @@ unsafe fn do_filter(dec: &VP8Decoder, dsp: &Vp8DecDsp, mb_x: c_int, mb_y: c_int)
             }
         } else {
             // complex
-            let uv_bps = dec.cache_uv_stride;
-            let u_dst = dec.cache_u.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
-            let v_dst = dec.cache_v.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
+            let uv_bps = (*dec).cache_uv_stride;
+            let u_dst = (*dec).cache_u.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
+            let v_dst = (*dec).cache_v.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
             let hev_thresh = f_info.hev_thresh as c_int;
             if mb_x > 0 {
                 (dsp.hfilter16.expect("VP8HFilter16 function not set"))(
@@ -506,16 +532,25 @@ unsafe fn do_filter(dec: &VP8Decoder, dsp: &Vp8DecDsp, mb_x: c_int, mb_y: c_int)
     }
 }
 
-/// Filter the decoded macroblock row (if needed)
-fn filter_row(dec: &VP8Decoder) {
-    let mb_y = dec.thread_ctx.mb_y;
+/// Filters the decoded macroblock row (if needed).
+///
+/// # Safety
+///
+/// - `dec` must be non-null, aligned, and point to a live `VP8Decoder` whose filter configuration,
+///   crop bounds (`tl_mb_x`, `br_mb_x`, `filter_type`), and cache buffers/strides remain valid
+///   and immutable for the duration of the call.
+/// - `ctx` must reference this row's `VP8ThreadContext` with `ctx.f_info` and the cache slice for
+///   `ctx.id` exclusively accessible to this worker.
+unsafe fn filter_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
+    let mb_y = ctx.mb_y;
     let dsp = vp8_dec_dsp();
-    debug_assert!(dec.thread_ctx.filter_row);
-    for mb_x in dec.tl_mb_x..dec.br_mb_x {
-        // SAFETY: `dec` was validated in `finish_row`, `mb_x` is in `tl_mb_x..br_mb_x`, `f_info`
-        // and the worker's `cache_y`/`cache_u`/`cache_v` slice for `dec.thread_ctx.id` are valid
-        // and exclusively owned by this worker, and `dsp` comes from `vp8_dec_dsp()`.
-        unsafe { do_filter(dec, dsp, mb_x, mb_y) };
+    debug_assert!(ctx.filter_row);
+    // SAFETY: `dec` is valid per `# Safety` and `tl_mb_x`/`br_mb_x` are immutable during filtering.
+    let (tl_mb_x, br_mb_x) = unsafe { ((*dec).tl_mb_x, (*dec).br_mb_x) };
+    for mb_x in tl_mb_x..br_mb_x {
+        // SAFETY: `dec`, `ctx`, and `dsp` (from `vp8_dec_dsp()`) satisfy `do_filter` preconditions
+        // for `mb_x` in `tl_mb_x..br_mb_x`.
+        unsafe { do_filter(dec, ctx, dsp, mb_x, mb_y) };
     }
 }
 
@@ -612,7 +647,10 @@ pub unsafe fn vp8_init_dithering(options: *const WebPDecoderOptions, dec: *mut V
                     all_amp |= (*dqm).dither;
                 }
                 if all_amp != 0 {
-                    vp8_init_random(&raw mut (*dec).dithering_rg, 1.0 as c_float);
+                    // SAFETY: `dec` is non-null, aligned, valid for writes, initialized (zeroed in
+                    // `vp8_new`; `VP8Random` is `Copy`), and exclusively accessed before worker
+                    // execution. Initializes `dithering_rg` before setting `dither = 1`.
+                    (*dec).dithering_rg = VP8Random::new(1.0 as c_float);
                     (*dec).dither = 1;
                 }
             }
@@ -633,21 +671,20 @@ pub unsafe fn vp8_init_dithering(options: *const WebPDecoderOptions, dec: *mut V
 ///
 /// # Safety
 ///
-/// - `rg` must be non-null, aligned, and valid for exclusive mutable access to a `VP8Random`.
 /// - `dst` must be non-null and valid for reads and writes of an 8x8 `u8` block with row stride
 ///   `bps`, disjoint from `rg` and the local `dither` buffer.
 /// - `dither_combine` must be safe to invoke with `(dither.as_ptr(), dst, bps)` where `dither` is
 ///   an initialized 64-byte `[u8; 64]` buffer.
 unsafe fn dither_8x8(
     dither_combine: unsafe fn(*const u8, *mut u8, c_int),
-    rg: *mut VP8Random,
+    rg: &mut VP8Random,
     dst: *mut u8,
     bps: c_int,
     amp: c_int,
 ) {
     let mut dither: [u8; 64] = [0; 64];
     for i in 0..8 * 8 {
-        dither[i] = vp8_random_bits2(rg, VP8_DITHER_AMP_BITS + 1, amp) as u8;
+        dither[i] = rg.bits2(VP8_DITHER_AMP_BITS + 1, amp) as u8;
     }
     // SAFETY: Caller `# Safety` guarantees `dst` (8x8 `u8`s at stride `bps`) and `dither_combine`
     // are safe for the initialized 64-byte `dither` buffer.
@@ -656,8 +693,10 @@ unsafe fn dither_8x8(
 
 /// # Safety
 /// - `dec` must be a valid, aligned, non-null pointer to an initialized `VP8Decoder`.
-/// - `(*dec).thread_ctx` and the cache slice for `(*dec).thread_ctx.id` must be exclusively owned
-///   by the calling worker (not concurrently accessed by the main thread).
+/// - `(*dec).thread_ctx`, `(*dec).dithering_rg`, and the cache slice for `(*dec).thread_ctx.id`
+///   must be exclusively owned by the calling worker (not concurrently accessed by the main
+///   thread).
+/// - `(*dec).dithering_rg` must be initialized.
 unsafe fn dither_row(dec: *mut VP8Decoder) {
     let dither_combine =
         vp8_dec_dsp().dither_combine8x8.expect("VP8DitherCombine8x8 function not set");
@@ -671,23 +710,13 @@ unsafe fn dither_row(dec: *mut VP8Decoder) {
             if data.dither >= MIN_DITHER_AMP as u8 {
                 let u_dst = (*dec).cache_u.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
                 let v_dst = (*dec).cache_v.offset((cache_id * 8 * uv_bps + mb_x * 8) as isize);
-                // SAFETY: `dither_combine` comes from `vp8_dec_dsp().dither_combine8x8`, `rg` is
-                // exclusively owned by this worker, and `u_dst`/`v_dst` point to valid 8x8 `u8`
-                // chroma blocks in this worker's cache slice with stride `uv_bps`.
-                dither_8x8(
-                    dither_combine,
-                    &raw mut (*dec).dithering_rg,
-                    u_dst,
-                    uv_bps,
-                    data.dither as c_int,
-                );
-                dither_8x8(
-                    dither_combine,
-                    &raw mut (*dec).dithering_rg,
-                    v_dst,
-                    uv_bps,
-                    data.dither as c_int,
-                );
+                // SAFETY: `dithering_rg` is initialized and exclusively accessed by this worker.
+                let rg = &mut *(&raw mut (*dec).dithering_rg);
+                // SAFETY: `dither_combine` comes from `vp8_dec_dsp().dither_combine8x8`, and
+                // `u_dst`/`v_dst` point to valid 8x8 `u8` chroma blocks in this worker's cache
+                // slice with stride `uv_bps` (disjoint from `rg`).
+                dither_8x8(dither_combine, rg, u_dst, uv_bps, data.dither as c_int);
+                dither_8x8(dither_combine, rg, v_dst, uv_bps, data.dither as c_int);
             }
         }
     }
@@ -716,8 +745,9 @@ fn macroblock_vpos(mb_y: c_int) -> c_int {
 /// - `arg2` must be a valid, aligned, non-null pointer to a `VP8Io` (which may alias
 ///   `(*dec).thread_ctx.io` in multithreaded mode).
 /// - When invoked from a worker thread (`mt_method > 0`), the caller must ensure that
-///   `(*dec).thread_ctx` and the cache slice for `thread_ctx.id` are not concurrently accessed by
-///   the main thread.
+///   `(*dec).thread_ctx`, the cache slice for `thread_ctx.id`, and (when `(*dec).dither != 0`)
+///   `(*dec).dithering_rg` are not concurrently accessed by the main thread.
+/// - When `(*dec).dither != 0`, `(*dec).dithering_rg` must be initialized.
 #[must_use]
 unsafe extern "C" fn finish_row(arg1: *mut c_void, arg2: *mut c_void) -> c_int {
     let dec = arg1 as *mut VP8Decoder;
@@ -753,23 +783,23 @@ unsafe extern "C" fn finish_row(arg1: *mut c_void, arg2: *mut c_void) -> c_int {
 
     // SAFETY: `dec` is valid and `mt_method` is immutable during decoding.
     if unsafe { (*dec).mt_method } == 2 {
-        // SAFETY: `dec` is valid and `ctx` is exclusively owned by this worker. Note: `&*dec`
-        // creates a whole-struct shared reference while the main thread may concurrently write
-        // disjoint parser fields in MT mode (pre-existing; `reconstruct_row` only reads
-        // immutable geometry/tables and writes this worker's cache slice).
-        reconstruct_row(unsafe { &*dec }, ctx);
+        // SAFETY: `dec` is valid, immutable geometry/cache fields are unchanged during row
+        // decoding, and `ctx` and its cache slice are exclusively owned by this worker. Passing
+        // `dec` as `*const VP8Decoder` avoids creating a whole-struct `&VP8Decoder` while the main
+        // thread may concurrently mutate parser fields in MT mode.
+        unsafe { reconstruct_row(dec, ctx) };
     }
 
     if ctx.filter_row {
-        // SAFETY: `dec` is valid and `filter_row` only reads immutable geometry/filter tables
-        // and filters this worker's cache slice (same pre-existing `&*dec` caveat as above).
-        filter_row(unsafe { &*dec });
+        // SAFETY: `dec` is valid, immutable filter/cache fields are unchanged during row decoding,
+        // and `ctx` and its cache slice are exclusively owned by this worker.
+        unsafe { filter_row(dec, ctx) };
     }
 
     // SAFETY: `dec` is valid and `dither` is immutable during decoding.
     if unsafe { (*dec).dither } != 0 {
-        // SAFETY: `dec` is valid, and `thread_ctx` and this worker's cache slice are exclusively
-        // owned by the calling worker.
+        // SAFETY: `dec` is valid, `dithering_rg` is initialized, and `thread_ctx`, `dithering_rg`,
+        // and this worker's cache slice are exclusively owned by the calling worker.
         unsafe { dither_row(dec) };
     }
 
@@ -905,7 +935,7 @@ pub unsafe fn vp8_process_row(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
             // ctx->id and ctx->f_info are already set
             (*ctx).mb_y = (*dec).mb_y;
             (*ctx).filter_row = filter_row;
-            reconstruct_row(&*dec, &*ctx);
+            reconstruct_row(dec, &*ctx);
             ok = finish_row(dec as *mut c_void, io as *mut c_void);
         } else {
             let worker = &raw mut (*dec).worker;
@@ -926,7 +956,7 @@ pub unsafe fn vp8_process_row(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
                     (*dec).mb_data = tmp;
                 } else {
                     // perform reconstruction directly in main thread
-                    reconstruct_row(&*dec, &*ctx);
+                    reconstruct_row(dec, &*ctx);
                 }
                 if filter_row {
                     // swap filter info
@@ -1099,16 +1129,28 @@ fn init_thread_context(dec: &mut VP8Decoder) -> c_int {
 
 /// Return the multi-threading method to use (0=off), depending
 /// on options and bitstream size. Only for lossy decoding.
+///
+/// # Safety
+///
+/// For the duration of the call:
+/// - If `options` is non-null, it must be aligned, point to an initialized
+///   `WebPDecoderOptions` valid for reads, and undergo no concurrent mutation.
+/// - If `headers` is non-null, it must be aligned, point to an initialized
+///   `WebPHeaderStructure` valid for reads, and undergo no concurrent mutation.
 pub unsafe fn vp8_get_thread_method(
     options: *const WebPDecoderOptions,
-    headers: *const WebPHeaderStructure,
+    headers: *const WebPHeaderStructure<'_>,
     width: c_int,
     _height: c_int,
 ) -> c_int {
+    // SAFETY: Short-circuit evaluation ensures `options` is non-null; by `# Safety`,
+    // it is aligned, initialized, readable, and not concurrently mutated.
     if options.is_null() || unsafe { (*options).use_threads } == 0 {
         return 0;
     }
-    debug_assert!(headers.is_null() || unsafe { (*headers).is_lossless } == 0);
+    // SAFETY: Short-circuit evaluation ensures `headers` is non-null; by `# Safety`,
+    // it is aligned, initialized, readable, and not concurrently mutated.
+    debug_assert!(headers.is_null() || !unsafe { (*headers).is_lossless });
     #[cfg(feature = "webp_use_thread")]
     if width >= MIN_WIDTH_FOR_THREADS as c_int {
         return 2;
@@ -1291,10 +1333,10 @@ mod tests {
     use std::ptr;
 
 
-    fn return_zero(_: *mut VP8Io) -> c_int {
+    extern "C" fn return_zero(_: *mut VP8Io) -> c_int {
         0
     }
-    fn return_one(_: *mut VP8Io) -> c_int {
+    extern "C" fn return_one(_: *mut VP8Io) -> c_int {
         1
     }
 
@@ -1302,8 +1344,7 @@ mod tests {
     fn test_vp8_get_thread_method() -> Result<()> {
         let mut options = MaybeUninit::<WebPDecoderOptions>::zeroed();
         let mut options = unsafe { options.assume_init() };
-        let mut headers = MaybeUninit::<WebPHeaderStructure>::zeroed();
-        let headers = unsafe { headers.assume_init() };
+        let headers = WebPHeaderStructure::default();
 
         // options is NULL
         verify_eq!(unsafe { vp8_get_thread_method(ptr::null(), &headers, 0, 0) }, 0)?;
@@ -1577,7 +1618,7 @@ mod tests {
 
     #[gtest]
     fn test_vp8_exit_critical() -> Result<()> {
-        fn teardown_hook_check(io: *const VP8Io) {
+        unsafe extern "C" fn teardown_hook_check(io: *const VP8Io) {
             let called = unsafe { (*io).opaque as *mut bool };
             unsafe {
                 *called = true;
@@ -1674,7 +1715,7 @@ mod tests {
     #[gtest]
     fn test_vp8_process_row_mt_method_0() -> Result<()> {
         static mut PUT_HOOK_CALLED: bool = false;
-        fn put_hook_check(_io: *const VP8Io) -> c_int {
+        extern "C" fn put_hook_check(_io: *const VP8Io) -> c_int {
             unsafe {
                 PUT_HOOK_CALLED = true;
             }

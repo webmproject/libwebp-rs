@@ -8,7 +8,7 @@
 //! Cost tables for level and modes
 
 use crate::dec::{NUM_BANDS, NUM_BMODES, NUM_CTX, NUM_PROBAS, NUM_TYPES};
-use crate::dsp::{VP8GetResidualCost, VP8SetResidualCoeffs, VP8_ENC_BANDS};
+use crate::dsp::{get_vp8_residual_cost, get_vp8_set_residual_coeffs, VP8_ENC_BANDS};
 use crate::enc::{
     vp8_bit_cost, vp8_iterator_nz_to_bytes, vp8_record_stats, ProbaT, VP8EncIterator, VP8EncProba,
     VP8Encoder, VP8ModeScore, VP8Residual, MAX_VARIABLE_LEVEL,
@@ -313,8 +313,8 @@ pub unsafe fn vp8_get_cost_luma4(it: *mut VP8EncIterator, levels: *const i16) ->
     unsafe {
         vp8_init_residual(0, 3, enc, &mut res);
         let ctx = (*it).top_nz[x as usize] + (*it).left_nz[y as usize];
-        VP8SetResidualCoeffs.expect("VP8SetResidualCoeffs must be set")(levels, &mut res);
-        r += VP8GetResidualCost.expect("VP8GetResidualCost must be set")(ctx, &res);
+        get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(levels, &mut res);
+        r += get_vp8_residual_cost().expect("VP8GetResidualCost must be set")(ctx, &res);
     }
     r
 }
@@ -323,20 +323,17 @@ pub unsafe fn vp8_get_cost_luma4(it: *mut VP8EncIterator, levels: *const i16) ->
 pub unsafe fn vp8_get_cost_luma16(it: *mut VP8EncIterator, rd: *const VP8ModeScore) -> c_int {
     let mut res = VP8Residual::default();
     let enc = unsafe { (*it).enc };
+    let set_residual_coeffs =
+        get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set");
+    let get_residual_cost = get_vp8_residual_cost().expect("VP8GetResidualCost must be set");
     let mut r = 0;
 
     unsafe {
         vp8_iterator_nz_to_bytes(it); // re-import the non-zero context
                                       // DC
         vp8_init_residual(0, 1, enc, &mut res);
-        VP8SetResidualCoeffs.expect("VP8SetResidualCoeffs must be set")(
-            (*rd).y_dc_levels.as_ptr(),
-            &mut res,
-        );
-        r += VP8GetResidualCost.expect("VP8GetResidualCost must be set")(
-            (*it).top_nz[8] + (*it).left_nz[8],
-            &res,
-        );
+        set_residual_coeffs((*rd).y_dc_levels.as_ptr(), &mut res);
+        r += get_residual_cost((*it).top_nz[8] + (*it).left_nz[8], &res);
 
         // AC
         vp8_init_residual(1, 0, enc, &mut res);
@@ -345,11 +342,8 @@ pub unsafe fn vp8_get_cost_luma16(it: *mut VP8EncIterator, rd: *const VP8ModeSco
         for x in 0..4 {
             unsafe {
                 let ctx = (*it).top_nz[x] + (*it).left_nz[y];
-                VP8SetResidualCoeffs.expect("VP8SetResidualCoeffs must be set")(
-                    (*rd).y_ac_levels[x + y * 4].as_ptr(),
-                    &mut res,
-                );
-                r += VP8GetResidualCost.expect("VP8GetResidualCost must be set")(ctx, &res);
+                set_residual_coeffs((*rd).y_ac_levels[x + y * 4].as_ptr(), &mut res);
+                r += get_residual_cost(ctx, &res);
                 (*it).top_nz[x] = (res.last >= 0) as c_int;
                 (*it).left_nz[y] = (*it).top_nz[x];
             }
@@ -362,6 +356,9 @@ pub unsafe fn vp8_get_cost_luma16(it: *mut VP8EncIterator, rd: *const VP8ModeSco
 pub unsafe fn vp8_get_cost_uv(it: *mut VP8EncIterator, rd: *const VP8ModeScore) -> c_int {
     let mut res = VP8Residual::default();
     let enc = unsafe { (*it).enc };
+    let set_residual_coeffs =
+        get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set");
+    let get_residual_cost = get_vp8_residual_cost().expect("VP8GetResidualCost must be set");
     let mut r = 0;
 
     unsafe {
@@ -373,11 +370,8 @@ pub unsafe fn vp8_get_cost_uv(it: *mut VP8EncIterator, rd: *const VP8ModeScore) 
             for x in 0..2 {
                 unsafe {
                     let ctx = (*it).top_nz[4 + ch + x] + (*it).left_nz[4 + ch + y];
-                    VP8SetResidualCoeffs.expect("VP8SetResidualCoeffs must be set")(
-                        (*rd).uv_levels[ch * 2 + x + y * 2].as_ptr(),
-                        &mut res,
-                    );
-                    r += VP8GetResidualCost.expect("VP8GetResidualCost must be set")(ctx, &res);
+                    set_residual_coeffs((*rd).uv_levels[ch * 2 + x + y * 2].as_ptr(), &mut res);
+                    r += get_residual_cost(ctx, &res);
                     (*it).top_nz[4 + ch + x] = (res.last >= 0) as c_int;
                     (*it).left_nz[4 + ch + y] = (*it).top_nz[4 + ch + x];
                 }

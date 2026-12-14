@@ -10,10 +10,10 @@
 use crate::dec::{
     vp8_enter_critical, vp8_exit_critical, vp8_init_frame, vp8_parse_intra_mode_row,
     vp8_parse_proba, vp8_parse_quant, vp8_process_row, vp8_reset_proba,
-    webp_deallocate_alpha_memory, QuantT, VP8BandProbas, VP8Decoder, VP8FrameHeader, VP8Io,
-    VP8PictureHeader, VP8Proba, VP8SegmentHeader, B_DC_PRED, DEC_MAJ_VERSION, DEC_MIN_VERSION,
-    DEC_REV_VERSION, MB_FEATURE_TREE_PROBS, NUM_MB_SEGMENTS, NUM_MODE_LF_DELTAS, NUM_REF_LF_DELTAS,
-    VP8MB,
+    webp_deallocate_alpha_memory, QuantT, VP8BandProbas, VP8Decoder, VP8FilterHeader,
+    VP8FrameHeader, VP8Io, VP8PictureHeader, VP8ProbaArray, VP8SegmentHeader, B_DC_PRED,
+    DEC_MAJ_VERSION, DEC_MIN_VERSION, DEC_REV_VERSION, MAX_NUM_PARTITIONS, MB_FEATURE_TREE_PROBS,
+    NUM_MB_SEGMENTS, VP8MB,
 };
 use crate::dsp::{get_vp8_cpu_info, vp8_dec_dsp, CPUFeature, VP8WHT};
 use crate::utils::{
@@ -26,7 +26,10 @@ use crate::webp::format_constants::VP8_FRAME_HEADER_SIZE;
 use crate::webp::types::webp_abi_is_incompatible;
 use crate::webp_dsp_init_func;
 use libc::{c_char, c_int, c_void, memset, size_t};
+use std::ffi::CStr;
 use std::ptr;
+use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 //------------------------------------------------------------------------------
 
@@ -38,43 +41,48 @@ pub extern "C" fn WebPGetDecoderVersion() -> c_int {
 }
 
 //------------------------------------------------------------------------------
-// Signature and pointer-to-function for GetCoeffs() variants below.
+// Signature and atomic dispatch for get_coeffs() variants below.
 
-type GetCoeffsFunc = Option<
-    unsafe fn(
-        /* WEBP_RESTRICT */ br: *mut VP8BitReader,
-        prob: *const *const VP8BandProbas,
-        ctx: c_int,
-        // TODO: b/425837989 - Use the original type `const QuantT dq` after porting C code.
-        dq: *const c_int,
-        n: c_int,
-        /* WEBP_RESTRICT */ out: *mut i16,
-    ) -> c_int,
->;
+type GetCoeffsFunc = unsafe fn(
+    br: &mut VP8BitReader,
+    prob: &[&VP8BandProbas; 17],
+    ctx: usize,
+    dq: &QuantT,
+    n: usize,
+    out: &mut [i16; 16],
+) -> c_int;
 
-static mut GET_COEFFS: GetCoeffsFunc = None;
+static USE_GET_COEFFS_ALT: AtomicBool = AtomicBool::new(false);
 
 webp_dsp_init_func!(init_get_coeffs, {
-    let func = if get_vp8_cpu_info()
-        .map_or(false, |get_cpu_info| get_cpu_info(CPUFeature::SlowSSSE3) != 0)
-    {
-        get_coeffs_alt
-    } else {
-        get_coeffs_fast
-    };
-    unsafe {
-        ptr::write_volatile(&raw mut GET_COEFFS, Some(func));
-    }
+    let use_alt =
+        get_vp8_cpu_info().is_some_and(|get_cpu_info| get_cpu_info(CPUFeature::SlowSSSE3) != 0);
+    USE_GET_COEFFS_ALT.store(use_alt, Ordering::Relaxed);
 });
+
+fn select_get_coeffs() -> GetCoeffsFunc {
+    if USE_GET_COEFFS_ALT.load(Ordering::Relaxed) {
+        get_coeffs::<true>
+    } else {
+        get_coeffs::<false>
+    }
+}
 
 //------------------------------------------------------------------------------
 // VP8Decoder
 
-unsafe fn set_ok(dec: *mut VP8Decoder) {
-    unsafe {
-        (*dec).status = VP8StatusCode::Vp8StatusOk;
-        (*dec).error_msg = c"OK".as_ptr();
-    }
+const VP8_SIGNATURE_BYTES: [u8; 3] = [0x9d, 0x01, 0x2a];
+const GLOBAL_HEADER_LABEL: *const c_char = c"global-header".as_ptr();
+const COEFFS_LABEL: *const c_char = c"coeffs".as_ptr();
+
+#[inline(always)]
+fn read_le_u24(bytes: [u8; 3]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+}
+
+fn set_ok(dec: &mut VP8Decoder) {
+    dec.status = VP8StatusCode::Vp8StatusOk;
+    dec.error_msg = c"OK".as_ptr();
 }
 
 /// Internal, version-checked, entry point
@@ -95,91 +103,206 @@ pub unsafe extern "C" fn vp8_init_io_internal(io: *mut VP8Io, version: c_int) ->
 }
 
 /// Create a new decoder object.
+///
+/// # Safety
+///
+/// The active global `WebPWorkerInterface` returned by `WebPGetWorkerInterface()` must point to an
+/// initialized table whose `init` hook is safe to call on a zero-initialized `WebPWorker` without
+/// data races during this call.
+// SAFETY: `prefix!(VP8New)` yields the crate's globally unique symbol matching `VP8New()` in
+// `src/dec/vp8_dec.h`.
 #[must_use]
 #[unsafe(export_name = prefix!(VP8New))]
 pub unsafe extern "C" fn vp8_new() -> *mut VP8Decoder {
-    unsafe {
-        let dec = webp_safe_calloc(1, size_of::<VP8Decoder>()) as *mut VP8Decoder;
-        if !dec.is_null() {
-            set_ok(dec);
-            ((*WebPGetWorkerInterface()).init.expect("init hook is not set"))(&mut (*dec).worker);
-            (*dec).ready = false;
-            (*dec).num_parts_minus_one = 0;
-            init_get_coeffs();
-        }
-        dec
+    let dec = webp_safe_calloc(1, size_of::<VP8Decoder>()).cast::<VP8Decoder>();
+    if dec.is_null() {
+        return ptr::null_mut();
     }
+    const { assert!(align_of::<VP8Decoder>() <= align_of::<u64>()) };
+    {
+        // SAFETY: `dec` is non-null (checked above). By `webp_safe_calloc`'s safety-usable
+        // invariant, it points to an exclusively owned, live, zero-initialized, writable
+        // allocation of `size_of::<VP8Decoder>()` bytes (with `size_of::<VP8Decoder>() <=
+        // isize::MAX`) aligned to at least `align_of::<u64>() >= align_of::<VP8Decoder>()`
+        // (checked by the `const` assertion above). All-zero bytes are valid for every field of
+        // `VP8Decoder` (`Vp8StatusOk == 0`, `WebPWorkerStatus::NotOk == 0`, `false`, zero
+        // integers, null pointers, and `None` hooks).
+        let dec_ref = unsafe { &mut *dec };
+        set_ok(dec_ref);
+        dec_ref.ready = false;
+        dec_ref.num_parts_minus_one = 0;
+    }
+    // SAFETY: Caller guarantees `WebPGetWorkerInterface()` returns a non-null, aligned, readable
+    // `WebPWorkerInterface` pointer with no concurrent mutation.
+    let init = unsafe { (&raw const (*WebPGetWorkerInterface()).init).read() }
+        .expect("init hook is not set");
+    // SAFETY: `dec` points to the live, aligned, exclusively owned `VP8Decoder`; `dec_ref` has
+    // ended, so projecting with `&raw mut` preserves `dec`'s raw provenance.
+    let worker = unsafe { &raw mut (*dec).worker };
+    // SAFETY: `worker` is non-null, aligned, exclusively owned, and zero-initialized.
+    unsafe { init(worker) };
+    init_get_coeffs();
+    dec
 }
 
-/// Return current status of the decoder:
+/// Return current status of the decoder.
+///
+/// # Safety
+///
+/// If `dec` is non-null, it must be aligned and `(*dec).status` must lie within a live allocation,
+/// be initialized to a valid `VP8StatusCode`, and undergo no concurrent writes during this call.
+// SAFETY: `prefix!(VP8Status)` yields the crate's globally unique symbol matching `VP8Status()`
+// in `src/dec/vp8_dec.h`.
 #[unsafe(export_name = prefix!(VP8Status))]
 pub unsafe extern "C" fn vp8_status(dec: *mut VP8Decoder) -> VP8StatusCode {
     if dec.is_null() {
         VP8StatusCode::Vp8StatusInvalidParam
     } else {
-        unsafe { (*dec).status }
+        // SAFETY: `dec` is non-null (checked above), and `# Safety` guarantees `(*dec).status` is
+        // aligned, live, initialized, and not concurrently written.
+        unsafe { (&raw const (*dec).status).read() }
     }
 }
 
-/// return readable string corresponding to the last status.
+/// Return a readable string corresponding to the last status.
+///
+/// # Safety
+///
+/// If `dec` is non-null, it must be aligned and `(*dec).error_msg` must lie within a live
+/// allocation, be initialized, and undergo no concurrent writes during this call.
+// SAFETY: `prefix!(VP8StatusMessage)` yields the crate's globally unique symbol matching
+// `VP8StatusMessage()` in `src/dec/vp8_dec.h`.
 #[unsafe(export_name = prefix!(VP8StatusMessage))]
 pub unsafe extern "C" fn vp8_status_message(dec: *mut VP8Decoder) -> *const c_char {
     if dec.is_null() {
-        c"no object".as_ptr()
-    } else if unsafe { (*dec).error_msg.is_null() } {
+        return c"no object".as_ptr();
+    }
+    // SAFETY: `dec` is non-null (checked above), and `# Safety` guarantees `(*dec).error_msg` is
+    // aligned, live, initialized, and not concurrently written.
+    let msg = unsafe { (&raw const (*dec).error_msg).read() };
+    if msg.is_null() {
         c"OK".as_ptr()
     } else {
-        unsafe { (*dec).error_msg }
+        msg
     }
 }
 
 /// Destroy the decoder object.
+///
+/// # Safety
+///
+/// If `dec` is non-null, it must have been returned by `vp8_new()`, must not have been freed yet,
+/// must satisfy `vp8_clear`'s preconditions, and ownership is exclusively transferred to this call
+/// with no further accesses afterward.
+// SAFETY: `prefix!(VP8Delete)` yields the crate's globally unique symbol matching `VP8Delete()`
+// in `src/dec/vp8_dec.h`.
 #[unsafe(export_name = prefix!(VP8Delete))]
 pub unsafe extern "C" fn vp8_delete(dec: *mut VP8Decoder) {
-    unsafe {
-        if !dec.is_null() {
-            vp8_clear(dec);
-            webp_safe_free(dec as *mut c_void);
-        }
+    if !dec.is_null() {
+        // SAFETY: `dec` is non-null (checked above) and satisfies `vp8_clear`'s preconditions per
+        // `# Safety`.
+        unsafe { vp8_clear(dec) };
+        webp_safe_free(dec.cast::<c_void>());
     }
 }
 
+/// Records the first error reported on `dec` using raw field accesses (without forming `&mut`
+/// references into `*dec`). Always returns `0`.
+///
+/// # Safety
+///
+/// If `dec` is non-null, the caller must ensure it is aligned within a live allocation where
+/// `(*dec).incremental` and `(*dec).status` are initialized and readable with no concurrent writes
+/// during this call, and when `(*dec).status == VP8StatusCode::Vp8StatusOk`, that `(*dec).status`,
+/// `(*dec).error_msg`, and `(*dec).ready` are valid for writes with no concurrent reads or writes
+/// during this call.
+// TODO(b/588304727): `idec_dec::decode_remaining` currently passes `&*dec` to `save_context` on
+// the main thread while a worker thread may call `vp8_set_error`. Remove that whole-struct `&*dec`
+// borrow in `idec_dec.rs` so multi-threaded incremental decoding satisfies this contract.
 pub unsafe fn vp8_set_error(
     dec: *mut VP8Decoder,
     error: VP8StatusCode,
     msg: *const c_char,
 ) -> c_int {
-    unsafe {
-        // VP8_STATUS_SUSPENDED is only meaningful in incremental decoding.
-        debug_assert!((*dec).incremental || error != VP8StatusCode::Vp8StatusSuspended);
-        // The oldest error reported takes precedence over the new one.
-        if ((*dec).status == VP8StatusCode::Vp8StatusOk) {
-            (*dec).status = error;
-            (*dec).error_msg = msg;
-            (*dec).ready = false;
-        }
-        0
+    if dec.is_null() {
+        return 0;
     }
+    // SAFETY: `dec` is non-null (checked above), and `# Safety` guarantees `(*dec).incremental` is
+    // aligned, live, initialized, and readable with no concurrent writes.
+    let incremental = unsafe { (&raw const (*dec).incremental).read() };
+    // VP8_STATUS_SUSPENDED is only meaningful in incremental decoding.
+    debug_assert!(incremental || error != VP8StatusCode::Vp8StatusSuspended);
+    // SAFETY: `dec` is non-null, and `# Safety` guarantees `(*dec).status` is aligned, live,
+    // initialized, and readable with no concurrent writes.
+    let status = unsafe { (&raw const (*dec).status).read() };
+    // The oldest error reported takes precedence over the new one.
+    if status == VP8StatusCode::Vp8StatusOk {
+        // SAFETY: `(*dec).status` is aligned, live, and valid for writes with no concurrent reads
+        // or writes during this call per `# Safety` (`status == Vp8StatusOk` checked above).
+        unsafe { (&raw mut (*dec).status).write(error) };
+        // SAFETY: `(*dec).error_msg` is aligned, live, and valid for writes with no concurrent
+        // reads or writes during this call per `# Safety`.
+        unsafe { (&raw mut (*dec).error_msg).write(msg) };
+        // SAFETY: `(*dec).ready` is aligned, live, and valid for writes with no concurrent reads
+        // or writes during this call per `# Safety`.
+        unsafe { (&raw mut (*dec).ready).write(false) };
+    }
+    0
 }
 
 //------------------------------------------------------------------------------
 // Miscellaneous VP8/VP8L bitstream probing functions.
 
-/// Returns true if the next 3 bytes in data contain the VP8 signature.
-#[must_use]
-pub unsafe fn vp8_check_signature(data: *const u8, data_size: size_t) -> c_int {
-    unsafe {
-        if data_size >= 3 && (*data) == 0x9d && (*data.add(1)) == 0x01 && (*data.add(2)) == 0x2a {
-            1
-        } else {
-            0
-        }
-    }
+fn check_signature(data: &[u8]) -> bool {
+    data.starts_with(&VP8_SIGNATURE_BYTES)
 }
 
-/// Validates the VP8 data-header and retrieves basic header information viz
-/// width and height. Returns 0 in case of formatting error. *width/*height
-/// can be passed NULL.
+fn get_info(header: &[u8; VP8_FRAME_HEADER_SIZE], chunk_size: size_t) -> Option<(c_int, c_int)> {
+    if !check_signature(&header[3..]) {
+        return None; // Wrong signature.
+    }
+    let bits = read_le_u24([header[0], header[1], header[2]]);
+    let key_frame = (bits & 1) == 0;
+    let profile = (bits >> 1) & 7;
+    let show = (bits >> 4) & 1;
+    let partition_length = (bits >> 5) as usize;
+    let w = c_int::from(u16::from_le_bytes([header[6], header[7]]) & 0x3fff);
+    let h = c_int::from(u16::from_le_bytes([header[8], header[9]]) & 0x3fff);
+    if !key_frame || profile > 3 || show == 0 || partition_length >= chunk_size || w == 0 || h == 0
+    {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// Returns `1` if the first 3 bytes in `data` contain the VP8 signature, `0` otherwise.
+///
+/// # Safety
+///
+/// If `data` is non-null and `data_size >= 3`, `data` must be valid for reads of 3 initialized
+/// bytes within a single live allocation with no concurrent mutation during this call.
+#[must_use]
+pub unsafe fn vp8_check_signature(data: *const u8, data_size: size_t) -> c_int {
+    if data.is_null() || data_size < VP8_SIGNATURE_BYTES.len() {
+        return 0;
+    }
+    // SAFETY: `data` is non-null, `u8` has alignment 1, `data_size >= 3` was checked above, and
+    // `# Safety` guarantees 3 live, initialized, unmutated bytes at `data`.
+    let prefix = unsafe { slice::from_raw_parts(data, VP8_SIGNATURE_BYTES.len()) };
+    c_int::from(check_signature(prefix))
+}
+
+/// Validates the VP8 data header and retrieves basic width and height. Returns `0` on formatting
+/// error. `width` and `height` may be null.
+///
+/// # Safety
+///
+/// - If `data` is non-null and `data_size >= VP8_FRAME_HEADER_SIZE`, `data` must be valid for
+///   reads of `VP8_FRAME_HEADER_SIZE` initialized bytes within a single live allocation with no
+///   concurrent mutation during this call.
+/// - If `width` (resp. `height`) is non-null and the header is valid, it must be aligned, valid
+///   for writes of `c_int`, and disjoint from `data[..VP8_FRAME_HEADER_SIZE]` with no concurrent
+///   access during this call.
 #[must_use]
 pub unsafe fn vp8_get_info(
     data: *const u8,
@@ -188,49 +311,29 @@ pub unsafe fn vp8_get_info(
     width: *mut c_int,
     height: *mut c_int,
 ) -> c_int {
-    unsafe {
-        if data.is_null() || data_size < VP8_FRAME_HEADER_SIZE {
-            return 0; // not enough data
-        }
-        // check signature
-        if vp8_check_signature(data.add(3), data_size - 3) == 0 {
-            return 0; // Wrong signature.
-        } else {
-            let bits =
-                (*data) as u32 | (((*data.add(1)) as u32) << 8) | (((*data.add(2)) as u32) << 16);
-            let key_frame = (bits & 1) == 0;
-            let w = ((((*data.add(7)) as c_int) << 8) | ((*data.add(6)) as c_int)) & 0x3fff;
-            let h = ((((*data.add(9)) as c_int) << 8) | ((*data.add(8)) as c_int)) & 0x3fff;
-
-            if !key_frame {
-                // Not a keyframe.
-                return 0;
-            }
-
-            if ((bits >> 1) & 7) > 3 {
-                return 0; // unknown profile
-            }
-            if ((bits >> 4) & 1) == 0 {
-                return 0; // first frame is invisible!
-            }
-            if (bits >> 5) as usize >= chunk_size {
-                // partition_length
-                return 0; // inconsistent size information.
-            }
-            if w == 0 || h == 0 {
-                return 0; // We don't support a zero width or height.
-            }
-
-            if !width.is_null() {
-                *width = w;
-            }
-            if !height.is_null() {
-                *height = h;
-            }
-
-            1
-        }
+    if data.is_null() || data_size < VP8_FRAME_HEADER_SIZE {
+        return 0; // not enough data
     }
+    // SAFETY: `data` is non-null, `u8` has alignment 1, `data_size >= VP8_FRAME_HEADER_SIZE` was
+    // checked above, and `# Safety` guarantees `VP8_FRAME_HEADER_SIZE` live, initialized bytes.
+    let header_slice = unsafe { slice::from_raw_parts(data, VP8_FRAME_HEADER_SIZE) };
+    let Ok(header) = <&[u8; VP8_FRAME_HEADER_SIZE]>::try_from(header_slice) else {
+        return 0;
+    };
+    let Some((w, h)) = get_info(header, chunk_size) else {
+        return 0;
+    };
+    if !width.is_null() {
+        // SAFETY: `width` is non-null (checked above), header parsing succeeded, and `# Safety`
+        // guarantees `width` is aligned and valid for an uncontended write of `c_int`.
+        unsafe { width.write(w) };
+    }
+    if !height.is_null() {
+        // SAFETY: `height` is non-null (checked above), header parsing succeeded, and `# Safety`
+        // guarantees `height` is aligned and valid for an uncontended write of `c_int`.
+        unsafe { height.write(h) };
+    }
+    1
 }
 
 //------------------------------------------------------------------------------
@@ -244,457 +347,664 @@ fn reset_segment_header(hdr: &mut VP8SegmentHeader) {
     hdr.filter_strength = [0; NUM_MB_SEGMENTS as usize];
 }
 
+/// # Safety
+///
+/// `br` must hold valid internal bit-reader state (as initialized by `vp8_init_bit_reader`) whose
+/// buffer pointers (`buf`, `buf_end`, `buf_max`) refer to a live, readable, unmutated byte buffer
+/// for the duration of the call.
+#[inline(always)]
+unsafe fn read_header_bit(br: &mut VP8BitReader) -> bool {
+    // Note: `vp8_get` is declared safe despite dereferencing `br`'s raw buffer pointers; `# Safety`
+    // supplies that precondition and `GLOBAL_HEADER_LABEL` is a `'static` NUL-terminated literal.
+    vp8_get(br, GLOBAL_HEADER_LABEL) != 0
+}
+
+/// # Safety
+///
+/// Same `br` buffer-validity precondition as `read_header_bit`.
+#[inline(always)]
+unsafe fn read_header_value(br: &mut VP8BitReader, bits: c_int) -> u32 {
+    // Note: `vp8_get_value` is declared safe despite dereferencing `br`'s raw buffer pointers;
+    // `# Safety` supplies that precondition and `GLOBAL_HEADER_LABEL` is a `'static` literal.
+    vp8_get_value(br, bits, GLOBAL_HEADER_LABEL)
+}
+
+/// # Safety
+///
+/// Same `br` buffer-validity precondition as `read_header_bit`.
+#[inline(always)]
+unsafe fn read_header_signed(br: &mut VP8BitReader, bits: c_int) -> i32 {
+    // SAFETY: Caller upholds `br`'s internal buffer validity and `GLOBAL_HEADER_LABEL` is a
+    // `'static` NUL-terminated C string literal.
+    unsafe { vp8_get_signed_value(br, bits, GLOBAL_HEADER_LABEL) }
+}
+
 /// Paragraph 9.3
+///
+/// # Safety
+///
+/// `br` must satisfy `read_header_bit`'s precondition, and its backing buffer must be disjoint
+/// from `hdr` and `segments`.
 #[must_use]
 unsafe fn parse_segment_header(
-    br: *mut VP8BitReader,
-    hdr: *mut VP8SegmentHeader,
-    proba: *mut VP8Proba,
+    br: &mut VP8BitReader,
+    hdr: &mut VP8SegmentHeader,
+    segments: &mut [u8; MB_FEATURE_TREE_PROBS],
 ) -> bool {
-    unsafe {
-        debug_assert!(!br.is_null());
-        debug_assert!(!hdr.is_null());
-        (*hdr).use_segment = vp8_get(br, c"global-header".as_ptr()) != 0;
-        if (*hdr).use_segment {
-            (*hdr).update_map = vp8_get(br, c"global-header".as_ptr()) != 0;
-            if vp8_get(br, c"global-header".as_ptr()) != 0 {
-                // update data
-                (*hdr).absolute_delta = vp8_get(br, c"global-header".as_ptr()) != 0;
-                for s in 0..NUM_MB_SEGMENTS {
-                    (*hdr).quantizer[s as usize] = if vp8_get(br, c"global-header".as_ptr()) != 0 {
-                        vp8_get_signed_value(br, 7, c"global-header".as_ptr()) as i8
-                    } else {
-                        0
-                    };
-                }
-                for s in 0..NUM_MB_SEGMENTS {
-                    (*hdr).filter_strength[s as usize] =
-                        if vp8_get(br, c"global-header".as_ptr()) != 0 {
-                            vp8_get_signed_value(br, 6, c"global-header".as_ptr()) as i8
-                        } else {
-                            0
-                        };
-                }
-            }
-            if (*hdr).update_map {
-                for s in 0..MB_FEATURE_TREE_PROBS {
-                    (*proba).segments[s as usize] = if vp8_get(br, c"global-header".as_ptr()) != 0 {
-                        vp8_get_value(br, 8, c"global-header".as_ptr()) as u8
-                    } else {
-                        255u8
-                    };
-                }
-            }
-        } else {
-            (*hdr).update_map = false;
-        }
-        (*br).eof == 0
+    // SAFETY: `br` satisfies `read_header_bit`'s contract per `# Safety`.
+    hdr.use_segment = unsafe { read_header_bit(br) };
+    if !hdr.use_segment {
+        hdr.update_map = false;
+        return br.eof == 0;
     }
+    // SAFETY: `br` remains valid across sequential header bit reads.
+    hdr.update_map = unsafe { read_header_bit(br) };
+    // SAFETY: `br` remains valid across sequential header bit reads.
+    if unsafe { read_header_bit(br) } {
+        // update data
+        // SAFETY: `br` remains valid across sequential header bit reads.
+        hdr.absolute_delta = unsafe { read_header_bit(br) };
+        for quant in &mut hdr.quantizer {
+            // SAFETY: `br` remains valid across sequential header bit reads.
+            *quant = if unsafe { read_header_bit(br) } {
+                // SAFETY: `br` remains valid across sequential header bit reads.
+                (unsafe { read_header_signed(br, 7) }) as i8
+            } else {
+                0
+            };
+        }
+        for strength in &mut hdr.filter_strength {
+            // SAFETY: `br` remains valid across sequential header bit reads.
+            *strength = if unsafe { read_header_bit(br) } {
+                // SAFETY: `br` remains valid across sequential header bit reads.
+                (unsafe { read_header_signed(br, 6) }) as i8
+            } else {
+                0
+            };
+        }
+    }
+    if hdr.update_map {
+        for seg in segments {
+            // SAFETY: `br` remains valid across sequential header bit reads.
+            *seg = if unsafe { read_header_bit(br) } {
+                // SAFETY: `br` remains valid across sequential header bit reads.
+                (unsafe { read_header_value(br, 8) }) as u8
+            } else {
+                255
+            };
+        }
+    }
+    br.eof == 0
 }
 
 /// Paragraph 9.5
-/// If we don't have all the necessary data in 'buf', this function returns
-/// VP8_STATUS_SUSPENDED in incremental decoding, VP8StatusCode::Vp8StatusNotEnoughData
-/// otherwise.
-/// In incremental decoding, this case is not necessarily an error. Still, no
-/// bitreader is ever initialized to make it possible to read unavailable memory.
-/// If we don't even have the partitions' sizes, then VP8StatusCode::Vp8StatusNotEnoughData
-/// is returned, and this is an unrecoverable error.
-/// If the partitions were positioned ok, VP8StatusCode::Vp8StatusOk is returned.
-unsafe fn parse_partitions(dec: *mut VP8Decoder, buf: *const u8, size: size_t) -> VP8StatusCode {
-    unsafe {
-        let br = &mut (*dec).br;
-        let mut sz = buf;
-        let buf_end = buf.add(size);
-
-        (*dec).num_parts_minus_one = (1 << vp8_get_value(br, 2, c"global-header".as_ptr())) - 1;
-        let last_part = (*dec).num_parts_minus_one as size_t;
-        if size < 3 * last_part {
-            // we can't even read the sizes with sz[]! That's a failure.
-            return VP8StatusCode::Vp8StatusNotEnoughData;
-        }
-        let mut part_start = buf.add(last_part * 3);
-        let mut size_left = size - last_part * 3;
-        for p in 0..last_part {
-            let mut psize = (*sz) as size_t
-                | (((*sz.add(1)) as size_t) << 8)
-                | (((*sz.add(2)) as size_t) << 16);
-            if (psize > size_left) {
-                psize = size_left;
-            }
-            if vp8_init_bit_reader((*dec).parts.as_mut_ptr().add(p), part_start, psize) == 0 {
-                return VP8StatusCode::Vp8StatusBitstreamError;
-            }
-            part_start = part_start.add(psize);
-            size_left -= psize;
-            sz = sz.add(3);
-        }
-        if vp8_init_bit_reader((*dec).parts.as_mut_ptr().add(last_part), part_start, size_left) == 0
-        {
+/// If we don't have all the necessary data in `buf`, this function returns `Vp8StatusSuspended` in
+/// incremental decoding and `Vp8StatusNotEnoughData` otherwise. No bitreader is ever initialized
+/// past the end of `buf`. If even the partition sizes are missing, returns
+/// `Vp8StatusNotEnoughData` as an unrecoverable error.
+///
+/// # Safety
+///
+/// The caller must ensure:
+/// - `br` satisfies `read_header_bit`'s precondition and its backing buffer is disjoint from
+///   `num_parts_minus_one` and `parts`.
+/// - `buf_ptr` is non-null, has the same address as `buf.as_ptr()`, and is derived from a single
+///   live allocation valid for pointer offsets in `0..=buf.len()` and reads of `buf.len()`
+///   initialized bytes (retaining the caller's raw provenance rather than `buf`'s narrowed slice
+///   provenance, so incremental remapping can extend the final partition within that allocation).
+/// - Callers reading the initialized entries of `parts` after this call returns must keep
+///   `buf_ptr`'s underlying allocation live and unmutated over every byte read until those bit
+///   readers are cleared, reinitialized, or remapped.
+unsafe fn parse_partitions(
+    br: &mut VP8BitReader,
+    num_parts_minus_one: &mut u32,
+    parts: &mut [VP8BitReader; MAX_NUM_PARTITIONS],
+    incremental: bool,
+    buf_ptr: *const u8,
+    buf: &[u8],
+) -> VP8StatusCode {
+    // SAFETY: `br` satisfies `read_header_value`'s contract per `# Safety`.
+    let last_part = (1usize << unsafe { read_header_value(br, 2) }) - 1;
+    *num_parts_minus_one = last_part as u32;
+    let Some((sizes, mut rest)) = buf.split_at_checked(3 * last_part) else {
+        // We can't even read the partition sizes. That's a failure.
+        return VP8StatusCode::Vp8StatusNotEnoughData;
+    };
+    let mut offset = sizes.len();
+    for (part, size_bytes) in parts[..last_part].iter_mut().zip(sizes.chunks_exact(3)) {
+        let psize =
+            (read_le_u24([size_bytes[0], size_bytes[1], size_bytes[2]]) as usize).min(rest.len());
+        let (part_data, tail) = rest.split_at(psize);
+        // SAFETY: Invariant `offset + rest.len() == buf.len()` keeps `offset <= buf.len() <=
+        // isize::MAX` within `buf_ptr`'s live allocation (including one-past-the-end when empty)
+        // while preserving `buf_ptr`'s full raw provenance.
+        let part_ptr = unsafe { buf_ptr.add(offset) };
+        // SAFETY: `part` is an exclusive `&mut VP8BitReader`, and `part_ptr` shares the address of
+        // `part_data.as_ptr()` (non-null, readable for `part_data.len()` initialized bytes of
+        // `buf`). The post-call lifetime obligation is propagated via `# Safety`.
+        if unsafe { vp8_init_bit_reader(part, part_ptr, part_data.len()) } == 0 {
             return VP8StatusCode::Vp8StatusBitstreamError;
         }
-        if (part_start < buf_end) {
-            return VP8StatusCode::Vp8StatusOk;
-        }
-        if (*dec).incremental {
-            // Init is ok, but there's not enough data
-            VP8StatusCode::Vp8StatusSuspended
-        } else {
-            VP8StatusCode::Vp8StatusNotEnoughData
-        }
+        offset += part_data.len();
+        rest = tail;
+    }
+    // SAFETY: Invariant `offset + rest.len() == buf.len()` keeps `offset <= buf.len() <=
+    // isize::MAX` within `buf_ptr`'s live allocation while preserving `buf_ptr`'s full raw
+    // provenance for incremental remapping.
+    let last_ptr = unsafe { buf_ptr.add(offset) };
+    // SAFETY: `&mut parts[last_part]` is exclusive (`last_part < 8 == MAX_NUM_PARTITIONS`), and
+    // `last_ptr` shares the address of `rest.as_ptr()` (non-null, readable for `rest.len()`
+    // initialized bytes). The post-call lifetime obligation is propagated via `# Safety`.
+    if unsafe { vp8_init_bit_reader(&mut parts[last_part], last_ptr, rest.len()) } == 0 {
+        return VP8StatusCode::Vp8StatusBitstreamError;
+    }
+    if !rest.is_empty() {
+        return VP8StatusCode::Vp8StatusOk;
+    }
+    if incremental {
+        // Init is ok, but there's not enough data.
+        VP8StatusCode::Vp8StatusSuspended
+    } else {
+        VP8StatusCode::Vp8StatusNotEnoughData
     }
 }
 
 /// Paragraph 9.4
+///
+/// # Safety
+///
+/// `br` must satisfy `read_header_bit`'s precondition, and its backing buffer must be disjoint
+/// from `hdr` and `filter_type`.
 #[must_use]
-unsafe fn parse_filter_header(br: *mut VP8BitReader, dec: *mut VP8Decoder) -> bool {
-    unsafe {
-        let hdr = &mut (*dec).filter_hdr;
-        (*hdr).simple = vp8_get(br, c"global-header".as_ptr()) != 0;
-        (*hdr).level = vp8_get_value(br, 6, c"global-header".as_ptr()) as c_int;
-        (*hdr).sharpness = vp8_get_value(br, 3, c"global-header".as_ptr()) as c_int;
-        (*hdr).use_lf_delta = vp8_get(br, c"global-header".as_ptr()) != 0;
-        if (*hdr).use_lf_delta {
-            // update lf-delta?
-            if vp8_get(br, c"global-header".as_ptr()) != 0 {
-                for i in 0..NUM_REF_LF_DELTAS {
-                    if vp8_get(br, c"global-header".as_ptr()) != 0 {
-                        (*hdr).ref_lf_delta[i as usize] =
-                            vp8_get_signed_value(br, 6, c"global-header".as_ptr());
-                    }
-                }
-                for i in 0..NUM_MODE_LF_DELTAS {
-                    if vp8_get(br, c"global-header".as_ptr()) != 0 {
-                        (*hdr).mode_lf_delta[i as usize] =
-                            vp8_get_signed_value(br, 6, c"global-header".as_ptr());
-                    }
-                }
+unsafe fn parse_filter_header(
+    br: &mut VP8BitReader,
+    hdr: &mut VP8FilterHeader,
+    filter_type: &mut c_int,
+) -> bool {
+    // SAFETY: `br` satisfies `read_header_bit`'s contract per `# Safety`.
+    hdr.simple = unsafe { read_header_bit(br) };
+    // SAFETY: `br` remains valid across sequential header bit reads.
+    hdr.level = unsafe { read_header_value(br, 6) } as c_int;
+    // SAFETY: `br` remains valid across sequential header bit reads.
+    hdr.sharpness = unsafe { read_header_value(br, 3) } as c_int;
+    // SAFETY: `br` remains valid across sequential header bit reads.
+    hdr.use_lf_delta = unsafe { read_header_bit(br) };
+    // SAFETY: `br` remains valid across sequential header bit reads.
+    if hdr.use_lf_delta && unsafe { read_header_bit(br) } {
+        for delta in &mut hdr.ref_lf_delta {
+            // SAFETY: `br` remains valid across sequential header bit reads.
+            if unsafe { read_header_bit(br) } {
+                // SAFETY: `br` remains valid across sequential header bit reads.
+                *delta = unsafe { read_header_signed(br, 6) };
             }
         }
-        (*dec).filter_type = if ((*hdr).level == 0) {
-            0
-        } else if (*hdr).simple {
-            1
-        } else {
-            2
-        };
-        (*br).eof == 0
+        for delta in &mut hdr.mode_lf_delta {
+            // SAFETY: `br` remains valid across sequential header bit reads.
+            if unsafe { read_header_bit(br) } {
+                // SAFETY: `br` remains valid across sequential header bit reads.
+                *delta = unsafe { read_header_signed(br, 6) };
+            }
+        }
+    }
+    *filter_type = if hdr.level == 0 {
+        0
+    } else if hdr.simple {
+        1
+    } else {
+        2
+    };
+    br.eof == 0
+}
+
+fn decode_frame_header(tag: [u8; 3]) -> VP8FrameHeader {
+    let bits = read_le_u24(tag);
+    VP8FrameHeader {
+        key_frame: u8::from((bits & 1) == 0),
+        profile: ((bits >> 1) & 7) as u8,
+        show: ((bits >> 4) & 1) as u8,
+        partition_length: bits >> 5,
     }
 }
 
+fn apply_keyframe_header(
+    raw: &[u8; 7],
+    pic_hdr: &mut VP8PictureHeader,
+    mb_w: &mut c_int,
+    mb_h: &mut c_int,
+    io: &mut VP8Io,
+) -> Result<(), (VP8StatusCode, &'static CStr)> {
+    if !check_signature(raw) {
+        return Err((VP8StatusCode::Vp8StatusBitstreamError, c"Bad code word"));
+    }
+    pic_hdr.width = u16::from_le_bytes([raw[3], raw[4]]) & 0x3fff;
+    pic_hdr.xscale = raw[4] >> 6; // ratio: 1, 5/4, 5/3, or 2
+    pic_hdr.height = u16::from_le_bytes([raw[5], raw[6]]) & 0x3fff;
+    pic_hdr.yscale = raw[6] >> 6;
+
+    let width = c_int::from(pic_hdr.width);
+    let height = c_int::from(pic_hdr.height);
+    *mb_w = (width + 15) >> 4;
+    *mb_h = (height + 15) >> 4;
+
+    // Setup default output area (can be later modified during io.setup()).
+    io.width = width;
+    io.height = height;
+    // IMPORTANT! Use sane dimensions in crop* and scaled* fields so they can be used
+    // interchangeably without always testing for 'use_cropping'.
+    io.use_cropping = 0;
+    io.crop_top = 0;
+    io.crop_left = 0;
+    io.crop_right = width;
+    io.crop_bottom = height;
+    io.use_scaling = 0;
+    io.scaled_width = width;
+    io.scaled_height = height;
+    io.mb_w = width; // for soundness
+    io.mb_h = height; // ditto
+    Ok(())
+}
+
+/// # Safety
+///
+/// The caller must ensure that `dec` is non-null, aligned, and points to a live, initialized
+/// `VP8Decoder` with exclusive access to its header, bit-reader, quantizer, probability, and
+/// `ready` fields (and readable, unmutated `incremental`), with no references into `*dec`
+/// currently live, and that `dec` is disjoint from `io` and `data`. `data_ptr` must be non-null,
+/// share the address of `data.as_ptr()`, and derive from a single live allocation valid for
+/// pointer offsets in `0..=data.len()` and reads of `data.len()` initialized bytes (retaining the
+/// caller's raw provenance rather than `data`'s narrowed slice provenance). Callers that
+/// subsequently read `(*dec).br` or `(*dec).parts` after this call returns must keep `data_ptr`'s
+/// backing allocation live and unmutated over every byte read until those bit readers are cleared,
+/// reinitialized, or remapped.
+unsafe fn parse_headers(
+    dec: *mut VP8Decoder,
+    io: &mut VP8Io,
+    data_ptr: *const u8,
+    data: &[u8],
+) -> Result<(), (VP8StatusCode, &'static CStr)> {
+    let Some((&tag, mut rest)) = data.split_first_chunk::<3>() else {
+        return Err((VP8StatusCode::Vp8StatusNotEnoughData, c"Truncated header."));
+    };
+    let mut offset = 3usize;
+    if rest.is_empty() {
+        return Err((VP8StatusCode::Vp8StatusNotEnoughData, c"Truncated header."));
+    }
+
+    // Paragraph 9.1
+    let frm_hdr = decode_frame_header(tag);
+    let is_key_frame = frm_hdr.key_frame != 0;
+    let profile = frm_hdr.profile;
+    let show = frm_hdr.show;
+    let partition_length = frm_hdr.partition_length as usize;
+    // SAFETY: `dec` is non-null, aligned, and `(*dec).frm_hdr` is writable and exclusively
+    // accessible per `# Safety`.
+    unsafe { (&raw mut (*dec).frm_hdr).write(frm_hdr) };
+    if profile > 3 {
+        return Err((VP8StatusCode::Vp8StatusBitstreamError, c"Incorrect keyframe parameters."));
+    }
+    if show == 0 {
+        return Err((VP8StatusCode::Vp8StatusUnsupportedFeature, c"Frame not displayable."));
+    }
+
+    if is_key_frame {
+        // Paragraph 9.2
+        let Some((pic_bytes, tail)) = rest.split_first_chunk::<7>() else {
+            return Err((VP8StatusCode::Vp8StatusNotEnoughData, c"cannot parse picture header"));
+        };
+        // SAFETY: `pic_hdr`, `mb_w`, and `mb_h` are disjoint initialized fields of `*dec`,
+        // exclusively accessible per `# Safety`.
+        let pic_hdr = unsafe { &mut *(&raw mut (*dec).pic_hdr) };
+        // SAFETY: Disjoint from `pic_hdr` and `mb_h`; exclusively accessible per `# Safety`.
+        let mb_w = unsafe { &mut *(&raw mut (*dec).mb_w) };
+        // SAFETY: Disjoint from `pic_hdr` and `mb_w`; exclusively accessible per `# Safety`.
+        let mb_h = unsafe { &mut *(&raw mut (*dec).mb_h) };
+        apply_keyframe_header(pic_bytes, pic_hdr, mb_w, mb_h, io)?;
+        rest = tail;
+        offset += 7;
+
+        // SAFETY: Prior disjoint borrows have ended; `(*dec).proba` is initialized and exclusively
+        // accessible for this call per `# Safety`.
+        vp8_reset_proba(unsafe { &mut *(&raw mut (*dec).proba) });
+        // SAFETY: Prior `proba` borrow has ended; `(*dec).segment_hdr` is initialized and
+        // exclusively accessible per `# Safety`.
+        reset_segment_header(unsafe { &mut *(&raw mut (*dec).segment_hdr) });
+    }
+
+    // Check that partition #0 is complete and bind dec.br to this partition only.
+    let Some((part0, part_rest)) = rest.split_at_checked(partition_length) else {
+        return Err((VP8StatusCode::Vp8StatusNotEnoughData, c"bad partition length"));
+    };
+    let part0_offset = offset;
+    let part_rest_offset = offset + part0.len();
+
+    // Scope all disjoint field borrows strictly before whole-decoder helper calls below.
+    {
+        // SAFETY: No other reference into `*dec` is live; `(*dec).br` is initialized and
+        // exclusively accessible per `# Safety`.
+        let br = unsafe { &mut *(&raw mut (*dec).br) };
+        // SAFETY: `part0_offset <= data.len() <= isize::MAX` (bounded by the checked splits
+        // above), so `data_ptr.add(part0_offset)` stays within `data_ptr`'s live allocation while
+        // preserving `data_ptr`'s raw provenance for incremental remapping.
+        let part0_ptr = unsafe { data_ptr.add(part0_offset) };
+        // SAFETY: `br` is exclusive, and `part0_ptr` shares the address of `part0.as_ptr()`
+        // (non-null, readable for `part0.len()` initialized bytes of `data`). The post-call
+        // lifetime obligation is propagated via `# Safety`.
+        if unsafe { vp8_init_bit_reader(br, part0_ptr, part0.len()) } == 0 {
+            return Err((VP8StatusCode::Vp8StatusBitstreamError, c"cannot initialize bitreader"));
+        }
+        if is_key_frame {
+            // SAFETY: `br` was just initialized on live slice `part0`.
+            let colorspace = u8::from(unsafe { read_header_bit(br) });
+            // SAFETY: `br` remains valid across sequential header bit reads.
+            let clamp_type = u8::from(unsafe { read_header_bit(br) });
+            // SAFETY: `(*dec).pic_hdr.colorspace` is disjoint from `br` and writable per `# Safety`.
+            unsafe { (&raw mut (*dec).pic_hdr.colorspace).write(colorspace) };
+            // SAFETY: `(*dec).pic_hdr.clamp_type` is disjoint from `br` and writable per `# Safety`.
+            unsafe { (&raw mut (*dec).pic_hdr.clamp_type).write(clamp_type) };
+        }
+        // SAFETY: `segment_hdr` is disjoint from `br` and `proba.segments`, initialized, and
+        // exclusively accessible per `# Safety`.
+        let segment_hdr = unsafe { &mut *(&raw mut (*dec).segment_hdr) };
+        // SAFETY: `proba.segments` is disjoint from `br` and `segment_hdr`, initialized, and
+        // exclusively accessible per `# Safety`.
+        let segments = unsafe { &mut *(&raw mut (*dec).proba.segments) };
+        // SAFETY: `br` backs live slice `part0`, disjoint from `*dec` fields per `# Safety`.
+        if !unsafe { parse_segment_header(br, segment_hdr, segments) } {
+            return Err((VP8StatusCode::Vp8StatusBitstreamError, c"cannot parse segment header"));
+        }
+        // Filter specs.
+        // SAFETY: `filter_hdr` is disjoint from `br` and `filter_type`, initialized, and
+        // exclusively accessible per `# Safety`.
+        let filter_hdr = unsafe { &mut *(&raw mut (*dec).filter_hdr) };
+        // SAFETY: `filter_type` is disjoint from `br` and `filter_hdr`, initialized, and
+        // exclusively accessible per `# Safety`.
+        let filter_type = unsafe { &mut *(&raw mut (*dec).filter_type) };
+        // SAFETY: `br` backs live slice `part0`, disjoint from `*dec` fields per `# Safety`.
+        if !unsafe { parse_filter_header(br, filter_hdr, filter_type) } {
+            return Err((VP8StatusCode::Vp8StatusBitstreamError, c"cannot parse filter header"));
+        }
+        // SAFETY: `num_parts_minus_one` is disjoint from `br` and `parts`, initialized, and
+        // exclusively accessible per `# Safety`.
+        let num_parts_minus_one = unsafe { &mut *(&raw mut (*dec).num_parts_minus_one) };
+        // SAFETY: `parts` is disjoint from `br` and `num_parts_minus_one`, initialized, and
+        // exclusively accessible per `# Safety`.
+        let parts = unsafe { &mut *(&raw mut (*dec).parts) };
+        // SAFETY: `incremental` is disjoint from active mutable borrows, initialized, and readable
+        // with no concurrent mutation per `# Safety`.
+        let incremental = unsafe { (&raw const (*dec).incremental).read() };
+        // SAFETY: `part_rest_offset + part_rest.len() == data.len() <= isize::MAX`, so
+        // `data_ptr.add(part_rest_offset)` stays within `data_ptr`'s live allocation while
+        // preserving `data_ptr`'s full raw provenance.
+        let part_rest_ptr = unsafe { data_ptr.add(part_rest_offset) };
+        // SAFETY: `br` backs live `part0`, and `part_rest_ptr` shares the address of
+        // `part_rest.as_ptr()` with raw allocation provenance from `data_ptr`, both disjoint from
+        // `*dec` fields per `# Safety`. The post-call lifetime obligation is propagated via
+        // `# Safety`.
+        let status = unsafe {
+            parse_partitions(br, num_parts_minus_one, parts, incremental, part_rest_ptr, part_rest)
+        };
+        if status != VP8StatusCode::Vp8StatusOk {
+            return Err((status, c"cannot parse partitions"));
+        }
+    }
+
+    // Quantizer change.
+    // SAFETY: All field references into `*dec` above have been dropped, `(*dec).br` holds a valid
+    // bit reader over live `part0`, and `dec` has exclusive access to its header/quantizer fields.
+    unsafe { vp8_parse_quant(dec) };
+
+    // Frame buffer marking.
+    if !is_key_frame {
+        return Err((VP8StatusCode::Vp8StatusUnsupportedFeature, c"Not a key frame."));
+    }
+
+    {
+        // SAFETY: Re-borrowed fresh after `vp8_parse_quant` returned; no other reference into
+        // `*dec` is live.
+        let br = unsafe { &mut *(&raw mut (*dec).br) };
+        // Ignore the value of 'update_proba'.
+        // SAFETY: `br` remains valid over live slice `part0`.
+        let _ = unsafe { read_header_bit(br) };
+    }
+
+    // SAFETY: Projected fresh from `dec` after dropping `br` above; `vp8_parse_proba` explicitly
+    // permits `br_ptr == &raw mut (*dec).br`.
+    let br_ptr = unsafe { &raw mut (*dec).br };
+    // SAFETY: No reference into `*dec` is live; `br_ptr` holds valid bit-reader state over live
+    // `part0`, and `proba`, `use_skip_proba`, and `skip_p` are initialized and exclusive.
+    unsafe { vp8_parse_proba(br_ptr, dec) };
+
+    // Sanitized state.
+    // SAFETY: `vp8_parse_proba` has returned; `(*dec).ready` is writable and exclusive.
+    unsafe { (&raw mut (*dec).ready).write(true) };
+    Ok(())
+}
+
 // Topmost call
-/// Decode the VP8 frame header. Returns true if ok.
-/// Note: 'io->data' must be pointing to the start of the VP8 frame header.
+/// Decode the VP8 frame header. Returns `1` if ok, `0` on error.
+/// Note: `io.data` must point to the start of the VP8 frame header.
+///
+/// # Safety
+///
+/// - If `dec` is non-null, it must be aligned and point to a live, initialized `VP8Decoder` with
+///   exclusive access to its status, header, bit-reader, quantizer, and probability fields (and
+///   readable, unmutated `incremental`) for the duration of the call.
+/// - If `io` is non-null, it must be aligned, point to a live, initialized `VP8Io` with exclusive
+///   access for the duration of the call, and be disjoint from `*dec`.
+/// - If `io` is non-null, `4 <= (*io).data_size <= isize::MAX`, and `(*io).data` is non-null,
+///   `(*io).data` must be valid for reads of `(*io).data_size` initialized bytes within a single
+///   live allocation, disjoint from `*dec` and `*io`, and remain live and unmutated over every
+///   byte read during this call and until `(*dec).br` and `(*dec).parts` are cleared,
+///   reinitialized, or remapped.
+// SAFETY: `prefix!(VP8GetHeaders)` yields the crate's globally unique symbol matching
+// `VP8GetHeaders()` in `src/dec/vp8_dec.h`.
 #[unsafe(export_name = prefix!(VP8GetHeaders))]
 pub unsafe extern "C" fn vp8_get_headers(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
-    unsafe {
-        if dec.is_null() {
-            return 0;
-        }
-        set_ok(dec);
-        if io.is_null() {
-            return vp8_set_error(
+    if dec.is_null() {
+        return 0;
+    }
+    // SAFETY: `dec` is non-null (checked above), and `# Safety` guarantees `(*dec).status` is
+    // aligned, live, and valid for writes with no concurrent reads or writes during this call.
+    unsafe { (&raw mut (*dec).status).write(VP8StatusCode::Vp8StatusOk) };
+    // SAFETY: `(*dec).error_msg` is aligned, live, and valid for writes with no concurrent reads
+    // or writes during this call per `# Safety`.
+    unsafe { (&raw mut (*dec).error_msg).write(c"OK".as_ptr()) };
+    if io.is_null() {
+        // SAFETY: `dec` is non-null and satisfies `vp8_set_error`'s `# Safety` contract.
+        return unsafe {
+            vp8_set_error(
                 dec,
                 VP8StatusCode::Vp8StatusInvalidParam,
                 c"null VP8Io passed to VP8GetHeaders()".as_ptr(),
-            );
-        }
-        let mut buf = (*io).data as *mut u8;
-        let mut buf_size = (*io).data_size;
-        if buf_size < 4 {
-            return vp8_set_error(
+            )
+        };
+    }
+    // SAFETY: `io` is non-null (checked above), aligned, live, initialized, exclusively accessible
+    // for the call, and disjoint from `*dec` per `# Safety`.
+    let io_ref = unsafe { &mut *io };
+    let data_ptr = io_ref.data;
+    let data_size = io_ref.data_size;
+    if data_size < 4 {
+        // SAFETY: No reference into `*dec` is live; `dec` satisfies `vp8_set_error`'s contract.
+        return unsafe {
+            vp8_set_error(dec, VP8StatusCode::Vp8StatusNotEnoughData, c"Truncated header.".as_ptr())
+        };
+    }
+    if data_ptr.is_null() || data_size > isize::MAX as usize {
+        // SAFETY: No reference into `*dec` is live; `dec` satisfies `vp8_set_error`'s contract.
+        return unsafe {
+            vp8_set_error(
                 dec,
-                VP8StatusCode::Vp8StatusNotEnoughData,
-                c"Truncated header.".as_ptr(),
-            );
+                VP8StatusCode::Vp8StatusInvalidParam,
+                c"null or oversized data passed to VP8GetHeaders()".as_ptr(),
+            )
+        };
+    }
+    // SAFETY: `data_ptr` is non-null, `u8` has alignment 1, `4 <= data_size <= isize::MAX`
+    // (checked above), and `# Safety` guarantees `data_size` initialized readable bytes in one
+    // live allocation disjoint from `*dec` and `*io` with no concurrent mutation.
+    let data = unsafe { slice::from_raw_parts(data_ptr, data_size) };
+    // SAFETY: No reference into `*dec` is live; `dec`, `io_ref`, `data_ptr`, and `data` satisfy
+    // `parse_headers`'s `# Safety` contract, retaining `data_ptr`'s raw provenance copied from
+    // `io.data` before slicing and propagating the post-call lifetime obligation until `(*dec).br`
+    // and `(*dec).parts` are cleared, reinitialized, or remapped.
+    match unsafe { parse_headers(dec, io_ref, data_ptr, data) } {
+        Ok(()) => 1,
+        Err((code, msg)) => {
+            // SAFETY: `parse_headers` dropped all references into `*dec`; `dec` satisfies
+            // `vp8_set_error`'s contract and `msg` is a `'static` NUL-terminated literal.
+            unsafe { vp8_set_error(dec, code, msg.as_ptr()) }
         }
-
-        // Paragraph 9.1
-        let frm_hdr = &raw mut (*dec).frm_hdr;
-        {
-            let bits =
-                (*buf) as u32 | (((*buf.add(1)) as u32) << 8) | (((*buf.add(2)) as u32) << 16);
-            (*frm_hdr).key_frame = if (bits & 1) == 0 { 1 } else { 0 };
-            (*frm_hdr).profile = ((bits >> 1) & 7) as u8;
-            (*frm_hdr).show = ((bits >> 4) & 1) as u8;
-            (*frm_hdr).partition_length = (bits >> 5);
-            if (*frm_hdr).profile > 3 {
-                return vp8_set_error(
-                    dec,
-                    VP8StatusCode::Vp8StatusBitstreamError,
-                    c"Incorrect keyframe parameters.".as_ptr(),
-                );
-            }
-            if (*frm_hdr).show == 0 {
-                return vp8_set_error(
-                    dec,
-                    VP8StatusCode::Vp8StatusUnsupportedFeature,
-                    c"Frame not displayable.".as_ptr(),
-                );
-            }
-            buf = buf.add(3);
-            buf_size -= 3;
-        }
-
-        let pic_hdr = &raw mut (*dec).pic_hdr;
-        if (*frm_hdr).key_frame != 0 {
-            // Paragraph 9.2
-            if buf_size < 7 {
-                return vp8_set_error(
-                    dec,
-                    VP8StatusCode::Vp8StatusNotEnoughData,
-                    c"cannot parse picture header".as_ptr(),
-                );
-            }
-            if vp8_check_signature(buf, buf_size) == 0 {
-                return vp8_set_error(
-                    dec,
-                    VP8StatusCode::Vp8StatusBitstreamError,
-                    c"Bad code word".as_ptr(),
-                );
-            }
-            (*pic_hdr).width = (((*buf.add(4) as u16) << 8) | (*buf.add(3) as u16)) & 0x3fff;
-            (*pic_hdr).xscale = ((*buf.add(4)) >> 6) as u8; // ratio: 1, 5/4 5/3 or 2
-            (*pic_hdr).height = (((*buf.add(6) as u16) << 8) | (*buf.add(5) as u16)) & 0x3fff;
-            (*pic_hdr).yscale = ((*buf.add(6)) >> 6) as u8;
-            buf = buf.add(7);
-            buf_size -= 7;
-
-            (*dec).mb_w = (((*pic_hdr).width as c_int) + 15) >> 4;
-            (*dec).mb_h = (((*pic_hdr).height as c_int) + 15) >> 4;
-
-            // Setup default output area (can be later modified during (*io).setup())
-            (*io).width = (*pic_hdr).width as c_int;
-            (*io).height = (*pic_hdr).height as c_int;
-            // IMPORTANT! use some sane dimensions in crop* and scaled* fields.
-            // So they can be used interchangeably without always testing for
-            // 'use_cropping'.
-            (*io).use_cropping = 0;
-            (*io).crop_top = 0;
-            (*io).crop_left = 0;
-            (*io).crop_right = (*io).width;
-            (*io).crop_bottom = (*io).height;
-            (*io).use_scaling = 0;
-            (*io).scaled_width = (*io).width;
-            (*io).scaled_height = (*io).height;
-
-            (*io).mb_w = (*io).width; // for soundness
-            (*io).mb_h = (*io).height; // ditto
-
-            vp8_reset_proba(&mut (*dec).proba);
-            reset_segment_header(&mut (*dec).segment_hdr);
-        }
-
-        // Check if we have all the partition #0 available, and initialize (*dec).br
-        // to read this partition (and this partition only).
-        if (*frm_hdr).partition_length as usize > buf_size {
-            return vp8_set_error(
-                dec,
-                VP8StatusCode::Vp8StatusNotEnoughData,
-                c"bad partition length".as_ptr(),
-            );
-        }
-
-        let br = &raw mut (*dec).br;
-        if vp8_init_bit_reader(br, buf, (*frm_hdr).partition_length as usize) == 0 {
-            return vp8_set_error(
-                dec,
-                VP8StatusCode::Vp8StatusBitstreamError,
-                c"cannot initialize bitreader".as_ptr(),
-            );
-        }
-        buf = buf.add((*frm_hdr).partition_length as usize);
-        buf_size -= (*frm_hdr).partition_length as usize;
-
-        if (*frm_hdr).key_frame != 0 {
-            (*pic_hdr).colorspace = vp8_get(br, c"global-header".as_ptr()) as u8;
-            (*pic_hdr).clamp_type = vp8_get(br, c"global-header".as_ptr()) as u8;
-        }
-        if !parse_segment_header(br, &mut (*dec).segment_hdr, &mut (*dec).proba) {
-            return vp8_set_error(
-                dec,
-                VP8StatusCode::Vp8StatusBitstreamError,
-                c"cannot parse segment header".as_ptr(),
-            );
-        }
-        // Filter specs
-        if !parse_filter_header(br, dec) {
-            return vp8_set_error(
-                dec,
-                VP8StatusCode::Vp8StatusBitstreamError,
-                c"cannot parse filter header".as_ptr(),
-            );
-        }
-        let status = parse_partitions(dec, buf, buf_size);
-        if status != VP8StatusCode::Vp8StatusOk {
-            return vp8_set_error(dec, status, c"cannot parse partitions".as_ptr());
-        }
-
-        // quantizer change
-        vp8_parse_quant(dec);
-
-        // Frame buffer marking
-        if (*frm_hdr).key_frame == 0 {
-            return vp8_set_error(
-                dec,
-                VP8StatusCode::Vp8StatusUnsupportedFeature,
-                c"Not a key frame.".as_ptr(),
-            );
-        }
-
-        vp8_get(br, c"global-header".as_ptr()); // ignore the value of 'update_proba'
-
-        vp8_parse_proba(br, dec);
-
-        // sanitized state
-        (*dec).ready = true;
-        1
     }
 }
 
 //------------------------------------------------------------------------------
 // Residual decoding (Paragraph 13.2 / 13.3)
 
-const CAT3: [u8; 4] = [173, 148, 140, 0];
-const CAT4: [u8; 5] = [176, 155, 140, 135, 0];
-const CAT5: [u8; 6] = [180, 157, 141, 134, 130, 0];
-const CAT6: [u8; 12] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0];
-const CAT3456: [&'static [u8]; 4] = [&CAT3, &CAT4, &CAT5, &CAT6];
+const CAT3: [u8; 3] = [173, 148, 140];
+const CAT4: [u8; 4] = [176, 155, 140, 135];
+const CAT5: [u8; 5] = [180, 157, 141, 134, 130];
+const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
+const CAT3456: [&[u8]; 4] = [&CAT3, &CAT4, &CAT5, &CAT6];
 const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
-/// See section 13-2: https://datatracker.ietf.org/doc/html/rfc6386#section-13.2
+/// # Safety
+///
+/// `br` must satisfy `read_header_bit`'s internal buffer-validity precondition.
 #[inline(always)]
-unsafe fn get_large_value(
-    /* WEBP_RESTRICT */ br: *mut VP8BitReader,
-    /* WEBP_RESTRICT */ p: *const u8,
-) -> c_int {
-    unsafe {
-        let mut v: c_int = 0;
-        if vp8_get_bit(br, *p.add(3) as c_int, c"coeffs".as_ptr()) == 0 {
-            if vp8_get_bit(br, *p.add(4) as c_int, c"coeffs".as_ptr()) == 0 {
-                v = 2;
-            } else {
-                v = 3 + vp8_get_bit(br, *p.add(5) as c_int, c"coeffs".as_ptr());
-            }
+unsafe fn read_coeff_bit<const USE_ALT: bool>(br: &mut VP8BitReader, prob: u8) -> c_int {
+    if USE_ALT {
+        // SAFETY: Caller guarantees `br` holds valid readable buffer pointers and `COEFFS_LABEL`
+        // is a `'static` NUL-terminated C string literal.
+        unsafe { vp8_get_bit_alt(br, c_int::from(prob), COEFFS_LABEL) }
+    } else {
+        // SAFETY: Same `br` and static label invariants as `vp8_get_bit_alt`.
+        unsafe { vp8_get_bit(br, c_int::from(prob), COEFFS_LABEL) }
+    }
+}
+
+/// See section 13.2: https://datatracker.ietf.org/doc/html/rfc6386#section-13.2
+///
+/// # Safety
+///
+/// The caller must ensure `br` satisfies `read_header_bit`'s internal buffer-validity
+/// precondition.
+#[inline(always)]
+unsafe fn get_large_value(br: &mut VP8BitReader, p: &VP8ProbaArray) -> c_int {
+    // SAFETY: `br` satisfies `read_coeff_bit`'s contract per `# Safety`.
+    if unsafe { read_coeff_bit::<false>(br, p[3]) } == 0 {
+        // SAFETY: `br` remains valid across sequential coefficient bit reads.
+        return if unsafe { read_coeff_bit::<false>(br, p[4]) } == 0 {
+            2
         } else {
-            if vp8_get_bit(br, *p.add(6) as c_int, c"coeffs".as_ptr()) == 0 {
-                if vp8_get_bit(br, *p.add(7) as c_int, c"coeffs".as_ptr()) == 0 {
-                    v = 5 + vp8_get_bit(br, 159, c"coeffs".as_ptr());
-                } else {
-                    v = 7 + 2 * vp8_get_bit(br, 165, c"coeffs".as_ptr());
-                    v += vp8_get_bit(br, 145, c"coeffs".as_ptr());
-                }
-            } else {
-                let bit1 = vp8_get_bit(br, *p.add(8) as c_int, c"coeffs".as_ptr());
-                let bit0 =
-                    vp8_get_bit(br, *p.offset(9 + bit1 as isize) as c_int, c"coeffs".as_ptr());
-                let cat = 2 * bit1 + bit0;
-                v = 0;
-                for &tab in CAT3456[cat as usize] {
-                    if tab == 0 {
-                        break;
-                    }
-                    v += v + vp8_get_bit(br, tab as c_int, c"coeffs".as_ptr());
-                }
-                v += 3 + (8 << cat);
-            }
-        }
-        v
+            // SAFETY: `br` remains valid across sequential coefficient bit reads.
+            3 + unsafe { read_coeff_bit::<false>(br, p[5]) }
+        };
     }
+    // SAFETY: `br` remains valid across sequential coefficient bit reads.
+    if unsafe { read_coeff_bit::<false>(br, p[6]) } == 0 {
+        // SAFETY: `br` remains valid across sequential coefficient bit reads.
+        return if unsafe { read_coeff_bit::<false>(br, p[7]) } == 0 {
+            // SAFETY: `br` remains valid across sequential coefficient bit reads.
+            5 + unsafe { read_coeff_bit::<false>(br, 159) }
+        } else {
+            // SAFETY: `br` remains valid across sequential coefficient bit reads.
+            let hi = unsafe { read_coeff_bit::<false>(br, 165) };
+            // SAFETY: `br` remains valid across sequential coefficient bit reads.
+            let lo = unsafe { read_coeff_bit::<false>(br, 145) };
+            7 + 2 * hi + lo
+        };
+    }
+    // SAFETY: `br` remains valid across sequential coefficient bit reads.
+    let bit1 = unsafe { read_coeff_bit::<false>(br, p[8]) };
+    // SAFETY: `br` remains valid; `vp8_get_bit` yields `0` or `1`, so `9 + bit1` is in `9..=10`.
+    let bit0 = unsafe { read_coeff_bit::<false>(br, p[9 + bit1 as usize]) };
+    let cat = (2 * bit1 + bit0) as usize;
+    let mut v = 0;
+    for &tab in CAT3456[cat] {
+        // SAFETY: `br` remains valid across sequential coefficient bit reads.
+        v += v + unsafe { read_coeff_bit::<false>(br, tab) };
+    }
+    v + 3 + (8 << cat)
 }
 
-/// Returns the position of the last non-zero coeff plus one
-unsafe fn get_coeffs_fast(
-    /* WEBP_RESTRICT */ br: *mut VP8BitReader,
-    prob: *const *const VP8BandProbas,
-    ctx: c_int,
-    // dq: QuantT, // TODO: b/425837989 - Use QuantT after refactoring
-    dq: *const c_int,
-    mut n: c_int,
-    /* WEBP_RESTRICT */ out: *mut i16,
+/// Returns the position of the last non-zero coeff plus one. When `USE_ALT` is true, reads tree
+/// control bits with `vp8_get_bit_alt` (targeting platforms with slow SSSE3), matching C
+/// `GetCoeffsAlt`. Panics if `n < 16` and `ctx >= NUM_CTX`.
+///
+/// # Safety
+///
+/// `br` must satisfy `read_header_bit`'s precondition, and its backing buffer must be disjoint
+/// from `out`.
+unsafe fn get_coeffs<const USE_ALT: bool>(
+    br: &mut VP8BitReader,
+    prob: &[&VP8BandProbas; 17],
+    ctx: usize,
+    dq: &QuantT,
+    mut n: usize,
+    out: &mut [i16; 16],
 ) -> c_int {
-    unsafe {
-        let mut p = (**prob.offset(n as isize)).probas[ctx as usize].as_ptr();
-        while n < 16 {
-            if vp8_get_bit(br, *p.add(0) as c_int, c"coeffs".as_ptr()) == 0 {
-                return n; // previous coeff was last non-zero coeff
-            }
-            while vp8_get_bit(br, *p.add(1) as c_int, c"coeffs".as_ptr()) == 0 {
-                // sequence of zero coeffs
-                n += 1;
-                p = (**prob.offset(n as isize)).probas[0].as_ptr();
-                if (n == 16) {
-                    return 16;
-                }
-            }
-            {
-                // non zero coeff
-                let p_ctx = (**prob.offset(n as isize + 1)).probas.as_ptr();
-                let mut v: c_int = 0;
-                if vp8_get_bit(br, *p.add(2) as c_int, c"coeffs".as_ptr()) == 0 {
-                    v = 1;
-                    p = (*p_ctx.add(1)).as_ptr();
-                } else {
-                    v = get_large_value(br, p);
-                    p = (*p_ctx.add(2)).as_ptr();
-                }
-                *out.add(ZIGZAG[n as usize] as usize) = (vp8_get_signed(br, v, c"coeffs".as_ptr())
-                    .wrapping_mul(*dq.add(if n > 0 { 1 } else { 0 })))
-                    as i16;
-            }
-
-            n += 1;
-        }
-
-        16
+    if n >= 16 {
+        return 16;
     }
+    let mut p: &VP8ProbaArray = &prob[n].probas[ctx];
+    while n < 16 {
+        // SAFETY: `br` satisfies `read_coeff_bit`'s contract per `# Safety`.
+        if unsafe { read_coeff_bit::<USE_ALT>(br, p[0]) } == 0 {
+            return n as c_int; // previous coeff was last non-zero coeff
+        }
+        // SAFETY: `br` remains valid across sequential coefficient bit reads.
+        while unsafe { read_coeff_bit::<USE_ALT>(br, p[1]) } == 0 {
+            // sequence of zero coeffs
+            n += 1;
+            if n == 16 {
+                return 16;
+            }
+            p = &prob[n].probas[0];
+        }
+        // non-zero coeff
+        let p_ctx = &prob[n + 1].probas;
+        // SAFETY: `br` remains valid across sequential coefficient bit reads.
+        let v = if unsafe { read_coeff_bit::<USE_ALT>(br, p[2]) } == 0 {
+            p = &p_ctx[1];
+            1
+        } else {
+            // SAFETY: `br` remains valid across sequential coefficient bit reads.
+            let v = unsafe { get_large_value(br, p) };
+            p = &p_ctx[2];
+            v
+        };
+        // Note: `vp8_get_signed` is declared safe despite dereferencing `br`'s raw buffer
+        // pointers; `# Safety` supplies that precondition and `COEFFS_LABEL` is `'static`.
+        let signed = vp8_get_signed(br, v, COEFFS_LABEL);
+        out[usize::from(ZIGZAG[n])] = signed.wrapping_mul(dq[usize::from(n > 0)]) as i16;
+        n += 1;
+    }
+    16
 }
 
-/// This version of GetCoeffs() uses VP8GetBitAlt() which is an alternate version
-/// of VP8GetBitAlt() targeting specific platforms.
-unsafe fn get_coeffs_alt(
-    /* WEBP_RESTRICT */ br: *mut VP8BitReader,
-    prob: *const *const VP8BandProbas,
-    ctx: c_int,
-    // dq: QuantT, // TODO: b/425837989 - Use QuantT after refactoring
-    dq: *const c_int,
-    mut n: c_int,
-    /* WEBP_RESTRICT */ out: *mut i16,
-) -> c_int {
-    unsafe {
-        let mut p = (**prob.offset(n as isize)).probas[ctx as usize].as_ptr();
-        while n < 16 {
-            if vp8_get_bit_alt(br, *p.add(0) as c_int, c"coeffs".as_ptr()) == 0 {
-                return n; // previous coeff was last non-zero coeff
-            }
-            while vp8_get_bit_alt(br, *p.add(1) as c_int, c"coeffs".as_ptr()) == 0 {
-                // sequence of zero coeffs
-                n += 1;
-                p = (**prob.offset(n as isize)).probas[0].as_ptr();
-                if (n == 16) {
-                    return 16;
-                }
-            }
-            {
-                // non zero coeff
-                let p_ctx = (**prob.offset(n as isize + 1)).probas.as_ptr();
-                let mut v: c_int = 0;
-                if vp8_get_bit_alt(br, *p.add(2) as c_int, c"coeffs".as_ptr()) == 0 {
-                    v = 1;
-                    p = (*p_ctx.add(1)).as_ptr();
-                } else {
-                    v = get_large_value(br, p);
-                    p = (*p_ctx.add(2)).as_ptr();
-                }
-                *out.add(ZIGZAG[n as usize] as usize) = (vp8_get_signed(br, v, c"coeffs".as_ptr())
-                    .wrapping_mul(*dq.add(if n > 0 { 1 } else { 0 })))
-                    as i16;
-            }
-
-            n += 1;
-        }
-        16
+/// Reborrows a 17-entry array of band-probability pointers as shared references in place without
+/// copying the pointer array onto the stack.
+///
+/// # Safety
+///
+/// The caller must ensure every entry of `ptrs` is non-null, aligned for `VP8BandProbas`, points
+/// to a live, initialized `VP8BandProbas`, and undergoes no mutation for `'proba`.
+#[inline(always)]
+unsafe fn band_probas_refs<'proba>(
+    ptrs: &'proba [*const VP8BandProbas; 17],
+) -> &'proba [&'proba VP8BandProbas; 17] {
+    const {
+        assert!(size_of::<[*const VP8BandProbas; 17]>() == size_of::<[&VP8BandProbas; 17]>());
+        assert!(align_of::<[*const VP8BandProbas; 17]>() == align_of::<[&VP8BandProbas; 17]>());
     }
+    // SAFETY: `VP8BandProbas` is `Sized`, so `*const VP8BandProbas` and `&'proba VP8BandProbas`
+    // share identical size, alignment, and pointer ABI (Rust Reference, Type Layout - Pointer
+    // Types), and homogeneous arrays `[T; 17]` lay elements out contiguously without extra padding
+    // (checked by the `const` assertions above). `ptrs` points to a live array immutable for
+    // `'proba`, and `# Safety` guarantees every element satisfies `&'proba VP8BandProbas` validity
+    // (non-null, aligned, live, initialized, and unmutated for `'proba`).
+    unsafe { &*ptr::from_ref(ptrs).cast::<[&'proba VP8BandProbas; 17]>() }
 }
 
 #[inline(always)]
@@ -710,6 +1020,39 @@ fn nz_code_bits(mut nz_coeffs: u32, nz: c_int, dc_nz: c_int) -> u32 {
     nz_coeffs
 }
 
+/// # Safety
+///
+/// The caller must ensure that for the duration of this call:
+/// - `dec` is non-null, aligned for `VP8Decoder`, and points to a live `VP8Decoder` whose
+///   `proba.bands_ptr`, `dqm`, `mb_x`, `mb_data`, and `mb_info` fields are initialized, readable,
+///   and not concurrently mutated, and are disjoint from `mb`, `(*dec).mb_info.offset(-1)`,
+///   `(*dec).mb_data.add((*dec).mb_x as usize)`, and `token_br` (`token_br` may point into
+///   `(*dec).parts`).
+/// - `(*dec).mb_x >= 0`; `(*dec).mb_info` and `left_mb = (*dec).mb_info.offset(-1)` lie within the
+///   same live allocation; and `(*dec).mb_data` and `block = (*dec).mb_data.add((*dec).mb_x as
+///   usize)` lie within the same live allocation with byte offset `<= isize::MAX` and no
+///   wraparound.
+/// - `mb` and `left_mb` are non-null, aligned for `VP8MB`, point to live, initialized `VP8MB`
+///   values valid for reads and writes with no concurrent access, and are disjoint from `block`,
+///   the pointees of `(*dec).proba.bands_ptr`, `(*dec).dqm`, `token_br`, and `token_br`'s backing
+///   buffer. (When `(*block).is_i4x4 == 0`, `(*mb).nz_dc` and `(*left_mb).nz_dc` must be in
+///   `0..=1` to avoid panicking on `ctx >= NUM_CTX`.)
+/// - `block` is non-null, aligned for `VP8MBData`, lies within a single live allocation with
+///   exclusive access, and is disjoint from the pointees of `(*dec).proba.bands_ptr`,
+///   `(*dec).dqm`, `mb`, `left_mb`, `token_br`, and `token_br`'s backing buffer. `(*block).segment`
+///   and `(*block).is_i4x4` are initialized and readable (`(*block).segment < NUM_MB_SEGMENTS`),
+///   and `(*block).coeffs` (`[i16; 384]`, 768 bytes), `(*block).non_zero_y`,
+///   `(*block).non_zero_uv`, and `(*block).dither` are valid for writes.
+/// - Every pointer in all four 17-entry rows of `(*dec).proba.bands_ptr` is non-null, aligned, and
+///   points to a live, initialized `VP8BandProbas` value that is not mutated for this call.
+/// - `token_br` is non-null, aligned for `VP8BitReader`, points to a live, initialized
+///   `VP8BitReader` with exclusive access, and satisfies `read_header_bit`'s internal
+///   buffer-validity precondition, with its backing buffer disjoint from `mb`, `left_mb`, and all
+///   written fields of `*block`.
+/// - When `(*block).is_i4x4 == 0` and `transform_wht` is `Some(f)`, invoking `f(in_, out)` with a
+///   pointer to 16 initialized readable `i16` values and a disjoint, aligned pointer to 384
+///   initialized writable `i16` values (`(*block).coeffs`) is sound and accesses no other borrowed
+///   state during the call.
 #[must_use]
 unsafe fn parse_residuals(
     dec: *mut VP8Decoder,
@@ -717,117 +1060,183 @@ unsafe fn parse_residuals(
     token_br: *mut VP8BitReader,
     transform_wht: VP8WHT,
 ) -> bool {
-    unsafe {
-        let bands = &(*dec).proba.bands_ptr;
-        let block = (*dec).mb_data.add((*dec).mb_x as usize);
-        let q = &(*dec).dqm[(*block).segment as usize];
-        let mut dst = (*block).coeffs.as_mut_ptr();
-        let left_mb = (*dec).mb_info.offset(-1);
-        let mut non_zero_y = 0u32;
-        let mut non_zero_uv = 0u32;
+    let get_coeffs = select_get_coeffs();
+    // SAFETY: `token_br` is non-null, aligned, live, initialized, exclusively accessible for the
+    // call, and disjoint from every other accessed pointer per `# Safety`.
+    let token_br = unsafe { &mut *token_br };
+    // SAFETY: `dec` is non-null and aligned; `(*dec).proba.bands_ptr` is live, initialized,
+    // unmutated for the call, and disjoint from all written memory per `# Safety`.
+    let bands = unsafe { &*(&raw const (*dec).proba.bands_ptr) };
+    // SAFETY: `(*dec).mb_data` is aligned, live, initialized, and not concurrently mutated per
+    // `# Safety`.
+    let mb_data = unsafe { (&raw const (*dec).mb_data).read() };
+    // SAFETY: `(*dec).mb_x` is aligned, live, initialized, and not concurrently mutated per
+    // `# Safety`.
+    let mb_x = unsafe { (&raw const (*dec).mb_x).read() };
+    // SAFETY: `mb_x >= 0` and advancing `mb_data` by `mb_x as usize` stays within one live
+    // allocation without exceeding `isize::MAX` bytes or wrapping per `# Safety`.
+    let block = unsafe { mb_data.add(mb_x as usize) };
+    // SAFETY: `block` is non-null and aligned, and `(*block).segment` is live, initialized, and
+    // not concurrently mutated per `# Safety`.
+    let segment = unsafe { (&raw const (*block).segment).read() };
+    // SAFETY: `(*dec).dqm` is aligned, live, initialized, unmutated for the call, and disjoint
+    // from all written memory per `# Safety`.
+    let dqm = unsafe { &*(&raw const (*dec).dqm) };
+    let q = &dqm[usize::from(segment)];
+    // SAFETY: `block` lies within a live `VP8MBData` allocation per `# Safety`, so projecting to
+    // its `coeffs` field stays in bounds without wrapping.
+    let coeffs_ptr = unsafe { &raw mut (*block).coeffs };
+    // SAFETY: `coeffs_ptr` is non-null, aligned for `[i16; 384]`, valid for writes of
+    // `size_of::<[i16; 384]>()` (768) bytes within one live allocation, exclusively accessible,
+    // and disjoint from `bands`, `dqm`, and `token_br` per `# Safety`. Zero-initializes all 384
+    // `i16` elements.
+    unsafe { ptr::write_bytes(coeffs_ptr, 0, 1) };
+    // SAFETY: `coeffs_ptr` is non-null, aligned, live, exclusively accessible for this borrow
+    // (disjoint from `bands`, `dqm`, `token_br`, `token_br`'s buffer, `mb`, `left_mb`, and other
+    // fields of `*block`), and all 384 `i16` elements were just zero-initialized above.
+    let coeffs = unsafe { &mut *coeffs_ptr };
+    // SAFETY: `(*dec).mb_info` is aligned, live, initialized, and not concurrently mutated per
+    // `# Safety`.
+    let mb_info = unsafe { (&raw const (*dec).mb_info).read() };
+    // SAFETY: Stepping `mb_info` back by 1 `VP8MB` stays within the same live allocation without
+    // wrapping per `# Safety`.
+    let left_mb = unsafe { mb_info.offset(-1) };
+    let mut non_zero_y = 0u32;
+    let mut non_zero_uv = 0u32;
 
-        memset(dst as *mut c_void, 0, 384 * size_of_val(&(*dst)));
-        let (first, ac_proba) = if (*block).is_i4x4 == 0 {
-            // parse DC
-            let mut dc = [0i16; 16];
-            let ctx = (*mb).nz_dc as c_int + (*left_mb).nz_dc as c_int;
-            let nz = (ptr::read_volatile(&raw const GET_COEFFS)
-                .expect("GetCoeffs is not available"))(
-                token_br,
-                bands[1].as_ptr(),
-                ctx,
-                (*q).y2_mat.as_ptr(),
-                0,
-                dc.as_mut_ptr(),
-            );
-            (*left_mb).nz_dc = if nz > 0 { 1 } else { 0 };
-            (*mb).nz_dc = (*left_mb).nz_dc;
-            if nz > 1 {
-                // more than just the DC -> perform the full transform
-                (transform_wht.expect("VP8TransformWHT is not available"))(dc.as_ptr(), dst);
-            } else {
-                // only DC is non-zero -> inlined simplified transform
-                let dc0 = ((dc[0] as c_int + 3) >> 3) as i16;
-                for i in (0..(16 * 16)).step_by(16) {
-                    *dst.add(i) = dc0;
-                }
-            }
-            (1, bands[0].as_ptr())
+    // SAFETY: `(*block).is_i4x4` is aligned, live, initialized, disjoint from `coeffs`, and not
+    // concurrently mutated per `# Safety`.
+    let is_i4x4 = unsafe { (&raw const (*block).is_i4x4).read() };
+    let (first, ac_proba) = if is_i4x4 == 0 {
+        // parse DC
+        let mut dc = [0i16; 16];
+        // SAFETY: `mb` is non-null and aligned; `(*mb).nz_dc` is live, initialized, and free of
+        // concurrent access per `# Safety`.
+        let mb_nz_dc = unsafe { (&raw const (*mb).nz_dc).read() };
+        // SAFETY: `left_mb` is non-null and aligned; `(*left_mb).nz_dc` is live, initialized, and
+        // free of concurrent access per `# Safety`.
+        let left_nz_dc = unsafe { (&raw const (*left_mb).nz_dc).read() };
+        let ctx = usize::from(mb_nz_dc) + usize::from(left_nz_dc);
+        // SAFETY: All 17 pointers in `bands[1]` are non-null, aligned, live, initialized, and
+        // immutable for this call per `# Safety`.
+        let y2_proba = unsafe { band_probas_refs(&bands[1]) };
+        // SAFETY: `token_br` satisfies `read_header_bit`'s precondition per `# Safety`, and local
+        // stack array `dc` is disjoint from `token_br`'s backing buffer.
+        let nz = unsafe { get_coeffs(token_br, y2_proba, ctx, &q.y2_mat, 0, &mut dc) };
+        let nz_dc = u8::from(nz > 0);
+        // SAFETY: `(*left_mb).nz_dc` is non-null, aligned, live, writable, free of concurrent
+        // access, and disjoint from all live borrows per `# Safety`.
+        unsafe { (&raw mut (*left_mb).nz_dc).write(nz_dc) };
+        // SAFETY: `(*mb).nz_dc` is non-null, aligned, live, writable, free of concurrent access,
+        // and disjoint from all live borrows per `# Safety`.
+        unsafe { (&raw mut (*mb).nz_dc).write(nz_dc) };
+        if nz > 1 {
+            // more than just the DC -> perform the full transform
+            let wht = transform_wht.expect("VP8TransformWHT is not available");
+            // SAFETY: `dc` holds 16 initialized readable `i16` values, `coeffs` is an exclusive,
+            // aligned buffer of 384 initialized writable `i16` values disjoint from local stack
+            // array `dc`, and `# Safety` guarantees `wht` accesses no other borrowed state.
+            unsafe { wht(dc.as_ptr(), coeffs.as_mut_ptr()) };
         } else {
-            (0, bands[3].as_ptr())
-        };
-
-        let mut tnz = (*mb).nz & 0x0f;
-        let mut lnz = (*left_mb).nz & 0x0f;
-        for y in 0..4 {
-            let mut l = (lnz & 1) as c_int;
-            let mut nz_coeffs = 0u32;
-            for x in 0..4 {
-                let ctx = l + (tnz & 1) as c_int;
-                let nz = (ptr::read_volatile(&raw const GET_COEFFS)
-                    .expect("GetCoeffs is not available"))(
-                    token_br,
-                    ac_proba,
-                    ctx,
-                    (*q).y1_mat.as_ptr(),
-                    first,
-                    dst,
-                );
-                l = if nz > first { 1 } else { 0 };
-                tnz = (tnz >> 1) | ((l as u8) << 7);
-                nz_coeffs = nz_code_bits(nz_coeffs, nz, if *dst != 0 { 1 } else { 0 });
-                dst = dst.add(16);
+            // only DC is non-zero -> inlined simplified transform
+            let dc0 = ((dc[0] as c_int + 3) >> 3) as i16;
+            for slot in coeffs[..16 * 16].iter_mut().step_by(16) {
+                *slot = dc0;
             }
-            tnz >>= 4;
-            lnz = (lnz >> 1) | ((l as u8) << 7);
-            non_zero_y = (non_zero_y << 8) | nz_coeffs;
         }
-        let mut out_t_nz = tnz as u32;
-        let mut out_l_nz = (lnz as u32) >> 4;
+        // SAFETY: All 17 pointers in `bands[0]` are non-null, aligned, live, initialized, and
+        // immutable for this call per `# Safety`.
+        (1usize, unsafe { band_probas_refs(&bands[0]) })
+    } else {
+        // SAFETY: All 17 pointers in `bands[3]` are non-null, aligned, live, initialized, and
+        // immutable for this call per `# Safety`.
+        (0usize, unsafe { band_probas_refs(&bands[3]) })
+    };
+    let (coeff_blocks, _) = coeffs.as_chunks_mut::<16>();
+    let mut block_idx = 0;
 
-        for ch in (0..4).step_by(2) {
-            let mut nz_coeffs = 0u32;
-            tnz = (*mb).nz >> (4 + ch);
-            lnz = (*left_mb).nz >> (4 + ch);
-            for y in 0..2 {
-                let mut l = (lnz & 1) as c_int;
-                for x in 0..2 {
-                    let ctx = l + (tnz & 1) as c_int;
-                    let nz = (ptr::read_volatile(&raw const GET_COEFFS)
-                        .expect("GetCoeffs is not available"))(
-                        token_br,
-                        bands[2].as_ptr(),
-                        ctx,
-                        (*q).uv_mat.as_ptr(),
-                        0,
-                        dst,
-                    );
-                    l = if (nz > 0) { 1 } else { 0 };
-                    tnz = (tnz >> 1) | (l << 3) as u8;
-                    nz_coeffs = nz_code_bits(nz_coeffs, nz, if (*dst) != 0 { 1 } else { 0 });
-                    dst = dst.add(16);
-                }
-                tnz >>= 2;
-                lnz = (lnz >> 1) | ((l as u8) << 5);
-            }
-            // Note: we don't really need the per-4x4 details for U/V blocks.
-            non_zero_uv |= nz_coeffs << (4 * ch);
-            out_t_nz |= ((tnz as u32) << 4) << ch;
-            out_l_nz |= ((lnz as u32) & 0xf0) << ch;
+    // SAFETY: `(*mb).nz` is non-null, aligned, live, initialized, and free of concurrent access
+    // per `# Safety`.
+    let mb_nz = unsafe { (&raw const (*mb).nz).read() };
+    // SAFETY: `(*left_mb).nz` is non-null, aligned, live, initialized, and free of concurrent
+    // access per `# Safety`.
+    let left_nz = unsafe { (&raw const (*left_mb).nz).read() };
+    let mut tnz = mb_nz & 0x0f;
+    let mut lnz = left_nz & 0x0f;
+    for _y in 0..4 {
+        let mut l = (lnz & 1) as c_int;
+        let mut nz_coeffs = 0u32;
+        for _x in 0..4 {
+            let ctx = (l + (tnz & 1) as c_int) as usize;
+            let block_coeffs = &mut coeff_blocks[block_idx];
+            block_idx += 1;
+            // SAFETY: `token_br` remains valid across sequential coefficient reads, and
+            // `block_coeffs` is a subslice of `coeffs`, disjoint from `token_br`'s backing buffer
+            // per `# Safety`.
+            let nz = unsafe { get_coeffs(token_br, ac_proba, ctx, &q.y1_mat, first, block_coeffs) };
+            l = c_int::from(nz > first as c_int);
+            tnz = (tnz >> 1) | ((l as u8) << 7);
+            nz_coeffs = nz_code_bits(nz_coeffs, nz, c_int::from(block_coeffs[0] != 0));
         }
-        (*mb).nz = out_t_nz as u8;
-        (*left_mb).nz = out_l_nz as u8;
-
-        (*block).non_zero_y = non_zero_y;
-        (*block).non_zero_uv = non_zero_uv;
-
-        // We look at the mode-code of each block and check if some blocks have less
-        // than three non-zero coeffs (code < 2). This is to avoid dithering flat and
-        // empty blocks.
-        (*block).dither = if (non_zero_uv & 0xaaaa) != 0 { 0 } else { (*q).dither as u8 };
-
-        (non_zero_y | non_zero_uv) == 0 // will be used for further optimization
+        tnz >>= 4;
+        lnz = (lnz >> 1) | ((l as u8) << 7);
+        non_zero_y = (non_zero_y << 8) | nz_coeffs;
     }
+    let mut out_t_nz = tnz as u32;
+    let mut out_l_nz = (lnz as u32) >> 4;
+
+    // SAFETY: All 17 pointers in `bands[2]` are non-null, aligned, live, initialized, and
+    // immutable for this call per `# Safety`.
+    let uv_proba = unsafe { band_probas_refs(&bands[2]) };
+    for ch in (0..4).step_by(2) {
+        let mut nz_coeffs = 0u32;
+        tnz = mb_nz >> (4 + ch);
+        lnz = left_nz >> (4 + ch);
+        for _y in 0..2 {
+            let mut l = (lnz & 1) as c_int;
+            for _x in 0..2 {
+                let ctx = (l + (tnz & 1) as c_int) as usize;
+                let block_coeffs = &mut coeff_blocks[block_idx];
+                block_idx += 1;
+                // SAFETY: `token_br` remains valid across sequential coefficient reads, and
+                // `block_coeffs` is a subslice of `coeffs`, disjoint from `token_br`'s backing
+                // buffer per `# Safety`.
+                let nz = unsafe { get_coeffs(token_br, uv_proba, ctx, &q.uv_mat, 0, block_coeffs) };
+                l = c_int::from(nz > 0);
+                tnz = (tnz >> 1) | (l << 3) as u8;
+                nz_coeffs = nz_code_bits(nz_coeffs, nz, c_int::from(block_coeffs[0] != 0));
+            }
+            tnz >>= 2;
+            lnz = (lnz >> 1) | ((l as u8) << 5);
+        }
+        // Note: we don't really need the per-4x4 details for U/V blocks.
+        non_zero_uv |= nz_coeffs << (4 * ch);
+        out_t_nz |= ((tnz as u32) << 4) << ch;
+        out_l_nz |= ((lnz as u32) & 0xf0) << ch;
+    }
+    // SAFETY: `(*mb).nz` is non-null, aligned, live, writable, free of concurrent access, and
+    // disjoint from all live borrows per `# Safety`.
+    unsafe { (&raw mut (*mb).nz).write(out_t_nz as u8) };
+    // SAFETY: `(*left_mb).nz` is non-null, aligned, live, writable, free of concurrent access, and
+    // disjoint from all live borrows per `# Safety`.
+    unsafe { (&raw mut (*left_mb).nz).write(out_l_nz as u8) };
+
+    // SAFETY: `(*block).non_zero_y` is non-null, aligned, live, writable, exclusively accessible,
+    // and disjoint from all other fields and borrows per `# Safety`.
+    unsafe { (&raw mut (*block).non_zero_y).write(non_zero_y) };
+    // SAFETY: `(*block).non_zero_uv` is non-null, aligned, live, writable, exclusively accessible,
+    // and disjoint from all other fields and borrows per `# Safety`.
+    unsafe { (&raw mut (*block).non_zero_uv).write(non_zero_uv) };
+
+    // We look at the mode-code of each block and check if some blocks have less
+    // than three non-zero coeffs (code < 2). This is to avoid dithering flat and
+    // empty blocks.
+    let dither = if (non_zero_uv & 0xaaaa) != 0 { 0 } else { q.dither as u8 };
+    // SAFETY: `(*block).dither` is non-null, aligned, live, writable, exclusively accessible, and
+    // disjoint from all other fields and borrows per `# Safety`.
+    unsafe { (&raw mut (*block).dither).write(dither) };
+
+    (non_zero_y | non_zero_uv) == 0 // will be used for further optimization
 }
 
 //------------------------------------------------------------------------------
@@ -839,19 +1248,28 @@ unsafe fn parse_residuals(
 ///
 /// - `dec` must be non-null, aligned, and point to a valid, initialized `VP8Decoder` with
 ///   exclusive mutable access for the macroblock state accessed by this call and no concurrent
-///   mutation of any read fields.
-/// - `(*dec).mb_x` must be in bounds such that `(*dec).mb_info.offset(-1)`,
+///   mutation of any read fields (which must be disjoint from the `mb_info` and `mb_data` entries
+///   and `token_br`).
+/// - `(*dec).mb_x` must be non-negative and in bounds within the same live allocations (byte
+///   offsets `<= isize::MAX`, no wraparound) such that `(*dec).mb_info.offset(-1)`,
 ///   `(*dec).mb_info.add((*dec).mb_x as usize)`, and `(*dec).mb_data.add((*dec).mb_x as usize)`
-///   point to valid, aligned, initialized `VP8MB` / `VP8MBData` entries (with `(*block).segment`
-///   `< NUM_MB_SEGMENTS` and `(*block).is_i4x4` in `0..=1`), and if `(*dec).filter_type > 0`,
-///   `(*dec).f_info.add((*dec).mb_x as usize)` points to a valid, aligned, writable `VP8FInfo`.
-/// - All decoder tables and coefficient buffers required by `parse_residuals` (`proba.bands_ptr`,
-///   `dqm`, and `(*block).coeffs`) must be valid and initialized when `!skip`.
+///   point to valid, aligned, initialized, disjoint `VP8MB` / `VP8MBData` entries (with
+///   `(*block).segment < NUM_MB_SEGMENTS` and `(*block).is_i4x4` in `0..=1`), and if
+///   `(*dec).filter_type > 0`, `(*dec).f_info.add((*dec).mb_x as usize)` points to a valid,
+///   aligned, writable `VP8FInfo`.
+/// - All 17 pointers in each row of `(*dec).proba.bands_ptr` must be non-null, aligned, point to
+///   live, initialized `VP8BandProbas` immutable for the call and disjoint from mutated macroblock
+///   state, `(*dec).dqm` must be initialized and disjoint from mutated macroblock state,
+///   `(*block).coeffs` must be valid for writes, and both `(*mb).nz_dc` and `(*left).nz_dc` must
+///   be in `0..=1` when `!skip`.
 /// - `token_br` must be non-null, aligned, and point to a valid, initialized `VP8BitReader`
-///   with exclusive access, not aliasing any `VP8Decoder` field accessed here or in
+///   with exclusive access (holding live, readable, unmutated `buf`/`buf_end`/`buf_max` pointers;
+///   `token_br` may point into `(*dec).parts`), with `token_br` and its backing buffer not
+///   aliasing `mb`, `left`, or any `VP8Decoder` / `VP8MBData` field accessed here or in
 ///   `parse_residuals`.
-/// - `transform_wht` must be `Some(f)` where `f` is safe to invoke on a 16-`i16` DC block and
-///   the 384-`i16` `(*block).coeffs` buffer.
+/// - `transform_wht` must be `Some(f)` where `f` is safe to invoke on a 16-`i16` DC block and a
+///   disjoint, aligned 384-`i16` `(*block).coeffs` buffer without accessing any other borrowed
+///   state during the call.
 #[must_use]
 pub(crate) unsafe fn decode_mb_with_wht(
     dec: *mut VP8Decoder,
@@ -865,6 +1283,10 @@ pub(crate) unsafe fn decode_mb_with_wht(
         let mut skip = (*dec).use_skip_proba && ((*block).skip != 0);
 
         if !skip {
+            // SAFETY: No Rust reference into `*dec`, `mb`, `left`, `block`, or `token_br` is live,
+            // `mb` equals `(*dec).mb_info.add((*dec).mb_x as usize)`, and `# Safety` supplies all
+            // validity, bounds, disjointness, buffer-liveness, and `transform_wht` preconditions
+            // required by `parse_residuals`.
             skip = parse_residuals(dec, mb, token_br, transform_wht);
         } else {
             (*mb).nz = 0;
@@ -928,7 +1350,7 @@ unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
             // Parse bitstream for this row.
             let token_br =
                 &mut (*dec).parts[(*dec).mb_y as usize & (*dec).num_parts_minus_one as usize];
-            if vp8_parse_intra_mode_row(&mut (*dec).br, dec) == 0 {
+            if vp8_parse_intra_mode_row(&raw mut (*dec).br, dec) == 0 {
                 // Not in C: idle the row worker first, since finish_row() may call vp8_set_error()
                 // concurrently (b/577089369).
                 // SAFETY: `dec` is valid and aligned (`parse_frame` precondition) and `mt_method`
@@ -1099,7 +1521,7 @@ mod tests {
         vp8l_check_signature, vp8l_get_info, VP8Io, WebPGetDecoderVersion, DEC_MAJ_VERSION,
         DEC_MIN_VERSION, DEC_REV_VERSION,
     };
-    use crate::webp::decode::VP8StatusCode;
+    use crate::webp::decode::{VP8StatusCode, WEBP_DECODER_ABI_VERSION};
     use crate::webp::format_constants::VP8L_MAGIC_BYTE;
     use googletest::prelude::*;
     use libc::{c_char, c_int};
@@ -1185,10 +1607,11 @@ mod tests {
 
     #[gtest]
     fn test_vp8_init_io() -> Result<()> {
+        let mut io = VP8Io { width: 123, ..Default::default() };
+        verify_eq!(vp8_init_io(&mut io), 1)?;
+        verify_eq!(io.width, 0)?;
         unsafe {
-            let mut io: VP8Io = std::mem::zeroed();
-            // SAFETY: `io` is a valid `VP8Io` struct.
-            verify_eq!(vp8_init_io(&mut io), 1)?;
+            verify_eq!(vp8_init_io_internal(ptr::null_mut(), WEBP_DECODER_ABI_VERSION), 1)?;
             verify_eq!(vp8_init_io_internal(&mut io, 0x0100), 0)?;
         }
         Ok(())
@@ -1201,7 +1624,6 @@ mod tests {
             verify_false!(dec.is_null())?;
 
             let mut io: VP8Io = std::mem::zeroed();
-            // SAFETY: `io` is a valid `VP8Io` struct.
             verify_eq!(vp8_init_io(&mut io), 1)?;
 
             let data: [u8; 3] = [0; 3];
@@ -1224,7 +1646,6 @@ mod tests {
             verify_false!(dec.is_null())?;
 
             let mut io: VP8Io = std::mem::zeroed();
-            // SAFETY: `io` is a valid `VP8Io` struct.
             verify_eq!(vp8_init_io(&mut io), 1)?;
 
             // 3 bytes tag, 3 bytes signature, 4 bytes width/height
@@ -1252,7 +1673,6 @@ mod tests {
             verify_false!(dec.is_null())?;
 
             let mut io: VP8Io = std::mem::zeroed();
-            // SAFETY: `io` is a valid `VP8Io` struct.
             verify_eq!(vp8_init_io(&mut io), 1)?;
 
             // A minimal valid WebP header.
@@ -1284,7 +1704,6 @@ mod tests {
             verify_false!(dec.is_null())?;
 
             let mut io: VP8Io = std::mem::zeroed();
-            // SAFETY: `io` is a valid `VP8Io` struct.
             verify_eq!(vp8_init_io(&mut io), 1)?;
 
             let data: [u8; 10] = [
@@ -1310,7 +1729,6 @@ mod tests {
             verify_false!(dec.is_null())?;
 
             let mut io: VP8Io = std::mem::zeroed();
-            // SAFETY: `io` is a valid `VP8Io` struct.
             verify_eq!(vp8_init_io(&mut io), 1)?;
 
             let data: [u8; 10] = [
@@ -1359,6 +1777,122 @@ mod tests {
             let msg = vp8_status_message(ptr::null_mut());
             let s = CStr::from_ptr(msg);
             verify_eq!(s, c"no object")?;
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_vp8_check_signature_null_and_exact_length() -> Result<()> {
+        let exact: [u8; 3] = [0x9d, 0x01, 0x2a];
+        // SAFETY: Null pointer calls return early; `exact` has 3 readable bytes.
+        unsafe {
+            verify_eq!(vp8_check_signature(ptr::null(), 0), 0)?;
+            verify_eq!(vp8_check_signature(ptr::null(), 3), 0)?;
+            verify_eq!(vp8_check_signature(exact.as_ptr(), exact.len()), 1)?;
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_vp8_get_info_guards_and_null_outputs() -> Result<()> {
+        let valid: [u8; 10] = [0xb0, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x05, 0x00, 0x07, 0x00];
+        let mut width: c_int = -1;
+        let mut height: c_int = -1;
+        // SAFETY: Null pointers are accepted; `valid` holds 10 readable bytes and `width`/`height`
+        // are aligned stack locals disjoint from `valid`.
+        unsafe {
+            verify_eq!(vp8_get_info(ptr::null(), 10, 10, &mut width, &mut height), 0)?;
+            verify_eq!(vp8_get_info(valid.as_ptr(), 10, 5, &mut width, &mut height), 0)?;
+            verify_eq!(width, -1)?;
+            verify_eq!(height, -1)?;
+            verify_eq!(vp8_get_info(valid.as_ptr(), 10, 10, ptr::null_mut(), ptr::null_mut()), 1)?;
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_vp8_get_headers_null_and_oversized_data() -> Result<()> {
+        // SAFETY: `vp8_new` allocates a fresh decoder; `vp8_get_headers` guards null and oversized
+        // `io.data` fields before reading.
+        unsafe {
+            verify_eq!(vp8_get_headers(ptr::null_mut(), ptr::null_mut()), 0)?;
+            verify_eq!(
+                vp8_set_error(ptr::null_mut(), VP8StatusCode::Vp8StatusInvalidParam, c"x".as_ptr()),
+                0
+            )?;
+            let dec = vp8_new();
+            verify_false!(dec.is_null())?;
+            verify_eq!(vp8_get_headers(dec, ptr::null_mut()), 0)?;
+            verify_eq!(vp8_status(dec), VP8StatusCode::Vp8StatusInvalidParam)?;
+            let mut io = VP8Io::default();
+            verify_eq!(vp8_get_headers(dec, &mut io), 0)?;
+            verify_eq!(vp8_status(dec), VP8StatusCode::Vp8StatusNotEnoughData)?;
+
+            io.data = ptr::null();
+            for short_len in [1, 3] {
+                io.data_size = short_len;
+                verify_eq!(vp8_get_headers(dec, &mut io), 0)?;
+                verify_eq!(vp8_status(dec), VP8StatusCode::Vp8StatusNotEnoughData)?;
+            }
+
+            io.data_size = 4;
+            verify_eq!(vp8_get_headers(dec, &mut io), 0)?;
+            verify_eq!(vp8_status(dec), VP8StatusCode::Vp8StatusInvalidParam)?;
+
+            let byte = 0u8;
+            io.data = &byte;
+            io.data_size = (isize::MAX as usize) + 1;
+            verify_eq!(vp8_get_headers(dec, &mut io), 0)?;
+            verify_eq!(vp8_status(dec), VP8StatusCode::Vp8StatusInvalidParam)?;
+
+            vp8_delete(dec);
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_get_coeffs_fast_alt_parity_and_dispatch() -> Result<()> {
+        use super::{get_coeffs, init_get_coeffs, select_get_coeffs, GetCoeffsFunc};
+        use crate::dec::VP8BandProbas;
+        use crate::utils::{vp8_init_bit_reader, VP8BitReader};
+
+        init_get_coeffs();
+        let selected = select_get_coeffs();
+        verify_true!(
+            ptr::fn_addr_eq(selected, get_coeffs::<false> as GetCoeffsFunc)
+                || ptr::fn_addr_eq(selected, get_coeffs::<true> as GetCoeffsFunc)
+        )?;
+
+        let payload: [u8; 32] = [
+            0xfe, 0xff, 0xaa, 0x55, 0xf0, 0x0f, 0xcc, 0x33, 0xef, 0xbe, 0xad, 0xde, 0x91, 0x72,
+            0x53, 0x34, 0xff, 0x80, 0x7f, 0x01, 0xc3, 0x3c, 0x69, 0x96, 0x12, 0x48, 0x84, 0x21,
+            0xdb, 0xbd, 0x42, 0x24,
+        ];
+        let dq = [3, 5];
+        for prob_fill in [1u8, 32, 128] {
+            let band = VP8BandProbas { probas: [[prob_fill; 11]; 3] };
+            let prob = [&band; 17];
+            let mut br_fast = VP8BitReader::default();
+            let mut br_alt = VP8BitReader::default();
+            let mut out_fast = [0i16; 16];
+            let mut out_alt = [0i16; 16];
+            // SAFETY: Both bit readers are initialized over the live 32-byte `payload` array,
+            // disjoint from the output buffers and probability table.
+            unsafe {
+                verify_eq!(vp8_init_bit_reader(&mut br_fast, payload.as_ptr(), payload.len()), 1)?;
+                verify_eq!(vp8_init_bit_reader(&mut br_alt, payload.as_ptr(), payload.len()), 1)?;
+                let nz_fast = get_coeffs::<false>(&mut br_fast, &prob, 0, &dq, 0, &mut out_fast);
+                let nz_alt = get_coeffs::<true>(&mut br_alt, &prob, 0, &dq, 0, &mut out_alt);
+                verify_eq!(nz_fast, nz_alt)?;
+                verify_eq!(out_fast, out_alt)?;
+                if prob_fill == 1 {
+                    verify_gt!(nz_fast, 0)?;
+                }
+                verify_eq!(
+                    get_coeffs::<false>(&mut br_fast, &prob, 0, &dq, 16, &mut out_fast),
+                    16
+                )?;
+            }
         }
         Ok(())
     }

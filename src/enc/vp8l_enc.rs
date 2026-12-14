@@ -1048,25 +1048,22 @@ fn store_image_to_bit_mask(
                 let literal_ix = 256 + NUM_LENGTH_CODES + code as c_int;
                 write_huffman_code(bw, &*codes, literal_ix);
             } else {
-                let mut bits = 0;
-                let mut n_bits = 0;
-                let mut code = 0;
-
                 let distance = pix_or_copy_distance(v);
-                vp8l_prefix_encode(
-                    pix_or_copy_length(v) as c_int,
-                    &mut code,
-                    &mut n_bits,
-                    &mut bits,
+                let len_enc = vp8l_prefix_encode(pix_or_copy_length(v) as c_int);
+                write_huffman_code_with_extra_bits(
+                    bw,
+                    &*codes,
+                    256 + len_enc.code,
+                    len_enc.extra_bits_value,
+                    len_enc.extra_bits,
                 );
-                write_huffman_code_with_extra_bits(bw, &*codes, 256 + code, bits, n_bits);
 
                 // Don't write the distance with the extra bits code since
                 // the distance can be up to 18 bits of extra bits, and the prefix
                 // 15 bits, totaling to 33, and our PutBits only supports up to 32 bits.
-                vp8l_prefix_encode(distance as c_int, &mut code, &mut n_bits, &mut bits);
-                write_huffman_code(bw, &*codes.offset(4), code);
-                vp8l_put_bits(bw, bits as u32, n_bits);
+                let dist_enc = vp8l_prefix_encode(distance as c_int);
+                write_huffman_code(bw, &*codes.offset(4), dist_enc.code);
+                vp8l_put_bits(bw, dist_enc.extra_bits_value as u32, dist_enc.extra_bits);
             }
             x += pix_or_copy_length(v) as c_int;
             while x >= width {

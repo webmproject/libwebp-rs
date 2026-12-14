@@ -6,7 +6,7 @@
 // -----------------------------------------------------------------------------
 //
 
-use crate::dsp::{vp8l_prefix_encode, VP8LVectorMismatch};
+use crate::dsp::{vp8l_prefix_encode_bits, VP8LVectorMismatch};
 use crate::enc::backward_references_cost_enc::vp8l_backward_references_trace_backwards;
 use crate::enc::{
     pix_or_copy_create_cache_idx, pix_or_copy_create_copy, pix_or_copy_create_literal,
@@ -996,9 +996,6 @@ unsafe fn calculate_best_cache_size(
                     key >>= 1;
                 }
             } else {
-                let mut code = 0;
-                let mut extra_bits = 0;
-                let mut extra_bits_value = 0;
                 // We should compute the contribution of the (distance,length)
                 // histograms but those are the same independently from the cache size.
                 // As those constant contributions are in the end added to the other
@@ -1006,7 +1003,7 @@ unsafe fn calculate_best_cache_size(
                 // prefix that is part of the 'literal' histogram.
                 let mut len = pix_or_copy_length(v);
                 let mut argb_prev = *argb ^ 0xffffffff;
-                vp8l_prefix_encode(len as c_int, &mut code, &mut extra_bits, &mut extra_bits_value);
+                let code = vp8l_prefix_encode_bits(len as c_int).code;
                 for i in 0..=cache_bits_max {
                     *(*histos[i as usize])
                         .literal

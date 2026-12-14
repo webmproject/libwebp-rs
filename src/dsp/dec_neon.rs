@@ -24,7 +24,7 @@ use libc::c_int;
 #[cfg(target_feature = "neon")]
 use std::arch::aarch64::*;
 #[cfg(target_feature = "neon")]
-use std::mem;
+use std::mem::{self, MaybeUninit};
 
 //------------------------------------------------------------------------------
 // NxM Loading functions
@@ -1794,32 +1794,294 @@ unsafe fn transform_ac3_neon(
 }
 
 //------------------------------------------------------------------------------
-// 4x4
+// Safe Intra-Prediction Helpers (4x4, 8x8, 16x16)
+
+/// Reads `LEN` border bytes above `dst` starting at `col_offset`.
+///
+/// # Safety
+///
+/// - `dst` must be non-null.
+/// - `-(BPS as isize) + col_offset` must not overflow `isize`, and `LEN <= isize::MAX as usize`.
+/// - `dst` and the entire read range `dst[-BPS + col_offset .. -BPS + col_offset + LEN]` must
+///   lie within a single live allocated object and contain `LEN` initialized `u8` bytes.
+/// - No concurrent mutation to that byte range may occur during the call.
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+unsafe fn read_top_array<const LEN: usize>(dst: *const u8, col_offset: isize) -> [u8; LEN] {
+    const { assert!(LEN <= isize::MAX as usize) };
+    // SAFETY: By `# Safety`, `dst` is non-null, `-(BPS as isize) + col_offset` does not overflow
+    // `isize`, and both `dst` and `dst[-BPS + col_offset]` lie within one live allocated object.
+    let ptr = unsafe { dst.offset(-(BPS as isize) + col_offset) };
+    // SAFETY: `ptr` is non-null and 1-byte aligned for `u8`; the `const` assert guarantees
+    // `LEN <= isize::MAX as usize`, and by `# Safety`, `ptr` points to `LEN` initialized `u8`
+    // bytes within one live allocated object with no concurrent mutation during this call.
+    let src = unsafe { std::slice::from_raw_parts(ptr, LEN) };
+    let mut out = [0u8; LEN];
+    out.copy_from_slice(src);
+    out
+}
+
+/// Reads `N` left-border bytes at `dst[r * BPS - 1]` for `r in 0..N`.
+///
+/// # Safety
+///
+/// - `N > 0` and `(N - 1) * BPS <= isize::MAX as usize` (enforced by a `const` assert).
+/// - `dst` must be non-null.
+/// - `dst` and every byte `dst[r * BPS - 1]` for `r in 0..N` must lie within a single live
+///   allocated object and be initialized `u8` values.
+/// - No concurrent mutation to those bytes may occur during the call.
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+unsafe fn read_left_col<const N: usize>(dst: *const u8) -> [u8; N] {
+    const { assert!(N > 0 && (N - 1) * (BPS as usize) <= isize::MAX as usize) };
+    let mut left = [0u8; N];
+    for (r, slot) in left.iter_mut().enumerate() {
+        // SAFETY: The `const` assert guarantees `N > 0` and `(N - 1) * BPS <= isize::MAX`, so
+        // `r as isize * BPS as isize - 1` fits in `isize` for `r in 0..N`; by `# Safety`, `dst` and
+        // `dst[r * BPS - 1]` lie within the same single live allocated object.
+        let ptr = unsafe { dst.offset(r as isize * BPS as isize - 1) };
+        // SAFETY: `ptr` is non-null and 1-byte aligned for `u8`; by `# Safety`, `ptr` points to an
+        // initialized `u8` within one live allocated object with no concurrent mutation during this
+        // call.
+        *slot = unsafe { *ptr };
+    }
+    left
+}
+
+/// Returns an uninitialized destination slice covering an `N x N` block with stride `BPS`.
+///
+/// # Safety
+///
+/// - `N > 0` and `(N - 1) * BPS + N <= isize::MAX as usize` (enforced by a `const` assert).
+/// - `dst` must be non-null and point within a single live allocated object containing at least
+///   `(N - 1) * BPS + N` contiguous bytes starting at `dst` that are valid for both reads and
+///   writes for the entire returned lifetime `'dst`.
+/// - No other pointer or reference may read or write any byte in `dst[0..(N - 1) * BPS + N]`
+///   during the returned lifetime `'dst`.
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+unsafe fn dst_uninit_slice<'dst, const N: usize>(dst: *mut u8) -> &'dst mut [MaybeUninit<u8>] {
+    const { assert!(N > 0 && (N - 1) * (BPS as usize) + N <= isize::MAX as usize) };
+    let len = (N - 1) * (BPS as usize) + N;
+    // SAFETY: `MaybeUninit<u8>` has align 1 and requires no prior initialization; the `const`
+    // assert guarantees `len <= isize::MAX as usize`; by `# Safety`, `dst` is non-null and valid
+    // for both reads and writes of `len` contiguous bytes within a single live allocated object
+    // with exclusive access for `'dst`.
+    unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), len) }
+}
 
 #[cfg(target_feature = "neon")]
-unsafe fn dc4_neon(dst: *mut u8, // DC
-) {
-    unsafe {
-        let a = vld1_u8(dst.offset(-(BPS as isize))); // top row
-        let p0 = vpaddl_u8(a); // cascading summation of the top
-        let p1 = vpadd_u16(p0, p0);
-        let l0 = vld1_u8(dst.offset(0 * BPS as isize - 1));
-        let l1 = vld1_u8(dst.offset(1 * BPS as isize - 1));
-        let l2 = vld1_u8(dst.offset(2 * BPS as isize - 1));
-        let l3 = vld1_u8(dst.offset(3 * BPS as isize - 1));
-        let s0 = vaddl_u8(l0, l1);
-        let s1 = vaddl_u8(l2, l3);
-        let s01 = vaddq_u16(s0, s1);
-        let sum = vaddq_u16(s01, vcombine_u16(p1, p1));
-        let dc0 = vrshrn_n_u16::<3>(sum); // (sum + 4) >> 3
-        let dc = vdup_lane_u8(dc0, 0);
-        for i in 0..4 {
-            vst1_lane_u32(dst.offset(i * BPS as isize) as *mut u32, vreinterpret_u32_u8(dc), 0);
+#[inline(always)]
+fn write_row_slice(dst_row: &mut [MaybeUninit<u8>], src: &[u8]) {
+    for (slot, &byte) in dst_row.iter_mut().zip(src.iter()) {
+        slot.write(byte);
+    }
+}
+
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+fn fill_block<const N: usize>(dst_buf: &mut [MaybeUninit<u8>], val: u8) {
+    for row in dst_buf.chunks_mut(BPS as usize).take(N) {
+        for slot in row.iter_mut().take(N) {
+            slot.write(val);
         }
     }
 }
 
-/// TrueMotion (4x4 + 8x8)
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+fn dc_from_sums<const N: usize, const DO_TOP: bool, const DO_LEFT: bool>(
+    sum_top: u16,
+    sum_left: u16,
+) -> u8 {
+    const { assert!(N == 4 || N == 8 || N == 16) };
+    let shift = N.trailing_zeros();
+    match (DO_TOP, DO_LEFT) {
+        (true, true) => ((sum_top + sum_left + N as u16) >> (shift + 1)) as u8,
+        (true, false) => ((sum_top + (N as u16 / 2)) >> shift) as u8,
+        (false, true) => ((sum_left + (N as u16 / 2)) >> shift) as u8,
+        (false, false) => 0x80,
+    }
+}
+
+/// Safe `N x N` DC intra-prediction kernel.
+///
+/// # Safety
+///
+/// - `N` must be `4`, `8`, or `16` (enforced by a `const` assert).
+/// - `dst` must be non-null and lie within a single live allocated object.
+/// - When `DO_TOP` is true, `dst[-BPS .. -BPS + N]` must be initialized `u8` bytes within that
+///   allocation with no concurrent mutation during the call.
+/// - When `DO_LEFT` is true, `dst[r * BPS - 1]` for `r in 0..N` must be initialized `u8` bytes
+///   within that allocation with no concurrent mutation during the call.
+/// - `dst[0..(N - 1) * BPS + N]` must be valid for both reads and writes and unaliased (exclusive
+///   to this call) for the duration of the call.
+#[cfg(target_feature = "neon")]
+unsafe fn dc_safe<const N: usize, const DO_TOP: bool, const DO_LEFT: bool>(dst: *mut u8) {
+    const { assert!(N == 4 || N == 8 || N == 16) };
+    let sum_top: u16 = if DO_TOP {
+        // SAFETY: By `# Safety`, `dst` is non-null, `-(BPS as isize)` fits in `isize`, `N <= 16`
+        // fits in `isize`, and `dst[-BPS..-BPS + N]` is initialized within one live allocation with
+        // no concurrent mutation during this call.
+        unsafe { read_top_array::<N>(dst, 0) }.iter().map(|&b| u16::from(b)).sum()
+    } else {
+        0
+    };
+    let sum_left: u16 = if DO_LEFT {
+        // SAFETY: By `# Safety`, `dst` is non-null, `N in {4, 8, 16}` satisfies `N > 0` and
+        // `(N - 1) * BPS <= isize::MAX`, and `dst[r * BPS - 1]` (`r in 0..N`) is initialized within
+        // one live allocation with no concurrent mutation during this call.
+        unsafe { read_left_col::<N>(dst) }.iter().map(|&b| u16::from(b)).sum()
+    } else {
+        0
+    };
+    let dc = dc_from_sums::<N, DO_TOP, DO_LEFT>(sum_top, sum_left);
+    // SAFETY: By `# Safety`, `dst` is non-null and valid for both reads and writes of
+    // `(N - 1) * BPS + N` contiguous bytes (`<= isize::MAX` for `N in {4, 8, 16}`) within one
+    // live allocation with exclusive access; all border reads completed above and `dst_buf` is
+    // dropped before returning, so `'dst` is unaliased.
+    fill_block::<N>(unsafe { dst_uninit_slice::<N>(dst) }, dc);
+}
+
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+fn avg3_u8(a: u8, b: u8, c: u8) -> u8 {
+    ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
+}
+
+/// Safe `N x N` TrueMotion intra-prediction kernel.
+///
+/// # Safety
+///
+/// - `N > 0` and `(N - 1) * BPS + N <= isize::MAX as usize` (enforced by a `const` assert).
+/// - `dst` must be non-null and lie within a single live allocated object.
+/// - `dst[-BPS - 1 .. -BPS + N]` (`top[-1..N]`) and `dst[r * BPS - 1]` for `r in 0..N`
+///   (`left[0..N]`) must be initialized `u8` bytes within that allocation with no concurrent
+///   mutation during the call.
+/// - `dst[0..(N - 1) * BPS + N]` must be valid for both reads and writes and unaliased (exclusive
+///   to this call) for the duration of the call.
+#[cfg(target_feature = "neon")]
+unsafe fn tm_safe<const N: usize>(dst: *mut u8) {
+    const { assert!(N > 0 && (N - 1) * (BPS as usize) + N <= isize::MAX as usize) };
+    // SAFETY: By `# Safety`, `dst` is non-null, `-(BPS as isize)` fits in `isize`,
+    // `N <= isize::MAX as usize` by the `const` assert, and `dst[-BPS..-BPS + N]` is initialized
+    // within one live allocation with no concurrent mutation.
+    let top = unsafe { read_top_array::<N>(dst, 0) };
+    // SAFETY: By `# Safety`, `dst` is non-null, `-(BPS as isize) - 1` fits in `isize`, and
+    // `dst[-BPS - 1]` is initialized within one live allocation with no concurrent mutation.
+    let [tl] = unsafe { read_top_array::<1>(dst, -1) };
+    // SAFETY: By `# Safety`, `dst` is non-null, the `const` assert ensures `N > 0` and
+    // `(N - 1) * BPS <= isize::MAX`, and `dst[r * BPS - 1]` (`r in 0..N`) is initialized within one
+    // live allocation with no concurrent mutation.
+    let left = unsafe { read_left_col::<N>(dst) };
+    let tl = i16::from(tl);
+    // SAFETY: By `# Safety`, `dst` is non-null and valid for both reads and writes of
+    // `(N - 1) * BPS + N` contiguous bytes (`<= isize::MAX` by `const` assert) within one live
+    // allocation with exclusive access; all border reads completed above and `dst_buf` is dropped
+    // before returning, so `'dst` is unaliased.
+    let dst_buf = unsafe { dst_uninit_slice::<N>(dst) };
+    for (row, &l) in dst_buf.chunks_mut(BPS as usize).take(N).zip(left.iter()) {
+        let base = i16::from(l) - tl;
+        for (slot, &t) in row.iter_mut().zip(top.iter()) {
+            slot.write((base + i16::from(t)).clamp(0, 255) as u8);
+        }
+    }
+}
+
+/// Safe 4x4 vertical intra-prediction kernel.
+///
+/// # Safety
+///
+/// - `dst` must be non-null and lie within a single live allocated object.
+/// - `dst[-BPS - 1 .. -BPS + 5]` (`top[-1..5]`) must be initialized `u8` bytes within that
+///   allocation with no concurrent mutation during the call.
+/// - `dst[0..3 * BPS + 4]` must be valid for both reads and writes and unaliased (exclusive to this
+///   call) for the duration of the call.
+#[cfg(target_feature = "neon")]
+unsafe fn ve4_safe(dst: *mut u8) {
+    // SAFETY: By `# Safety`, `dst` is non-null, `-(BPS as isize) - 1` fits in `isize`, and
+    // `dst[-BPS - 1..-BPS + 5]` (6 bytes) is initialized within one live allocation with no
+    // concurrent mutation.
+    let top = unsafe { read_top_array::<6>(dst, -1) };
+    let mut vals = [0u8; 4];
+    for (out, win) in vals.iter_mut().zip(top.windows(3)) {
+        *out = avg3_u8(win[0], win[1], win[2]);
+    }
+    // SAFETY: By `# Safety`, `dst` is non-null and valid for both reads and writes of `3 * BPS + 4`
+    // contiguous bytes within one live allocation with exclusive access; the border read completed
+    // above and `dst_buf` is dropped before returning, so `'dst` is unaliased.
+    let dst_buf = unsafe { dst_uninit_slice::<4>(dst) };
+    for row in dst_buf.chunks_mut(BPS as usize).take(4) {
+        write_row_slice(row, &vals);
+    }
+}
+
+/// Safe 4x4 down-right intra-prediction kernel.
+///
+/// # Safety
+///
+/// - `dst` must be non-null and lie within a single live allocated object.
+/// - `dst[-BPS - 1 .. -BPS + 4]` (`top[-1..4]`) and `dst[r * BPS - 1]` for `r in 0..4`
+///   (`left[0..4]`) must be initialized `u8` bytes within that allocation with no concurrent
+///   mutation during the call.
+/// - `dst[0..3 * BPS + 4]` must be valid for both reads and writes and unaliased (exclusive to this
+///   call) for the duration of the call.
+#[cfg(target_feature = "neon")]
+unsafe fn rd4_safe(dst: *mut u8) {
+    // SAFETY: By `# Safety`, `dst` is non-null, `-(BPS as isize) - 1` fits in `isize`, and
+    // `dst[-BPS - 1..-BPS + 4]` (5 bytes) is initialized within one live allocation with no
+    // concurrent mutation.
+    let top = unsafe { read_top_array::<5>(dst, -1) };
+    // SAFETY: By `# Safety`, `dst` is non-null, `3 * BPS <= isize::MAX`, and `dst[r * BPS - 1]`
+    // (`r in 0..4`) is initialized within one live allocation with no concurrent mutation.
+    let left = unsafe { read_left_col::<4>(dst) };
+    let seq = [left[3], left[2], left[1], left[0], top[0], top[1], top[2], top[3], top[4]];
+    let mut diag = [0u8; 7];
+    for (out, win) in diag.iter_mut().zip(seq.windows(3)) {
+        *out = avg3_u8(win[0], win[1], win[2]);
+    }
+    // SAFETY: By `# Safety`, `dst` is non-null and valid for both reads and writes of `3 * BPS + 4`
+    // contiguous bytes within one live allocation with exclusive access; all border reads completed
+    // above and `dst_buf` is dropped before returning, so `'dst` is unaliased.
+    let dst_buf = unsafe { dst_uninit_slice::<4>(dst) };
+    for (row, win) in dst_buf.chunks_mut(BPS as usize).take(4).zip(diag.windows(4).rev()) {
+        write_row_slice(row, win);
+    }
+}
+
+/// Safe 4x4 down-left intra-prediction kernel.
+///
+/// # Safety
+///
+/// - `dst` must be non-null and lie within a single live allocated object.
+/// - `dst[-BPS .. -BPS + 8]` (`top[0..8]`) must be initialized `u8` bytes within that allocation
+///   with no concurrent mutation during the call.
+/// - `dst[0..3 * BPS + 4]` must be valid for both reads and writes and unaliased (exclusive to this
+///   call) for the duration of the call.
+#[cfg(target_feature = "neon")]
+unsafe fn ld4_safe(dst: *mut u8) {
+    // SAFETY: By `# Safety`, `dst` is non-null, `-(BPS as isize)` fits in `isize`, and
+    // `dst[-BPS..-BPS + 8]` (8 bytes) is initialized within one live allocation with no concurrent
+    // mutation.
+    let top = unsafe { read_top_array::<8>(dst, 0) };
+    let seq = [top[0], top[1], top[2], top[3], top[4], top[5], top[6], top[7], top[7]];
+    let mut diag = [0u8; 7];
+    for (out, win) in diag.iter_mut().zip(seq.windows(3)) {
+        *out = avg3_u8(win[0], win[1], win[2]);
+    }
+    // SAFETY: By `# Safety`, `dst` is non-null and valid for both reads and writes of `3 * BPS + 4`
+    // contiguous bytes within one live allocation with exclusive access; the border read completed
+    // above and `dst_buf` is dropped before returning, so `'dst` is unaliased.
+    let dst_buf = unsafe { dst_uninit_slice::<4>(dst) };
+    for (row, win) in dst_buf.chunks_mut(BPS as usize).take(4).zip(diag.windows(4)) {
+        write_row_slice(row, win);
+    }
+}
+
+//------------------------------------------------------------------------------
+// Chroma
+
+/// TrueMotion (8x8)
 #[cfg(target_feature = "neon")]
 #[inline(always)]
 unsafe fn true_motion_neon(mut dst: *mut u8, size: c_int) {
@@ -1843,106 +2105,14 @@ unsafe fn true_motion_neon(mut dst: *mut u8, size: c_int) {
             let r1_u32 = vreinterpret_u32_u8(vqmovun_s16(r1));
             let r2_u32 = vreinterpret_u32_u8(vqmovun_s16(r2));
             let r3_u32 = vreinterpret_u32_u8(vqmovun_s16(r3));
-            if size == 4 {
-                vst1_lane_u32(dst.offset(0 * BPS as isize) as *mut u32, r0_u32, 0);
-                vst1_lane_u32(dst.offset(1 * BPS as isize) as *mut u32, r1_u32, 0);
-                vst1_lane_u32(dst.offset(2 * BPS as isize) as *mut u32, r2_u32, 0);
-                vst1_lane_u32(dst.offset(3 * BPS as isize) as *mut u32, r3_u32, 0);
-            } else {
-                vst1_u32(dst.offset(0 * BPS as isize) as *mut u32, r0_u32);
-                vst1_u32(dst.offset(1 * BPS as isize) as *mut u32, r1_u32);
-                vst1_u32(dst.offset(2 * BPS as isize) as *mut u32, r2_u32);
-                vst1_u32(dst.offset(3 * BPS as isize) as *mut u32, r3_u32);
-            }
+            vst1_u32(dst.offset(0 * BPS as isize) as *mut u32, r0_u32);
+            vst1_u32(dst.offset(1 * BPS as isize) as *mut u32, r1_u32);
+            vst1_u32(dst.offset(2 * BPS as isize) as *mut u32, r2_u32);
+            vst1_u32(dst.offset(3 * BPS as isize) as *mut u32, r3_u32);
             dst = dst.offset(4 * BPS as isize);
         }
     }
 }
-
-#[cfg(target_feature = "neon")]
-unsafe fn tm4_neon(dst: *mut u8) {
-    unsafe {
-        true_motion_neon(dst, 4);
-    }
-}
-
-#[cfg(target_feature = "neon")]
-unsafe fn ve4_neon(dst: *mut u8, // vertical
-) {
-    unsafe {
-        // NB: avoid vld1_u64 here as an alignment hint may be added -> SIGBUS.
-        let a0 = vreinterpret_u64_u8(vld1_u8(dst.offset(-(BPS as isize) - 1))); // top row
-        let a1 = vshr_n_u64::<8>(a0);
-        let a2 = vshr_n_u64::<16>(a0);
-        let abcdefgh = vreinterpret_u8_u64(a0);
-        let bcdefgh0 = vreinterpret_u8_u64(a1);
-        let cdefgh00 = vreinterpret_u8_u64(a2);
-        let b = vhadd_u8(abcdefgh, cdefgh00);
-        let avg = vrhadd_u8(b, bcdefgh0);
-        for i in 0..4 {
-            vst1_lane_u32(dst.offset(i * BPS as isize) as *mut u32, vreinterpret_u32_u8(avg), 0);
-        }
-    }
-}
-
-#[cfg(target_feature = "neon")]
-unsafe fn rd4_neon(dst: *mut u8, // Down-right
-) {
-    unsafe {
-        let xabcd_u8 = vld1_u8(dst.offset(-(BPS as isize) - 1));
-        let xabcd = vreinterpret_u64_u8(xabcd_u8);
-        let _xabc = vshl_n_u64::<32>(xabcd);
-        let i = *dst.offset(-1 + 0 * BPS as isize) as u32;
-        let j = *dst.offset(-1 + 1 * BPS as isize) as u32;
-        let k = *dst.offset(-1 + 2 * BPS as isize) as u32;
-        let l = *dst.offset(-1 + 3 * BPS as isize) as u32;
-        let lkji_ =
-            vcreate_u64(l as u64 | ((k as u64) << 8) | ((j as u64) << 16) | ((i as u64) << 24));
-        let lkjixabc = vorr_u64(lkji_, _xabc);
-        let kjixabc_ = vreinterpret_u8_u64(vshr_n_u64::<8>(lkjixabc));
-        let jixabc__ = vreinterpret_u8_u64(vshr_n_u64::<16>(lkjixabc));
-        let d = vget_lane_u8(xabcd_u8, 4);
-        let jixabcd_ = vset_lane_u8(d, jixabc__, 6);
-        let lkjixabc_u8 = vreinterpret_u8_u64(lkjixabc);
-        let avg1 = vhadd_u8(jixabcd_, lkjixabc_u8);
-        let avg2 = vrhadd_u8(avg1, kjixabc_);
-        let avg2_u64 = vreinterpret_u64_u8(avg2);
-        let r3 = vreinterpret_u32_u8(avg2);
-        let r2 = vreinterpret_u32_u64(vshr_n_u64::<8>(avg2_u64));
-        let r1 = vreinterpret_u32_u64(vshr_n_u64::<16>(avg2_u64));
-        let r0 = vreinterpret_u32_u64(vshr_n_u64::<24>(avg2_u64));
-        vst1_lane_u32(dst.offset(0 * BPS as isize) as *mut u32, r0, 0);
-        vst1_lane_u32(dst.offset(1 * BPS as isize) as *mut u32, r1, 0);
-        vst1_lane_u32(dst.offset(2 * BPS as isize) as *mut u32, r2, 0);
-        vst1_lane_u32(dst.offset(3 * BPS as isize) as *mut u32, r3, 0);
-    }
-}
-
-#[cfg(target_feature = "neon")]
-unsafe fn ld4_neon(dst: *mut u8, // Down-left
-) {
-    unsafe {
-        // Note using the same shift trick as VE4() is slower here.
-        let abcdefgh = vld1_u8(dst.offset(-(BPS as isize) + 0));
-        let bcdefgh0 = vld1_u8(dst.offset(-(BPS as isize) + 1));
-        let cdefgh00 = vld1_u8(dst.offset(-(BPS as isize) + 2));
-        let cdefghh0 = vset_lane_u8(*dst.offset(-(BPS as isize) + 7), cdefgh00, 6);
-        let avg1 = vhadd_u8(abcdefgh, cdefghh0);
-        let avg2 = vrhadd_u8(avg1, bcdefgh0);
-        let avg2_u64 = vreinterpret_u64_u8(avg2);
-        let r0 = vreinterpret_u32_u8(avg2);
-        let r1 = vreinterpret_u32_u64(vshr_n_u64::<8>(avg2_u64));
-        let r2 = vreinterpret_u32_u64(vshr_n_u64::<16>(avg2_u64));
-        let r3 = vreinterpret_u32_u64(vshr_n_u64::<24>(avg2_u64));
-        vst1_lane_u32(dst.offset(0 * BPS as isize) as *mut u32, r0, 0);
-        vst1_lane_u32(dst.offset(1 * BPS as isize) as *mut u32, r1, 0);
-        vst1_lane_u32(dst.offset(2 * BPS as isize) as *mut u32, r2, 0);
-        vst1_lane_u32(dst.offset(3 * BPS as isize) as *mut u32, r3, 0);
-    }
-}
-
-//------------------------------------------------------------------------------
-// Chroma
 
 #[cfg(target_feature = "neon")]
 unsafe fn ve8uv_neon(dst: *mut u8, // vertical
@@ -2238,11 +2408,11 @@ pub(crate) fn VP8DspInitNEON(dsp: &mut Vp8DecDsp) {
     dsp.simple_vfilter16i = Some(simple_vfilter16i_neon);
     dsp.simple_hfilter16i = Some(simple_hfilter16i_neon);
 
-    dsp.pred_luma4[0] = Some(dc4_neon);
-    dsp.pred_luma4[1] = Some(tm4_neon);
-    dsp.pred_luma4[2] = Some(ve4_neon);
-    dsp.pred_luma4[4] = Some(rd4_neon);
-    dsp.pred_luma4[6] = Some(ld4_neon);
+    dsp.pred_luma4[0] = Some(dc_safe::<4, true, true>);
+    dsp.pred_luma4[1] = Some(tm_safe::<4>);
+    dsp.pred_luma4[2] = Some(ve4_safe);
+    dsp.pred_luma4[4] = Some(rd4_safe);
+    dsp.pred_luma4[6] = Some(ld4_safe);
 
     dsp.pred_luma16 = [
         Some(dc16_top_left_neon),
@@ -2268,3 +2438,94 @@ pub(crate) fn VP8DspInitNEON(dsp: &mut Vp8DecDsp) {
 /// No-op NEON DSP initializer when NEON is not enabled at compile time.
 #[cfg(not(target_feature = "neon"))]
 pub(crate) fn VP8DspInitNEON(_dsp: &mut crate::dsp::Vp8DecDsp) {}
+
+#[cfg(test)]
+#[cfg(target_feature = "neon")]
+mod tests {
+    use super::*;
+    use crate::dsp::BPS;
+    use googletest::prelude::*;
+
+    fn avg3_ref(a: u8, b: u8, c: u8) -> u8 {
+        ((i32::from(a) + 2 * i32::from(b) + i32::from(c) + 2) >> 2) as u8
+    }
+
+    #[gtest]
+    fn test_vp8_dsp_init_neon_luma4() -> Result<()> {
+        let mut dsp = Vp8DecDsp::new_empty();
+        VP8DspInitNEON(&mut dsp);
+        verify_true!(dsp.pred_luma4[0].is_some())?;
+        verify_true!(dsp.pred_luma4[1].is_some())?;
+        verify_true!(dsp.pred_luma4[2].is_some())?;
+        verify_true!(dsp.pred_luma4[4].is_some())?;
+        verify_true!(dsp.pred_luma4[6].is_some())?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_luma4_intra_preds_tight_unaligned() -> Result<()> {
+        let stride = BPS as usize;
+        let mut base = vec![0xA5u8; stride + 1 + 3 * stride + 4];
+        let dst_off = stride + 1; // odd alignment (1-byte aligned)
+        let top = [11u8, 25, 42, 77, 130, 188, 210, 245, 255]; // top[-1..8]
+        base[dst_off - stride - 1..dst_off - stride + 8].copy_from_slice(&top);
+        let left = [19u8, 84, 157, 231];
+        for (r, &val) in left.iter().enumerate() {
+            base[dst_off + r * stride - 1] = val;
+        }
+        let mut dsp = Vp8DecDsp::new_empty();
+        VP8DspInitNEON(&mut dsp);
+        let run = |mode: usize, init: &mut [u8], off: usize| {
+            // SAFETY: Caller buffer `init` satisfies `VP8PredFunc` 4x4 preconditions at `off`.
+            unsafe { (dsp.pred_luma4[mode].unwrap())(init.as_mut_ptr().wrapping_add(off)) };
+        };
+
+        let mut buf = base.clone();
+        run(0, &mut buf, dst_off);
+        let dc = ((top[1..5].iter().chain(left.iter()).map(|&v| u16::from(v)).sum::<u16>() + 4)
+            >> 3) as u8;
+        for r in 0..4 {
+            verify_eq!(&buf[dst_off + r * stride..dst_off + r * stride + 4], &[dc; 4])?;
+        }
+
+        let mut buf = base.clone();
+        run(1, &mut buf, dst_off);
+        for (r, &l) in left.iter().enumerate() {
+            let exp: [u8; 4] = std::array::from_fn(|c| {
+                (i16::from(l) + i16::from(top[1 + c]) - i16::from(top[0])).clamp(0, 255) as u8
+            });
+            verify_eq!(&buf[dst_off + r * stride..dst_off + r * stride + 4], &exp)?;
+        }
+
+        let mut buf = base.clone();
+        run(2, &mut buf, dst_off);
+        let ve_exp: [u8; 4] = std::array::from_fn(|c| avg3_ref(top[c], top[c + 1], top[c + 2]));
+        for r in 0..4 {
+            verify_eq!(&buf[dst_off + r * stride..dst_off + r * stride + 4], &ve_exp)?;
+        }
+
+        let mut buf = base.clone();
+        run(4, &mut buf, dst_off);
+        let rd_seq = [left[3], left[2], left[1], left[0], top[0], top[1], top[2], top[3], top[4]];
+        for r in 0..4 {
+            let exp: [u8; 4] = std::array::from_fn(|c| {
+                let i = 3 - r + c;
+                avg3_ref(rd_seq[i], rd_seq[i + 1], rd_seq[i + 2])
+            });
+            verify_eq!(&buf[dst_off + r * stride..dst_off + r * stride + 4], &exp)?;
+        }
+
+        // Mode 6 reads only `top[0..8]` at `dst_off - stride .. +8`, with `0xA5` poison bytes after
+        // `top[7]` and odd alignment `dst_off = stride + 1`.
+        let mut buf = base;
+        run(6, &mut buf, dst_off);
+        let ld_seq = [top[1], top[2], top[3], top[4], top[5], top[6], top[7], top[8], top[8]];
+        for r in 0..4 {
+            let exp: [u8; 4] = std::array::from_fn(|c| {
+                avg3_ref(ld_seq[r + c], ld_seq[r + c + 1], ld_seq[r + c + 2])
+            });
+            verify_eq!(&buf[dst_off + r * stride..dst_off + r * stride + 4], &exp)?;
+        }
+        Ok(())
+    }
+}

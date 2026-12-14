@@ -23,10 +23,7 @@ use crate::enc::{
     webp_encoding_set_error, webp_picture_alloc_argb, webp_picture_alloc_yuva,
     webp_validate_allocated_picture, webp_validate_picture, WebPPictureAlloc, WebPPictureFree,
 };
-use crate::utils::{
-    check_stride, try_vec_filled, vp8_init_random, vp8_random_bits, webp_is_aligned,
-    webp_safe_free, VP8Random,
-};
+use crate::utils::{check_stride, try_vec_filled, webp_is_aligned, webp_safe_free, VP8Random};
 use crate::webp::encode::{WebPEncCSP, WebPEncodingError, WebPPicture};
 use crate::webp_dsp_init_func;
 
@@ -169,7 +166,7 @@ fn convert_row_to_y(
     step: c_int,
     dst_y: *mut u8,
     width: c_int,
-    rg: *mut VP8Random,
+    rg: &mut VP8Random,
 ) {
     for (i, j) in (0..width).zip((0..width * step).step_by(step as usize)) {
         unsafe {
@@ -177,7 +174,7 @@ fn convert_row_to_y(
                 *(r_ptr.offset(j as isize)) as c_int,
                 *(g_ptr.offset(j as isize)) as c_int,
                 *(b_ptr.offset(j as isize)) as c_int,
-                vp8_random_bits(rg, YUV_FIX),
+                rg.bits(YUV_FIX),
             ) as u8;
         }
     }
@@ -189,15 +186,13 @@ fn convert_rows_to_uv(
     dst_u: *mut u8,
     dst_v: *mut u8,
     width: c_int,
-    rg: *mut VP8Random,
+    rg: &mut VP8Random,
 ) {
     for i in 0..width {
         let (r, g, b) = unsafe { (*rgb as c_int, *rgb.add(1) as c_int, *rgb.add(2) as c_int) };
         unsafe {
-            *dst_u.offset(i as isize) =
-                vp8_rgb_to_u(r, g, b, vp8_random_bits(rg, YUV_FIX + 2)) as u8;
-            *dst_v.offset(i as isize) =
-                vp8_rgb_to_v(r, g, b, vp8_random_bits(rg, YUV_FIX + 2)) as u8;
+            *dst_u.offset(i as isize) = vp8_rgb_to_u(r, g, b, rg.bits(YUV_FIX + 2)) as u8;
+            *dst_v.offset(i as isize) = vp8_rgb_to_v(r, g, b, rg.bits(YUV_FIX + 2)) as u8;
             rgb = rgb.add(4);
         }
     }
@@ -283,13 +278,7 @@ fn import_yuva_from_rgba(
         let mut dst_u = unsafe { (*picture).u };
         let mut dst_v = unsafe { (*picture).v };
         let mut dst_a = unsafe { (*picture).a };
-        let mut base_rg = std::mem::MaybeUninit::<VP8Random>::uninit();
-        let rg: *mut VP8Random = if dithering > 0. {
-            unsafe { vp8_init_random(base_rg.as_mut_ptr(), dithering) };
-            base_rg.as_mut_ptr()
-        } else {
-            ptr::null_mut()
-        };
+        let mut rg = (dithering > 0.).then(|| VP8Random::new(dithering));
         unsafe { WebPInitConvertARGBToYUV() };
         unsafe { WebPInitGammaTables() };
 
@@ -310,191 +299,197 @@ fn import_yuva_from_rgba(
             };
         };
 
-        if rg.is_null() {
-            // Downsample Y/U/V planes, two rows at a time
-            // SAFETY: `tmp_rgb` is initialized with length `4 * uv_width`, which is sufficient for
-            // accumulating two rows of `width` pixels into `uv_width` groups of 4 elements. Source
-            // and destination plane pointers and strides are valid per `WebPPictureAllocYUVA`.
-            unsafe {
-                WebPImportYUVAFromRGBA.expect("WebPImportYUVAFromRGBA is set")(
-                    r_ptr,
-                    g_ptr,
-                    b_ptr,
-                    a_ptr,
-                    step,
-                    rgb_stride,
-                    has_alpha as c_int,
-                    width,
-                    height,
-                    tmp_rgb.as_mut_ptr(),
-                    (*picture).y_stride,
-                    (*picture).uv_stride,
-                    (*picture).uv_stride,
-                    (*picture).a_stride,
-                    dst_y,
-                    dst_u,
-                    dst_v,
-                    dst_a,
-                );
-            }
-            if height & 1 != 0 {
-                dst_y =
-                    unsafe { dst_y.offset(((height - 1) as isize * (*picture).y_stride as isize)) };
-                dst_u = unsafe {
-                    dst_u.offset(((height >> 1) as isize * (*picture).uv_stride as isize))
-                };
-                dst_v = unsafe {
-                    dst_v.offset(((height >> 1) as isize * (*picture).uv_stride as isize))
-                };
-                r_ptr = unsafe { r_ptr.offset(((height - 1) as isize * rgb_stride as isize)) };
-                b_ptr = unsafe { b_ptr.offset(((height - 1) as isize * rgb_stride as isize)) };
-                g_ptr = unsafe { g_ptr.offset(((height - 1) as isize * rgb_stride as isize)) };
-                if has_alpha {
-                    dst_a = unsafe {
-                        dst_a.offset(((height - 1) as isize * (*picture).a_stride as isize))
-                    };
-                    a_ptr = unsafe { a_ptr.offset(((height - 1) as isize * rgb_stride as isize)) };
-                }
-                // SAFETY: `tmp_rgb` is initialized with length `4 * uv_width`, and
-                // source/destination pointers are offset to the final odd row
-                // within the allocated image planes.
+        match rg.as_mut() {
+            None => {
+                // Downsample Y/U/V planes, two rows at a time
+                // SAFETY: `tmp_rgb` is initialized with length `4 * uv_width`, which is sufficient for
+                // accumulating two rows of `width` pixels into `uv_width` groups of 4 elements. Source
+                // and destination plane pointers and strides are valid per `WebPPictureAllocYUVA`.
                 unsafe {
-                    WebPImportYUVAFromRGBALastLine.expect("WebPImportYUVAFromRGBALastLine is set")(
+                    WebPImportYUVAFromRGBA.expect("WebPImportYUVAFromRGBA is set")(
                         r_ptr,
                         g_ptr,
                         b_ptr,
                         a_ptr,
                         step,
+                        rgb_stride,
                         has_alpha as c_int,
                         width,
+                        height,
                         tmp_rgb.as_mut_ptr(),
+                        (*picture).y_stride,
+                        (*picture).uv_stride,
+                        (*picture).uv_stride,
+                        (*picture).a_stride,
                         dst_y,
                         dst_u,
                         dst_v,
                         dst_a,
                     );
                 }
+                if height & 1 != 0 {
+                    dst_y = unsafe {
+                        dst_y.offset(((height - 1) as isize * (*picture).y_stride as isize))
+                    };
+                    dst_u = unsafe {
+                        dst_u.offset(((height >> 1) as isize * (*picture).uv_stride as isize))
+                    };
+                    dst_v = unsafe {
+                        dst_v.offset(((height >> 1) as isize * (*picture).uv_stride as isize))
+                    };
+                    r_ptr = unsafe { r_ptr.offset(((height - 1) as isize * rgb_stride as isize)) };
+                    b_ptr = unsafe { b_ptr.offset(((height - 1) as isize * rgb_stride as isize)) };
+                    g_ptr = unsafe { g_ptr.offset(((height - 1) as isize * rgb_stride as isize)) };
+                    if has_alpha {
+                        dst_a = unsafe {
+                            dst_a.offset(((height - 1) as isize * (*picture).a_stride as isize))
+                        };
+                        a_ptr =
+                            unsafe { a_ptr.offset(((height - 1) as isize * rgb_stride as isize)) };
+                    }
+                    // SAFETY: `tmp_rgb` is initialized with length `4 * uv_width`, and
+                    // source/destination pointers are offset to the final odd row
+                    // within the allocated image planes.
+                    unsafe {
+                        WebPImportYUVAFromRGBALastLine
+                            .expect("WebPImportYUVAFromRGBALastLine is set")(
+                            r_ptr,
+                            g_ptr,
+                            b_ptr,
+                            a_ptr,
+                            step,
+                            has_alpha as c_int,
+                            width,
+                            tmp_rgb.as_mut_ptr(),
+                            dst_y,
+                            dst_u,
+                            dst_v,
+                            dst_a,
+                        );
+                    }
+                }
             }
-        } else {
-            // Copy of WebPImportYUVAFromRGBA/WebPImportYUVAFromRGBALastLine,
-            // but with dithering.
-            for _y in 0..(height >> 1) {
-                let mut rows_have_alpha = has_alpha;
-                convert_row_to_y(r_ptr, g_ptr, b_ptr, step, dst_y, width, rg);
-                convert_row_to_y(
-                    unsafe { r_ptr.offset(rgb_stride as isize) },
-                    unsafe { g_ptr.offset(rgb_stride as isize) },
-                    unsafe { b_ptr.offset(rgb_stride as isize) },
-                    step,
-                    unsafe { dst_y.offset((*picture).y_stride as isize) },
-                    width,
-                    rg,
-                );
-                dst_y = unsafe { dst_y.offset(2 * (*picture).y_stride as isize) };
-                if has_alpha {
-                    rows_have_alpha = rows_have_alpha
-                        && unsafe {
-                            WebPExtractAlpha.expect("WebPExtractAlpha is set")(
+            Some(rg) => {
+                // Copy of WebPImportYUVAFromRGBA/WebPImportYUVAFromRGBALastLine,
+                // but with dithering.
+                for _y in 0..(height >> 1) {
+                    let mut rows_have_alpha = has_alpha;
+                    convert_row_to_y(r_ptr, g_ptr, b_ptr, step, dst_y, width, rg);
+                    convert_row_to_y(
+                        unsafe { r_ptr.offset(rgb_stride as isize) },
+                        unsafe { g_ptr.offset(rgb_stride as isize) },
+                        unsafe { b_ptr.offset(rgb_stride as isize) },
+                        step,
+                        unsafe { dst_y.offset((*picture).y_stride as isize) },
+                        width,
+                        rg,
+                    );
+                    dst_y = unsafe { dst_y.offset(2 * (*picture).y_stride as isize) };
+                    if has_alpha {
+                        rows_have_alpha = rows_have_alpha
+                            && unsafe {
+                                WebPExtractAlpha.expect("WebPExtractAlpha is set")(
+                                    a_ptr,
+                                    rgb_stride,
+                                    width,
+                                    2,
+                                    dst_a,
+                                    (*picture).a_stride,
+                                ) == 0
+                            };
+                        dst_a = unsafe { dst_a.offset(2 * (*picture).a_stride as isize) };
+                    }
+                    // Collect averaged R/G/B(/A)
+                    if !rows_have_alpha {
+                        // SAFETY: `tmp_rgb` has length `4 * uv_width` where `uv_width = (width + 1) >>
+                        // 1`. `WebPAccumulateRGB` writes 4 `u16` elements per pair
+                        // of pixels across `width` pixels (`uv_width` iterations),
+                        // staying within `tmp_rgb`.
+                        unsafe {
+                            WebPAccumulateRGB(
+                                r_ptr,
+                                g_ptr,
+                                b_ptr,
+                                step,
+                                rgb_stride,
+                                tmp_rgb.as_mut_ptr(),
+                                width,
+                            );
+                        }
+                    } else {
+                        // SAFETY: `tmp_rgb` has length `4 * uv_width` (`uv_width = (width + 1) >> 1`),
+                        // matching the `uv_width` groups of 4 `u16` values written by
+                        // `WebPAccumulateRGBA`.
+                        unsafe {
+                            WebPAccumulateRGBA(
+                                r_ptr,
+                                g_ptr,
+                                b_ptr,
                                 a_ptr,
                                 rgb_stride,
+                                tmp_rgb.as_mut_ptr(),
                                 width,
-                                2,
-                                dst_a,
-                                (*picture).a_stride,
-                            ) == 0
-                        };
-                    dst_a = unsafe { dst_a.offset(2 * (*picture).a_stride as isize) };
-                }
-                // Collect averaged R/G/B(/A)
-                if !rows_have_alpha {
-                    // SAFETY: `tmp_rgb` has length `4 * uv_width` where `uv_width = (width + 1) >>
-                    // 1`. `WebPAccumulateRGB` writes 4 `u16` elements per pair
-                    // of pixels across `width` pixels (`uv_width` iterations),
-                    // staying within `tmp_rgb`.
-                    unsafe {
-                        WebPAccumulateRGB(
-                            r_ptr,
-                            g_ptr,
-                            b_ptr,
-                            step,
-                            rgb_stride,
-                            tmp_rgb.as_mut_ptr(),
-                            width,
-                        );
+                            );
+                        }
                     }
-                } else {
-                    // SAFETY: `tmp_rgb` has length `4 * uv_width` (`uv_width = (width + 1) >> 1`),
-                    // matching the `uv_width` groups of 4 `u16` values written by
-                    // `WebPAccumulateRGBA`.
-                    unsafe {
-                        WebPAccumulateRGBA(
-                            r_ptr,
-                            g_ptr,
-                            b_ptr,
-                            a_ptr,
-                            rgb_stride,
-                            tmp_rgb.as_mut_ptr(),
-                            width,
-                        );
+                    // Convert to U/V
+                    convert_rows_to_uv(tmp_rgb.as_ptr(), dst_u, dst_v, uv_width, rg);
+                    dst_u = unsafe { dst_u.offset((*picture).uv_stride as isize) };
+                    dst_v = unsafe { dst_v.offset((*picture).uv_stride as isize) };
+                    r_ptr = unsafe { r_ptr.wrapping_offset(2 * rgb_stride as isize) };
+                    b_ptr = unsafe { b_ptr.wrapping_offset(2 * rgb_stride as isize) };
+                    g_ptr = unsafe { g_ptr.wrapping_offset(2 * rgb_stride as isize) };
+                    if has_alpha {
+                        a_ptr = unsafe { a_ptr.wrapping_offset(2 * rgb_stride as isize) };
                     }
                 }
-                // Convert to U/V
-                convert_rows_to_uv(tmp_rgb.as_ptr(), dst_u, dst_v, uv_width, rg);
-                dst_u = unsafe { dst_u.offset((*picture).uv_stride as isize) };
-                dst_v = unsafe { dst_v.offset((*picture).uv_stride as isize) };
-                r_ptr = unsafe { r_ptr.wrapping_offset(2 * rgb_stride as isize) };
-                b_ptr = unsafe { b_ptr.wrapping_offset(2 * rgb_stride as isize) };
-                g_ptr = unsafe { g_ptr.wrapping_offset(2 * rgb_stride as isize) };
-                if has_alpha {
-                    a_ptr = unsafe { a_ptr.wrapping_offset(2 * rgb_stride as isize) };
-                }
-            }
-            if height & 1 != 0 {
-                // extra last row
-                let mut row_has_alpha = has_alpha;
-                convert_row_to_y(r_ptr, g_ptr, b_ptr, step, dst_y, width, rg);
-                if row_has_alpha {
-                    row_has_alpha = row_has_alpha
-                        && unsafe {
-                            WebPExtractAlpha.expect("WebPExtractAlpha is set")(
-                                a_ptr, 0, width, 1, dst_a, 0,
-                            ) == 0
-                        };
-                }
-                // Collect averaged R/G/B(/A)
-                if !row_has_alpha {
-                    // Collect averaged R/G/B
-                    // SAFETY: `tmp_rgb` has length `4 * uv_width` (`uv_width = (width + 1) >> 1`),
-                    // matching the `uv_width` groups of 4 `u16` values written by
-                    // `WebPAccumulateRGB`.
-                    unsafe {
-                        WebPAccumulateRGB(
-                            r_ptr,
-                            g_ptr,
-                            b_ptr,
-                            step,
-                            /* rgb_stride = */ 0,
-                            tmp_rgb.as_mut_ptr(),
-                            width,
-                        );
+                if height & 1 != 0 {
+                    // extra last row
+                    let mut row_has_alpha = has_alpha;
+                    convert_row_to_y(r_ptr, g_ptr, b_ptr, step, dst_y, width, rg);
+                    if row_has_alpha {
+                        row_has_alpha = row_has_alpha
+                            && unsafe {
+                                WebPExtractAlpha.expect("WebPExtractAlpha is set")(
+                                    a_ptr, 0, width, 1, dst_a, 0,
+                                ) == 0
+                            };
                     }
-                } else {
-                    // SAFETY: `tmp_rgb` has length `4 * uv_width` (`uv_width = (width + 1) >> 1`),
-                    // matching the `uv_width` groups of 4 `u16` values written by
-                    // `WebPAccumulateRGBA`.
-                    unsafe {
-                        WebPAccumulateRGBA(
-                            r_ptr,
-                            g_ptr,
-                            b_ptr,
-                            a_ptr,
-                            /* rgb_stride = */ 0,
-                            tmp_rgb.as_mut_ptr(),
-                            width,
-                        );
+                    // Collect averaged R/G/B(/A)
+                    if !row_has_alpha {
+                        // Collect averaged R/G/B
+                        // SAFETY: `tmp_rgb` has length `4 * uv_width` (`uv_width = (width + 1) >> 1`),
+                        // matching the `uv_width` groups of 4 `u16` values written by
+                        // `WebPAccumulateRGB`.
+                        unsafe {
+                            WebPAccumulateRGB(
+                                r_ptr,
+                                g_ptr,
+                                b_ptr,
+                                step,
+                                /* rgb_stride = */ 0,
+                                tmp_rgb.as_mut_ptr(),
+                                width,
+                            );
+                        }
+                    } else {
+                        // SAFETY: `tmp_rgb` has length `4 * uv_width` (`uv_width = (width + 1) >> 1`),
+                        // matching the `uv_width` groups of 4 `u16` values written by
+                        // `WebPAccumulateRGBA`.
+                        unsafe {
+                            WebPAccumulateRGBA(
+                                r_ptr,
+                                g_ptr,
+                                b_ptr,
+                                a_ptr,
+                                /* rgb_stride = */ 0,
+                                tmp_rgb.as_mut_ptr(),
+                                width,
+                            );
+                        }
                     }
+                    convert_rows_to_uv(tmp_rgb.as_ptr(), dst_u, dst_v, uv_width, rg);
                 }
-                convert_rows_to_uv(tmp_rgb.as_ptr(), dst_u, dst_v, uv_width, rg);
             }
         }
     }

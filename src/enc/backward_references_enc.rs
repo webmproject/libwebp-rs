@@ -211,18 +211,31 @@ pub struct VP8LRefsCursor {
 
 /// Returns true if cursor is pointing at a valid position.
 #[inline(always)]
-pub fn vp8l_refs_cursor_ok(c: *const VP8LRefsCursor) -> bool {
-    unsafe { !(*c).cur_pos.is_null() }
+pub fn vp8l_refs_cursor_ok(c: &VP8LRefsCursor) -> bool {
+    !c.cur_pos.is_null()
 }
 
 /// Move to next position, or NULL. Should not be called if !VP8LRefsCursorOk().
+///
+/// # Safety
+///
+/// For the duration of this call, the caller must ensure that:
+/// - `vp8l_refs_cursor_ok(c)` is true, with `c.cur_pos` pointing strictly before `c.last_pos`
+///   within a single live `PixOrCopy` block allocation (so `c.cur_pos.add(1)` stays within or one
+///   element past that allocation without overflowing `isize::MAX`).
+/// - If `c.cur_pos.add(1) as *const PixOrCopy == c.last_pos`, `c.cur_block` is non-null, properly
+///   aligned, disjoint from `*c`, and points to an initialized `PixOrCopyBlock` without concurrent
+///   mutation; if its `next` pointer is non-null, it satisfies the same requirements with `start`
+///   valid for `offset(size as isize)`.
 #[inline(always)]
-pub fn vp8l_refs_cursor_next(c: *mut VP8LRefsCursor) {
-    debug_assert!(!c.is_null());
+pub unsafe fn vp8l_refs_cursor_next(c: &mut VP8LRefsCursor) {
     debug_assert!(vp8l_refs_cursor_ok(c));
+    // SAFETY: By `# Safety`, `c.cur_pos.add(1)` stays within or one element past the current block
+    // allocation, and if it reaches `c.last_pos`, `c.cur_block` (and its `next`, if non-null) is
+    // valid, aligned, initialized, disjoint from `*c`, and not concurrently mutated.
     unsafe {
-        (*c).cur_pos = (*c).cur_pos.add(1);
-        if (*c).cur_pos as *const PixOrCopy == (*c).last_pos {
+        c.cur_pos = c.cur_pos.add(1);
+        if c.cur_pos as *const PixOrCopy == c.last_pos {
             vp8l_refs_cursor_next_block(c);
         }
     }

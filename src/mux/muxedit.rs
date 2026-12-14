@@ -224,40 +224,76 @@ fn create_frame_data(
 /// Outputs image data given a bitstream. The bitstream can either be a
 /// single-image WebP file or raw VP8/VP8L data.
 /// Also outputs 'is_lossless' to be true if the given bitstream is lossless.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `bitstream.bytes` is non-null and valid for reads of `bitstream.size`
+///   initialized `u8` bytes within a single live allocation.
+/// - For the duration of this call, `bitstream.bytes[..bitstream.size]` is not
+///   concurrently mutated and does not overlap the memory referenced by
+///   `image`, `alpha`, or `is_lossless`.
+///
+/// On `WebpMuxOk`, `image.bytes` (and `alpha.bytes` when non-null) points to a
+/// subslice of `bitstream.bytes[..bitstream.size]` of length `image.size`
+/// (respectively `alpha.size`), valid for reads while `bitstream.bytes` remains
+/// live and unmodified.
 unsafe fn get_image_data(
-    bitstream: *const WebPData,
-    image: *mut WebPData,
-    alpha: *mut WebPData,
+    bitstream: &WebPData,
+    image: &mut WebPData,
+    alpha: &mut WebPData,
     is_lossless: &mut c_int,
 ) -> WebPMuxError {
-    unsafe {
-        mux_types::webp_data_init(alpha); // Default: no alpha.
-        if (*bitstream).size < format_constants::TAG_SIZE
-            || memcmp(
-                (*bitstream).bytes.cast(),
-                c"RIFF".as_ptr().cast(),
-                format_constants::TAG_SIZE,
-            ) != 0
-        {
-            // It is NOT webp file data. Return input data as is.
-            *image = *bitstream;
-        } else {
-            // It is webp file data. Extract image data from it.
-            let mux: *mut WebPMux = webp_mux_create(bitstream, 0);
-            if mux.is_null() {
-                return WebpMuxBadData;
-            }
-            let wpi: *const WebPMuxImage = (*mux).images;
-            debug_assert!(!wpi.is_null() && !(*wpi).img.is_null());
-            *image = (*(*wpi).img).data;
-            if !(*wpi).alpha.is_null() {
-                *alpha = (*(*wpi).alpha).data;
-            }
-            WebPMuxDelete(mux);
+    // SAFETY: `alpha: &mut WebPData` is non-null, aligned, and exclusively
+    // writable for `size_of::<WebPData>()` bytes.
+    unsafe { mux_types::webp_data_init(alpha) }; // Default: no alpha.
+    let is_riff = bitstream.size >= format_constants::TAG_SIZE && {
+        // SAFETY: `bitstream.size >= TAG_SIZE` and the caller guarantees
+        // `bitstream.bytes[..bitstream.size]` is non-null, initialized, and
+        // valid for shared reads within a single live allocation; `c"RIFF"`
+        // is a static 5-byte C string.
+        let cmp = unsafe {
+            memcmp(bitstream.bytes.cast(), c"RIFF".as_ptr().cast(), format_constants::TAG_SIZE)
+        };
+        cmp == 0
+    };
+    if !is_riff {
+        // It is NOT webp file data. Return input data as is.
+        *image = *bitstream;
+    } else {
+        // It is webp file data. Extract image data from it.
+        // SAFETY: The caller guarantees `bitstream.bytes[..bitstream.size]` is
+        // non-null, initialized, within a single live allocation, and not
+        // concurrently mutated for the duration of this call.
+        let mux: *mut WebPMux = unsafe { webp_mux_create(bitstream, 0) };
+        if mux.is_null() {
+            return WebpMuxBadData;
         }
-        *is_lossless = vp8l_check_signature((*image).bytes, (*image).size);
-        WebpMuxOk
+        // SAFETY: When `webp_mux_create` returns non-null, `mux_validate`
+        // guarantees `mux` is aligned, initialized, live, and exclusively owned.
+        let wpi: *const WebPMuxImage = unsafe { (*mux).images };
+        // SAFETY: `mux_validate` guarantees `wpi` is non-null, aligned,
+        // initialized, and live for reads within `mux`.
+        let (img_chunk, alpha_chunk) = unsafe { ((*wpi).img, (*wpi).alpha) };
+        debug_assert!(!wpi.is_null() && !img_chunk.is_null());
+        // SAFETY: `mux_validate` guarantees `img_chunk` is non-null, aligned,
+        // initialized, and live for reads within `mux`.
+        *image = unsafe { (*img_chunk).data };
+        if !alpha_chunk.is_null() {
+            // SAFETY: `alpha_chunk` is non-null and `mux_validate` guarantees
+            // it is aligned, initialized, and live for reads within `mux`.
+            *alpha = unsafe { (*alpha_chunk).data };
+        }
+        // SAFETY: `mux` was allocated by `webp_mux_create`, is exclusively
+        // owned, and is not accessed after this call.
+        unsafe { WebPMuxDelete(mux) };
     }
+    // SAFETY: Because `copy_data = 0` was passed to `webp_mux_create`,
+    // `WebPMuxDelete(mux)` did not free `bitstream.bytes`. Thus
+    // `image.bytes[..image.size]` (either `bitstream` or a subslice of
+    // `bitstream`) remains non-null, live, and initialized for reads.
+    *is_lossless = unsafe { vp8l_check_signature(image.bytes, image.size) };
+    WebpMuxOk
 }
 
 //------------------------------------------------------------------------------
@@ -334,44 +370,73 @@ unsafe fn add_data_to_chunk_list(
 
 /// Extracts image & alpha data from the given bitstream and then sets wpi.alpha
 /// and wpi.img appropriately.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `bitstream` is non-null, properly aligned, initialized, and valid for
+///   reads of `size_of::<WebPData>()` bytes with no concurrent mutable alias.
+/// - `(*bitstream).bytes` is non-null and valid for reads of
+///   `(*bitstream).size` initialized `u8` bytes within a single live
+///   allocation, and is not concurrently mutated for the duration of this call
+///   (and until the resulting chunks are released when `copy_data == 0`).
+/// - `wpi` is non-null, properly aligned, initialized, and valid for exclusive
+///   reads and writes of `size_of::<WebPMuxImage>()` bytes, and does not
+///   overlap `bitstream` or `(*bitstream).bytes[..(*bitstream).size]`.
 unsafe fn set_alpha_and_image_chunks(
     bitstream: *const WebPData,
     copy_data: c_int,
     wpi: *mut WebPMuxImage,
 ) -> WebPMuxError {
-    unsafe {
-        let mut is_lossless = 0;
-        let mut image: WebPData = Default::default();
-        let mut alpha: WebPData = Default::default();
-        let mut err = get_image_data(bitstream, &mut image, &mut alpha, &mut is_lossless);
-        let image_tag = if is_lossless != 0 {
-            kChunks[IdxVp8l as usize].tag
-        } else {
-            kChunks[IdxVp8 as usize].tag
-        };
-        if err != WebpMuxOk {
-            return err;
-        }
-        if !alpha.bytes.is_null() {
-            err = add_data_to_chunk_list(
+    let mut is_lossless = 0;
+    let mut image: WebPData = Default::default();
+    let mut alpha: WebPData = Default::default();
+    // SAFETY: By `set_alpha_and_image_chunks`'s `# Safety` contract,
+    // `bitstream` is non-null, aligned, initialized, and valid for shared reads
+    // of `size_of::<WebPData>()` bytes, and `(*bitstream).bytes` is non-null
+    // and valid for reads of `(*bitstream).size` initialized `u8` bytes within
+    // a single live allocation without concurrent mutation. `image`, `alpha`,
+    // and `is_lossless` are fresh stack locals, so `(*bitstream).bytes` cannot
+    // overlap them.
+    let mut err = unsafe { get_image_data(&*bitstream, &mut image, &mut alpha, &mut is_lossless) };
+    let image_tag =
+        if is_lossless != 0 { kChunks[IdxVp8l as usize].tag } else { kChunks[IdxVp8 as usize].tag };
+    if err != WebpMuxOk {
+        return err;
+    }
+    if !alpha.bytes.is_null() {
+        // SAFETY: By `get_image_data`'s postcondition and this function's
+        // `# Safety` contract, `alpha.bytes[..alpha.size]` is a valid
+        // initialized subslice of `(*bitstream).bytes`, and `wpi` is non-null,
+        // aligned, initialized, and exclusively writable without overlapping
+        // `alpha`.
+        err = unsafe {
+            add_data_to_chunk_list(
                 &alpha,
                 copy_data,
                 kChunks[IdxAlpha as usize].tag,
                 &mut (*wpi).alpha,
-            );
-            if err != WebpMuxOk {
-                return err;
-            }
-        }
-        err = add_data_to_chunk_list(&image, copy_data, image_tag, &mut (*wpi).img);
+            )
+        };
         if err != WebpMuxOk {
             return err;
         }
-        if mux_image_finalize(wpi) {
-            WebpMuxOk
-        } else {
-            WebpMuxInvalidArgument
-        }
+    }
+    // SAFETY: By `get_image_data`'s postcondition and this function's
+    // `# Safety` contract, `image.bytes[..image.size]` is a valid initialized
+    // subslice of `(*bitstream).bytes`, and `wpi` is non-null, aligned,
+    // initialized, and exclusively writable without overlapping `image`.
+    err = unsafe { add_data_to_chunk_list(&image, copy_data, image_tag, &mut (*wpi).img) };
+    if err != WebpMuxOk {
+        return err;
+    }
+    // SAFETY: By `set_alpha_and_image_chunks`'s `# Safety` contract, `wpi` is
+    // non-null, aligned, initialized, and exclusively writable for
+    // `size_of::<WebPMuxImage>()` bytes, with valid `img`/`alpha` chunk lists.
+    if unsafe { mux_image_finalize(wpi) } {
+        WebpMuxOk
+    } else {
+        WebpMuxInvalidArgument
     }
 }
 

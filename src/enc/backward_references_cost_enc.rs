@@ -27,6 +27,44 @@ use libc::{c_int, c_void, memset, size_t};
 use std::mem;
 use std::ptr;
 
+// Defined locally because `std::mem::DropGuard` is unstable
+// (https://github.com/rust-lang/rust/issues/144426).
+struct DropGuard<T, F: FnOnce(T)> {
+    inner: Option<(T, F)>,
+}
+
+impl<T, F: FnOnce(T)> DropGuard<T, F> {
+    fn new(value: T, f: F) -> Self {
+        Self { inner: Some((value, f)) }
+    }
+
+    fn dismiss(mut guard: Self) -> T {
+        guard.inner.take().expect("DropGuard already dismissed").0
+    }
+}
+
+impl<T, F: FnOnce(T)> std::ops::Deref for DropGuard<T, F> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner.as_ref().expect("DropGuard already dismissed").0
+    }
+}
+
+impl<T, F: FnOnce(T)> std::ops::DerefMut for DropGuard<T, F> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner.as_mut().expect("DropGuard already dismissed").0
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for DropGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some((value, f)) = self.inner.take() {
+            f(value);
+        }
+    }
+}
+
 const VALUES_IN_BYTE: usize = 256;
 
 #[repr(C)]
@@ -139,21 +177,17 @@ fn get_cache_cost(m: &CostModel, idx: u32) -> i64 {
 
 #[inline(always)]
 fn get_length_cost(m: &CostModel, length: u32) -> i64 {
-    let mut code = 0;
-    let mut extra_bits = 0;
-    vp8l_prefix_encode_bits(length as c_int, &mut code, &mut extra_bits);
+    let enc = vp8l_prefix_encode_bits(length as c_int);
     unsafe {
-        *m.literal.offset((VALUES_IN_BYTE as c_int + code) as isize) as i64
-            + ((extra_bits as i64) << LOG_2_PRECISION_BITS)
+        *m.literal.offset((VALUES_IN_BYTE as c_int + enc.code) as isize) as i64
+            + ((enc.extra_bits as i64) << LOG_2_PRECISION_BITS)
     }
 }
 
 #[inline(always)]
 fn get_distance_cost(m: &CostModel, distance: u32) -> i64 {
-    let mut code = 0;
-    let mut extra_bits = 0;
-    vp8l_prefix_encode_bits(distance as c_int, &mut code, &mut extra_bits);
-    m.distance[code as usize] as i64 + ((extra_bits as i64) << LOG_2_PRECISION_BITS)
+    let enc = vp8l_prefix_encode_bits(distance as c_int);
+    m.distance[enc.code as usize] as i64 + ((enc.extra_bits as i64) << LOG_2_PRECISION_BITS)
 }
 
 #[inline(always)]
@@ -193,6 +227,13 @@ unsafe fn add_single_literal_with_cost_model(
 /// Empirical value to avoid high memory consumption but good for performance.
 const COST_CACHE_INTERVAL_SIZE_MAX: usize = 500;
 
+/// Sentinel index representing the absence of a `CostInterval` node.
+/// Because `insert_interval` caps live nodes at `COST_CACHE_INTERVAL_SIZE_MAX`
+/// and popped slots are always recycled via `free_intervals`, every valid index
+/// is strictly less than `NO_INTERVAL`.
+const NO_INTERVAL: u16 = COST_CACHE_INTERVAL_SIZE_MAX as u16;
+const _: () = assert!(COST_CACHE_INTERVAL_SIZE_MAX < u16::MAX as usize);
+
 /// To perform backward reference every pixel at index 'index' is considered and
 /// the cost for the MAX_LENGTH following pixels computed. Those following pixels
 /// at index 'index' + k (k from 0 to MAX_LENGTH) have a cost of:
@@ -207,15 +248,14 @@ const COST_CACHE_INTERVAL_SIZE_MAX: usize = 500;
 /// Intervals are stored in a linked list and ordered by 'start'. When a new
 /// interval has a better value, old intervals are split or removed. There are
 /// therefore no overlapping intervals.
-#[repr(C)]
-#[derive(Default)]
-pub struct CostInterval {
-    pub cost: i64,
-    pub start: c_int,
-    pub end: c_int,
-    pub index: c_int,
-    pub previous: *mut CostInterval,
-    pub next: *mut CostInterval,
+#[derive(Clone, Copy)]
+struct CostInterval {
+    cost: i64,
+    start: c_int,
+    end: c_int,
+    index: c_int,
+    previous: u16,
+    next: u16,
 }
 
 /// The GetLengthCost(cost_model, k) are cached in a CostCacheInterval.
@@ -231,116 +271,110 @@ pub struct CostCacheInterval {
 /// It caches the different CostCacheInterval, caches the different
 /// GetLengthCost(cost_model, k) in cost_cache and the CostInterval's (whose
 /// 'count' is limited by COST_CACHE_INTERVAL_SIZE_MAX).
-const COST_MANAGER_MAX_FREE_LIST: usize = 10;
-
-#[repr(C)]
-pub struct CostManager {
-    pub head: *mut CostInterval,
+///
+/// Construct via `cost_manager_new`.
+struct CostManager {
+    head: u16,
     /// The number of stored intervals.
-    pub count: c_int,
-    pub cache_intervals: *mut CostCacheInterval,
-    pub cache_intervals_size: size_t,
+    count: c_int,
+    cache_intervals: *mut CostCacheInterval,
+    cache_intervals_size: size_t,
     /// Contains the GetLengthCost(cost_model, k).
-    pub cost_cache: [i64; MAX_LENGTH],
-    pub costs: *mut i64,
-    pub dist_array: *mut u16,
-    /// Most of the time, we only need few intervals -> use a free-list, to avoid
-    /// fragmentation with small allocs in most common cases.
-    pub intervals: [CostInterval; COST_MANAGER_MAX_FREE_LIST],
-    pub free_intervals: *mut CostInterval,
-    /// These are regularly malloc'd remains. This list can't grow larger than than
-    /// size COST_CACHE_INTERVAL_SIZE_MAX - COST_MANAGER_MAX_FREE_LIST, note.
-    pub recycled_intervals: *mut CostInterval,
+    cost_cache: [i64; MAX_LENGTH],
+    costs: *mut i64,
+    dist_array: *mut u16,
+    /// Fixed pool of interval nodes indexed by `u16` (`< NO_INTERVAL`).
+    intervals: [CostInterval; COST_CACHE_INTERVAL_SIZE_MAX],
+    /// High-water mark of slots handed out from `intervals`.
+    intervals_len: u16,
+    /// Head of the recycled slot free-list (`NO_INTERVAL` when empty).
+    free_intervals: u16,
 }
 
-impl Default for CostManager {
-    fn default() -> Self {
-        Self {
-            head: ptr::null_mut(),
-            count: 0,
-            cache_intervals: ptr::null_mut(),
-            cache_intervals_size: 0,
-            cost_cache: [0; MAX_LENGTH],
-            costs: ptr::null_mut(),
-            dist_array: ptr::null_mut(),
-            intervals: Default::default(),
-            free_intervals: ptr::null_mut(),
-            recycled_intervals: ptr::null_mut(),
-        }
-    }
-}
-
-fn cost_interval_add_to_free_list(manager: &mut CostManager, interval: &mut CostInterval) {
-    interval.next = manager.free_intervals;
-    manager.free_intervals = interval;
-}
-
-fn cost_interval_is_in_free_list(manager: &CostManager, interval: *const CostInterval) -> bool {
-    interval >= manager.intervals.as_ptr()
-        && interval <= unsafe { manager.intervals.as_ptr().add(COST_MANAGER_MAX_FREE_LIST - 1) }
-}
-
-fn cost_manager_init_free_list(manager: &mut CostManager) {
-    manager.free_intervals = ptr::null_mut();
-    for i in 0..COST_MANAGER_MAX_FREE_LIST {
-        let interval = unsafe { &mut *manager.intervals.as_mut_ptr().add(i) };
-        cost_interval_add_to_free_list(manager, interval);
-    }
-}
-
-fn delete_interval_list(manager: &mut CostManager, mut interval: *mut CostInterval) {
-    while !interval.is_null() {
-        let next = unsafe { (*interval).next };
-        if !cost_interval_is_in_free_list(manager, interval) {
-            webp_safe_free(interval.cast());
-        } // else: do nothing
-        interval = next;
-    }
-}
-
-fn cost_manager_clear(manager: *mut CostManager) {
+/// Frees a `CostManager` returned by `cost_manager_new` (no-op if null).
+///
+/// # Safety
+///
+/// If `manager` is non-null:
+/// - It must be a properly aligned, uniquely owned allocation from
+///   `webp_safe_calloc` (typically returned by `cost_manager_new`), with no
+///   other active references for the duration of the call, and not already
+///   freed.
+/// - Its `costs` and `cache_intervals` fields must each be null or uniquely
+///   owned allocations from `webp_safe_malloc`.
+unsafe fn cost_manager_free(manager: *mut CostManager) {
     if manager.is_null() {
         return;
     }
-    let manager = unsafe { &mut *manager };
-
-    webp_safe_free(manager.costs.cast());
-    webp_safe_free(manager.cache_intervals.cast());
-
-    // Clear the interval lists.
-    delete_interval_list(manager, manager.head);
-    manager.head = ptr::null_mut();
-    delete_interval_list(manager, manager.recycled_intervals);
-    manager.recycled_intervals = ptr::null_mut();
-
-    // Reset pointers, 'count' and 'cache_intervals_size'.
-    *manager = CostManager::default();
-    cost_manager_init_free_list(manager);
+    // SAFETY: Caller guarantees non-null `manager` is properly aligned,
+    // uniquely owned with no aliasing references, and points to a valid
+    // `CostManager` whose `costs`/`cache_intervals` are null or uniquely owned.
+    unsafe {
+        webp_safe_free((*manager).costs.cast());
+        webp_safe_free((*manager).cache_intervals.cast());
+    }
+    webp_safe_free(manager.cast());
 }
 
+/// Allocates and initializes a `CostManager` on the heap, returning null on
+/// allocation failure. When non-null, the returned pointer is a uniquely owned
+/// `webp_safe_calloc` `CostManager` whose `costs` and `cache_intervals` fields
+/// are uniquely owned `webp_safe_malloc` allocations (free with
+/// `cost_manager_free`).
+///
+/// # Safety
+///
+/// - `pix_count` must be positive (`pix_count > 0`).
+/// - `cost_model.literal` must be valid for reads of at least
+///   `VALUES_IN_BYTE + NUM_LENGTH_CODES` `u32` elements.
+/// - `dist_array` is stored in the returned `CostManager` and must remain
+///   valid for any later operations that write through it.
 #[must_use]
-unsafe fn cost_manager_init(
-    manager: &mut CostManager,
+unsafe fn cost_manager_new(
     dist_array: *mut u16,
     pix_count: c_int,
     cost_model: &CostModel,
-) -> bool {
+) -> *mut CostManager {
     unsafe {
+        let costs = {
+            let ptr = webp_safe_malloc(pix_count as u64, size_of::<i64>()) as *mut i64;
+
+            if ptr.is_null() {
+                return ptr::null_mut();
+            }
+
+            DropGuard::new(ptr, |p| webp_safe_free(p.cast()))
+        };
+
+        let mut manager_ptr = {
+            let ptr = webp_safe_calloc(1, size_of::<CostManager>()) as *mut CostManager;
+
+            if ptr.is_null() {
+                return ptr::null_mut();
+            }
+
+            DropGuard::new(ptr, |p| webp_safe_free(p.cast()))
+        };
+
+        // SAFETY: `*manager_ptr` was just allocated via `webp_safe_calloc` (aligned to
+        // `ALLOC_ALIGN >= align_of::<CostManager>()`, all-zero valid for all
+        // fields) and is uniquely owned here.
+        let manager = &mut **manager_ptr;
         let cost_cache_size = (pix_count as usize).min(MAX_LENGTH);
 
         manager.costs = ptr::null_mut();
         manager.cache_intervals = ptr::null_mut();
-        manager.head = ptr::null_mut();
-        manager.recycled_intervals = ptr::null_mut();
+        manager.head = NO_INTERVAL;
+        manager.intervals_len = 0;
+        manager.free_intervals = NO_INTERVAL;
         manager.count = 0;
         manager.dist_array = dist_array;
-        cost_manager_init_free_list(manager);
 
         // Fill in the 'cost_cache'.
         // Has to be done in two passes due to a GCC bug on i686
         // related to https://gcc.gnu.org/bugzilla/show_bug.cgi?id=323
         for i in 0..cost_cache_size {
-            manager.cost_cache[i] = get_length_cost(&*cost_model, i as u32);
+            manager.cost_cache[i] = get_length_cost(cost_model, i as u32);
         }
         manager.cache_intervals_size = 1;
         for i in 1..cost_cache_size {
@@ -355,17 +389,29 @@ unsafe fn cost_manager_init(
         // different cost, hence MAX_LENGTH but that is impossible with the current
         // implementation that spirals around a pixel.
         debug_assert!(manager.cache_intervals_size <= MAX_LENGTH);
-        manager.cache_intervals =
-            webp_safe_malloc(manager.cache_intervals_size as u64, size_of::<CostCacheInterval>())
-                as *mut CostCacheInterval;
-        if manager.cache_intervals.is_null() {
-            cost_manager_clear(manager);
-            return false;
-        }
+        let cache_intervals = {
+            let ptr = webp_safe_malloc(
+                manager.cache_intervals_size as u64,
+                size_of::<CostCacheInterval>(),
+            ) as *mut CostCacheInterval;
+
+            if ptr.is_null() {
+                return ptr::null_mut();
+            }
+
+            DropGuard::new(ptr, |p| webp_safe_free(p.cast()))
+        };
 
         // Fill in the 'cache_intervals'.
+        // SAFETY: `*cache_intervals` is a uniquely owned `webp_safe_malloc` buffer
+        // of `cache_intervals_size >= 1` `CostCacheInterval` elements (`repr(C)`
+        // of `i64`/`c_int`, no drop glue, `ALLOC_ALIGN >= align_of::<CostCacheInterval>()`).
+        // `cur` starts at element 0 and advances once per value change in
+        // `cost_cache[1..cost_cache_size]` (exactly `cache_intervals_size - 1`
+        // times), so every write and `cur.offset_from(*cache_intervals)` stay
+        // within the same aligned allocation.
         {
-            let mut cur = manager.cache_intervals;
+            let mut cur = *cache_intervals;
 
             // Consecutive values in 'cost_cache' are compared and if a big enough
             // difference is found, a new interval is created and bounded.
@@ -383,23 +429,22 @@ unsafe fn cost_manager_init(
                 (*cur).end = (i + 1) as c_int;
             }
             debug_assert!(
-                cur.offset_from(manager.cache_intervals) as usize + 1
-                    == manager.cache_intervals_size
+                cur.offset_from(*cache_intervals) as usize + 1 == manager.cache_intervals_size
             );
         }
 
-        manager.costs = webp_safe_malloc(pix_count as u64, size_of::<i64>()) as *mut i64;
-        if manager.costs.is_null() {
-            cost_manager_clear(manager);
-            return false;
-        }
         // Set the initial 'costs' to INT64_MAX for every pixel as we will keep the
         // minimum.
+        // SAFETY: `*costs` is a uniquely owned `webp_safe_malloc` buffer of
+        // `pix_count` `i64` elements (`ALLOC_ALIGN >= align_of::<i64>()`, no drop
+        // glue), so every index in `0..pix_count` is valid for writes.
         for i in 0..pix_count {
-            *manager.costs.offset(i as isize) = i64::MAX;
+            *costs.offset(i as isize) = i64::MAX;
         }
 
-        true
+        manager.cache_intervals = DropGuard::dismiss(cache_intervals);
+        manager.costs = DropGuard::dismiss(costs);
+        DropGuard::dismiss(manager_ptr)
     }
 }
 
@@ -435,40 +480,31 @@ fn update_cost_per_interval(
 
 /// Given two intervals, make 'prev' be the previous one of 'next' in 'manager'.
 #[inline(always)]
-fn connect_intervals(manager: &mut CostManager, prev: *mut CostInterval, next: *mut CostInterval) {
-    if !prev.is_null() {
-        unsafe {
-            (*prev).next = next;
-        }
+fn connect_intervals(manager: &mut CostManager, prev: u16, next: u16) {
+    if let Some(prev_iv) = manager.intervals.get_mut(prev as usize) {
+        prev_iv.next = next;
     } else {
         manager.head = next;
     }
 
-    if !next.is_null() {
-        unsafe {
-            (*next).previous = prev;
-        }
+    if let Some(next_iv) = manager.intervals.get_mut(next as usize) {
+        next_iv.previous = prev;
     }
 }
 
 /// Pop an interval in the manager.
 #[inline(always)]
-fn pop_interval(manager: &mut CostManager, interval: *mut CostInterval) {
-    if interval.is_null() {
-        return;
-    }
-    let interval = unsafe { &mut *interval };
+fn pop_interval(manager: &mut CostManager, interval: u16) {
+    let iv = manager.intervals[interval as usize];
 
-    connect_intervals(manager, interval.previous, interval.next);
-    if cost_interval_is_in_free_list(manager, interval) {
-        cost_interval_add_to_free_list(manager, interval);
-    } else {
-        // recycle regularly malloc'd intervals too
-        interval.next = manager.recycled_intervals;
-        manager.recycled_intervals = interval;
-    }
+    connect_intervals(manager, iv.previous, iv.next);
+
+    // Push the popped slot onto the free list.
+    manager.intervals[interval as usize].next = manager.free_intervals;
+    manager.free_intervals = interval;
+
+    debug_assert!(manager.count > 0);
     manager.count -= 1;
-    debug_assert!(manager.count >= 0);
 }
 
 /// Update the cost at index i by going over all the stored intervals that
@@ -479,101 +515,105 @@ fn pop_interval(manager: &mut CostManager, interval: *mut CostInterval) {
 fn update_cost_at_index(manager: &mut CostManager, i: c_int, do_clean_intervals: bool) {
     let mut current = manager.head;
 
-    while !current.is_null() && unsafe { (*current).start } <= i {
-        let next = unsafe { (*current).next };
-        if unsafe { (*current).end } <= i {
+    while let Some(&iv) = manager.intervals.get(current as usize)
+        && iv.start <= i
+    {
+        let next = iv.next;
+        if iv.end <= i {
             if do_clean_intervals {
                 // We have an outdated interval, remove it.
                 pop_interval(manager, current);
             }
         } else {
-            update_cost(manager, i, unsafe { (*current).index }, unsafe { (*current).cost });
+            update_cost(manager, i, iv.index, iv.cost);
         }
         current = next;
     }
 }
 
 /// Given a current orphan interval and its previous interval, before
-/// it was orphaned (which can be NULL), set it at the right place in the list
-/// of intervals using the 'start' ordering and the previous interval as a hint.
+/// it was orphaned (which can be `NO_INTERVAL`), set it at the right place in
+/// the list of intervals using the 'start' ordering and the previous interval
+/// as a hint.
 #[inline(always)]
-unsafe fn position_orphan_interval(
-    manager: &mut CostManager,
-    current: *mut CostInterval,
-    mut previous: *mut CostInterval,
-) {
-    unsafe {
-        debug_assert!(!current.is_null());
+fn position_orphan_interval(manager: &mut CostManager, current: u16, mut previous: u16) {
+    let cur_start = manager.intervals[current as usize].start;
 
-        if previous.is_null() {
-            previous = manager.head;
-        }
-        while !previous.is_null() && (*current).start < (*previous).start {
-            previous = (*previous).previous;
-        }
-        while !previous.is_null()
-            && !(*previous).next.is_null()
-            && (*(*previous).next).start < (*current).start
-        {
-            previous = (*previous).next;
-        }
-
-        if !previous.is_null() {
-            connect_intervals(manager, current, (*previous).next);
-        } else {
-            connect_intervals(manager, current, manager.head);
-        }
-        connect_intervals(manager, previous, current);
+    if previous >= NO_INTERVAL {
+        previous = manager.head;
     }
+    while let Some(prev_iv) = manager.intervals.get(previous as usize)
+        && cur_start < prev_iv.start
+    {
+        previous = prev_iv.previous;
+    }
+    while let Some(prev_iv) = manager.intervals.get(previous as usize)
+        && let Some(next_iv) = manager.intervals.get(prev_iv.next as usize)
+        && next_iv.start < cur_start
+    {
+        previous = prev_iv.next;
+    }
+
+    let next =
+        manager.intervals.get(previous as usize).map_or(manager.head, |prev_iv| prev_iv.next);
+    connect_intervals(manager, current, next);
+    connect_intervals(manager, previous, current);
 }
 
 /// Insert an interval in the list contained in the manager by starting at
 /// 'interval_in' as a hint. The intervals are sorted by 'start' value.
+///
+/// # Safety
+///
+/// If `start < end`:
+/// - `start` must be non-negative.
+/// - `manager.costs` and `manager.dist_array` must be non-null, properly
+///   aligned, non-overlapping pointers valid for reads and writes of
+///   initialized `i64` and `u16` elements across `start..end`, with no
+///   aliasing references for the duration of the call or while the stored
+///   interval remains live in `manager`.
+///
+/// This is required both because the count-cap fallback writes through those
+/// raw pointers immediately via `update_cost_per_interval` and because stored
+/// `start`/`end` bounds may be passed back into `insert_interval` when later
+/// intervals split this node.
 #[inline(always)]
 unsafe fn insert_interval(
     manager: &mut CostManager,
-    interval_in: *mut CostInterval,
+    interval_in: u16,
     cost: i64,
     position: c_int,
     start: c_int,
     end: c_int,
 ) {
-    unsafe {
-        if start >= end {
-            return;
-        }
-        if manager.count >= COST_CACHE_INTERVAL_SIZE_MAX as c_int {
-            // Serialize the interval if we cannot store it.
-            update_cost_per_interval(manager, start, end, position, cost);
-            return;
-        }
-        let interval_new = if !manager.free_intervals.is_null() {
-            let iv = manager.free_intervals;
-            manager.free_intervals = (*iv).next;
-            iv
-        } else if !manager.recycled_intervals.is_null() {
-            let iv = manager.recycled_intervals;
-            manager.recycled_intervals = (*iv).next;
-            iv
-        } else {
-            // malloc for good
-            let iv = webp_safe_malloc(1, size_of::<CostInterval>() as size_t) as *mut CostInterval;
-            if iv.is_null() {
-                // Write down the interval if we cannot create it.
-                update_cost_per_interval(&mut *manager, start, end, position, cost);
-                return;
-            }
-            iv
-        };
-
-        (*interval_new).cost = cost;
-        (*interval_new).index = position;
-        (*interval_new).start = start;
-        (*interval_new).end = end;
-        position_orphan_interval(manager, interval_new, interval_in);
-
-        manager.count += 1;
+    if start >= end {
+        return;
     }
+    if manager.count >= COST_CACHE_INTERVAL_SIZE_MAX as c_int {
+        // Serialize the interval if we cannot store it.
+        update_cost_per_interval(manager, start, end, position, cost);
+        return;
+    }
+
+    let (interval_new, iv) = if manager.free_intervals < NO_INTERVAL {
+        let slot = manager.free_intervals;
+        let iv = &mut manager.intervals[slot as usize];
+        manager.free_intervals = iv.next;
+        (slot, iv)
+    } else {
+        let slot = manager.intervals_len;
+        let iv = &mut manager.intervals[slot as usize];
+        manager.intervals_len = slot + 1;
+        (slot, iv)
+    };
+
+    iv.cost = cost;
+    iv.index = position;
+    iv.start = start;
+    iv.end = end;
+
+    position_orphan_interval(manager, interval_new, interval_in);
+    manager.count += 1;
 }
 
 /// Given a new cost interval defined by its start at position, its length value
@@ -622,16 +662,18 @@ unsafe fn push_interval(
                 };
             let cost = distance_cost + (*cost_cache_intervals.offset(i)).cost;
 
-            while !interval.is_null() && (*interval).start < end {
-                let mut interval_next = (*interval).next;
+            while let Some(&interval_node) = manager.intervals.get(interval as usize)
+                && interval_node.start < end
+            {
+                let interval_next = interval_node.next;
 
                 // Make sure we have some overlap
-                if start >= (*interval).end {
+                if start >= interval_node.end {
                     interval = interval_next;
                     continue;
                 }
 
-                if cost >= (*interval).cost {
+                if cost >= interval_node.cost {
                     // When intervals are represented, the lower, the better.
                     // [**********************************************************[
                     // start                                                    end
@@ -639,8 +681,8 @@ unsafe fn push_interval(
                     //                   interval->start        interval->end
                     // If we are worse than what we already have, add whatever we have so
                     // far up to interval.
-                    let start_new = (*interval).end;
-                    insert_interval(manager, interval, cost, position, start, (*interval).start);
+                    let start_new = interval_node.end;
+                    insert_interval(manager, interval, cost, position, start, interval_node.start);
                     start = start_new;
                     if start >= end {
                         interval = interval_next;
@@ -650,8 +692,8 @@ unsafe fn push_interval(
                     continue;
                 }
 
-                if start <= (*interval).start {
-                    if (*interval).end <= end {
+                if start <= interval_node.start {
+                    if interval_node.end <= end {
                         //                   [----------------------------------[
                         //                   interval->start        interval->end
                         // [**************************************************************[
@@ -664,35 +706,35 @@ unsafe fn push_interval(
                         //              interval->start          interval->end
                         // [*****************************[
                         // start                       end
-                        (*interval).start = end;
+                        manager.intervals[interval as usize].start = end;
                         interval = interval_next;
                         break;
                     }
                 } else {
-                    if end < (*interval).end {
+                    if end < interval_node.end {
                         // [--------------------------------------------------------------[
                         // interval->start                                    interval->end
                         //                     [*****************************[
                         //                     start                       end
                         // We have to split the old interval as it fully contains the new one.
-                        let end_original = (*interval).end;
-                        (*interval).end = start;
+                        let end_original = interval_node.end;
+                        manager.intervals[interval as usize].end = start;
                         insert_interval(
-                            &mut *manager,
+                            manager,
                             interval,
-                            (*interval).cost,
-                            (*interval).index,
+                            interval_node.cost,
+                            interval_node.index,
                             end,
                             end_original,
                         );
-                        interval = (*interval).next;
+                        interval = manager.intervals[interval as usize].next;
                         break;
                     } else {
                         // [------------------------------------[
                         // interval->start          interval->end
                         //                     [*****************************[
                         //                     start                       end
-                        (*interval).end = start;
+                        manager.intervals[interval as usize].end = start;
                         interval = interval_next;
                     }
                 }
@@ -722,31 +764,31 @@ unsafe fn backward_references_hash_chain_distance_only(
         let cost_model_size = size_of::<CostModel>() + literal_array_size;
         let cost_model = webp_safe_calloc(1, cost_model_size) as *mut CostModel;
         let mut hashers: VP8LColorCache = mem::zeroed();
-        let cost_manager = webp_safe_calloc(1, size_of::<CostManager>()) as *mut CostManager;
         let mut offset_prev = -1;
         let mut len_prev = -1;
         let mut offset_cost = -1;
         let mut first_offset_is_constant = -1; // initialized with 'impossible' value
         let mut reach = 0;
 
-        if cost_model.is_null() || cost_manager.is_null() {
-            return goto_error(cost_model, cost_manager, hashers, cc_init, ok);
+        if cost_model.is_null() {
+            return goto_error(cost_model, ptr::null_mut(), hashers, cc_init, ok);
         }
 
         (*cost_model).literal = (cost_model.add(1)) as *mut u32;
         if use_color_cache {
             cc_init = vp8l_color_cache_init(&mut hashers, cache_bits);
             if cc_init == 0 {
-                return goto_error(cost_model, cost_manager, hashers, cc_init, ok);
+                return goto_error(cost_model, ptr::null_mut(), hashers, cc_init, ok);
             }
         }
 
         if !cost_model_build(cost_model, xsize, cache_bits, refs) {
-            return goto_error(cost_model, cost_manager, hashers, cc_init, ok);
+            return goto_error(cost_model, ptr::null_mut(), hashers, cc_init, ok);
         }
 
-        if !cost_manager_init(&mut *cost_manager, dist_array, pix_count, &mut *cost_model) {
-            return goto_error(cost_model, cost_manager, hashers, cc_init, ok);
+        let cost_manager = cost_manager_new(dist_array, pix_count, &*cost_model);
+        if cost_manager.is_null() {
+            return goto_error(cost_model, ptr::null_mut(), hashers, cc_init, ok);
         }
 
         // We loop one pixel at a time, but store all currently best points to
@@ -830,12 +872,8 @@ unsafe fn backward_references_hash_chain_distance_only(
                         update_cost_at_index(&mut *cost_manager, j - 1, false);
                         update_cost_at_index(&mut *cost_manager, j, false);
 
-                        push_interval(
-                            &mut *cost_manager,
-                            *(*cost_manager).costs.offset((j - 1) as isize) + offset_cost,
-                            j,
-                            len_j,
-                        );
+                        let prev_cost_j = *(*cost_manager).costs.offset((j - 1) as isize);
+                        push_interval(&mut *cost_manager, prev_cost_j + offset_cost, j, len_j);
                         reach = j + len_j - 1;
                     }
                 }
@@ -847,7 +885,16 @@ unsafe fn backward_references_hash_chain_distance_only(
         }
 
         ok = (*refs).error == 0;
-        fn goto_error(
+        /// # Safety
+        ///
+        /// - If `cc_init != 0`, `hashers` must have been initialized by `vp8l_color_cache_init`
+        ///   and not yet cleared.
+        /// - `cost_model` must be null or a uniquely owned allocation from `webp_safe_calloc`.
+        /// - If `cost_manager` is non-null, it must have been returned by `cost_manager_new`,
+        ///   be uniquely owned (with no other active references for the duration of the call),
+        ///   and have `costs` and `cache_intervals` fields each null or uniquely owned
+        ///   allocations from `webp_safe_malloc`.
+        unsafe fn goto_error(
             cost_model: *mut CostModel,
             cost_manager: *mut CostManager,
             mut hashers: VP8LColorCache,
@@ -855,13 +902,16 @@ unsafe fn backward_references_hash_chain_distance_only(
             ok: bool,
         ) -> bool {
             if cc_init != 0 {
+                // SAFETY: Caller guarantees `hashers` is initialized and uncleared when
+                // `cc_init != 0`.
                 unsafe {
                     vp8l_color_cache_clear(&mut hashers);
                 }
             }
-            cost_manager_clear(cost_manager);
+            // SAFETY: Caller guarantees `cost_manager` is null or a uniquely owned
+            // allocation returned by `cost_manager_new`.
+            unsafe { cost_manager_free(cost_manager) };
             webp_safe_free(cost_model.cast());
-            webp_safe_free(cost_manager.cast());
             ok
         }
 

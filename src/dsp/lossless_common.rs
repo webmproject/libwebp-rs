@@ -7,10 +7,10 @@
 //
 //! Image transforms and color space conversion methods for lossless decoder.
 
-use crate::dsp::{
-    kSLog2Table, VP8LFastLog2Slow, VP8LFastSLog2Slow, LOG2_TABLE, PREFIX_ENCODE_CODE,
-    PREFIX_ENCODE_EXTRA_BITS_VALUE,
-};
+#![deny(unsafe_code)]
+
+use crate::dsp::lossless_enc::{fast_log2_slow_rust, fast_slog2_slow_rust};
+use crate::dsp::{kSLog2Table, LOG2_TABLE, PREFIX_ENCODE_CODE, PREFIX_ENCODE_EXTRA_BITS_VALUE};
 use crate::utils::BitsLog2Floor;
 use libc::c_int;
 use std::ops::{Add, Div, Sub};
@@ -80,25 +80,27 @@ const LOG_2_RECIPROCAL: f64 = 1.44269504088896338700465094007086;
 pub const LOG_2_RECIPROCAL_FIXED_DOUBLE: f64 = 12102203.161561485379934310913085937500;
 pub const LOG_2_RECIPROCAL_FIXED: u64 = 12102203;
 pub const LOG_LOOKUP_IDX_MAX: usize = 256;
-pub type VP8LFastLog2SlowFunc = Option<unsafe fn(v: u32) -> u32>;
-pub type VP8LFastSLog2SlowFunc = Option<unsafe fn(v: u32) -> u64>;
 
+/// Fast calculation of `log2(v) * (1 << LOG_2_PRECISION_BITS)` for integer input.
 #[inline(always)]
 pub fn vp8l_fast_log2(v: u32) -> u32 {
-    if (v < LOG_LOOKUP_IDX_MAX as u32) {
-        LOG2_TABLE[v as usize]
-    } else {
-        unsafe { VP8LFastLog2Slow.expect("VP8LFastLog2Slow is not set")(v) }
+    if let Ok(idx) = usize::try_from(v)
+        && let Some(&val) = LOG2_TABLE.get(idx)
+    {
+        return val;
     }
+    fast_log2_slow_rust(v)
 }
-/// Fast calculation of v * log2(v) for integer input.
+
+/// Fast calculation of `v * log2(v) * (1 << LOG_2_PRECISION_BITS)` for integer input.
 #[inline(always)]
 pub fn vp8l_fast_s_log2(v: u32) -> u64 {
-    if (v < LOG_LOOKUP_IDX_MAX as u32) {
-        kSLog2Table[v as usize]
-    } else {
-        unsafe { VP8LFastSLog2Slow.expect("VP8LFastSLog2Slow is not set")(v) }
+    if let Ok(idx) = usize::try_from(v)
+        && let Some(&val) = kSLog2Table.get(idx)
+    {
+        return val;
     }
+    fast_slog2_slow_rust(v)
 }
 
 #[inline(always)]
@@ -126,71 +128,97 @@ const WEBP_UINT64_MAX: u64 = !0;
 // -----------------------------------------------------------------------------
 // PrefixEncode()
 
+/// Prefix code and extra-bit count returned by [`vp8l_prefix_encode_bits`] and
+/// [`vp8l_prefix_encode_bits_no_lut`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixEncodingBits {
+    /// Prefix entropy code.
+    pub code: c_int,
+    /// Number of extra bits following the prefix code.
+    pub extra_bits: c_int,
+}
+
+/// Full prefix encoding result returned by [`vp8l_prefix_encode`] and
+/// [`vp8l_prefix_encode_no_lut`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixEncoding {
+    /// Prefix entropy code.
+    pub code: c_int,
+    /// Number of extra bits following the prefix code.
+    pub extra_bits: c_int,
+    /// Value encoded in the `extra_bits` bits.
+    pub extra_bits_value: c_int,
+}
+
 /// Splitting of distance and length codes into prefixes and
 /// extra bits. The prefixes are encoded with an entropy code
 /// while the extra bits are stored just as normal bits.
 #[inline(always)]
-pub fn vp8l_prefix_encode_bits_no_lut(
-    mut distance: c_int,
-    code: &mut c_int,
-    extra_bits: &mut c_int,
-) {
-    distance -= 1;
-    let highest_bit = BitsLog2Floor(distance as u32);
-    let second_highest_bit = (distance >> (highest_bit - 1)) & 1;
-    *extra_bits = highest_bit - 1;
-    *code = 2 * highest_bit + second_highest_bit;
+pub fn vp8l_prefix_encode_bits_no_lut(distance: c_int) -> PrefixEncodingBits {
+    let enc = vp8l_prefix_encode_no_lut(distance);
+    PrefixEncodingBits { code: enc.code, extra_bits: enc.extra_bits }
 }
 
+/// Splits `distance` into prefix code, extra-bit count, and extra-bit value without using lookup
+/// tables.
 #[inline(always)]
-pub fn vp8l_prefix_encode_no_lut(
-    mut distance: c_int,
-    code: &mut c_int,
-    extra_bits: &mut c_int,
-    extra_bits_value: &mut c_int,
-) {
-    distance -= 1;
-    let highest_bit = BitsLog2Floor(distance as u32);
-    let second_highest_bit = (distance >> (highest_bit - 1)) & 1;
-    *extra_bits = highest_bit - 1;
-    *extra_bits_value = distance & ((1 << *extra_bits) - 1);
-    *code = 2 * highest_bit + second_highest_bit;
+pub fn vp8l_prefix_encode_no_lut(distance: c_int) -> PrefixEncoding {
+    if distance <= 1 {
+        return PrefixEncoding { code: 0, extra_bits: 0, extra_bits_value: 0 };
+    }
+    if distance == 2 {
+        return PrefixEncoding { code: 1, extra_bits: 0, extra_bits_value: 0 };
+    }
+    let dist = (distance - 1) as u32;
+    let highest_bit = BitsLog2Floor(dist);
+    let extra_bits = highest_bit - 1;
+    let second_highest_bit = ((dist >> extra_bits) & 1) as c_int;
+    let extra_bits_value = (dist & ((1u32 << extra_bits) - 1)) as c_int;
+    let code = 2 * highest_bit + second_highest_bit;
+    PrefixEncoding { code, extra_bits, extra_bits_value }
 }
 
+/// Number of entries in the prefix-encoding lookup tables.
 pub const PREFIX_LOOKUP_IDX_MAX: usize = 512;
+
+/// Prefix code and extra-bit count entry for small distances.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VP8LPrefixCode {
     pub code: i8,
     pub extra_bits: i8,
 }
 
+/// Splits `distance` into prefix code and extra-bit count, using the lookup table for small
+/// distances.
 #[inline(always)]
-pub fn vp8l_prefix_encode_bits(distance: c_int, code: &mut c_int, extra_bits: &mut c_int) {
-    if (distance < PREFIX_LOOKUP_IDX_MAX as c_int) {
-        let prefix_code = PREFIX_ENCODE_CODE[distance as usize];
-        *code = prefix_code.code as c_int;
-        *extra_bits = prefix_code.extra_bits as c_int;
-    } else {
-        vp8l_prefix_encode_bits_no_lut(distance, code, extra_bits);
+pub fn vp8l_prefix_encode_bits(distance: c_int) -> PrefixEncodingBits {
+    if let Ok(idx) = usize::try_from(distance)
+        && let Some(prefix_code) = PREFIX_ENCODE_CODE.get(idx)
+    {
+        return PrefixEncodingBits {
+            code: prefix_code.code as c_int,
+            extra_bits: prefix_code.extra_bits as c_int,
+        };
     }
+    vp8l_prefix_encode_bits_no_lut(distance)
 }
 
+/// Splits `distance` into prefix code, extra-bit count, and extra-bit value, using lookup tables for
+/// small distances.
 #[inline(always)]
-pub fn vp8l_prefix_encode(
-    distance: c_int,
-    code: &mut c_int,
-    extra_bits: &mut c_int,
-    extra_bits_value: &mut c_int,
-) {
-    if (distance < PREFIX_LOOKUP_IDX_MAX as c_int) {
-        let prefix_code = PREFIX_ENCODE_CODE[distance as usize];
-        *code = prefix_code.code as c_int;
-        *extra_bits = prefix_code.extra_bits as c_int;
-        *extra_bits_value = PREFIX_ENCODE_EXTRA_BITS_VALUE[distance as usize] as c_int;
-    } else {
-        vp8l_prefix_encode_no_lut(distance, code, extra_bits, extra_bits_value);
+pub fn vp8l_prefix_encode(distance: c_int) -> PrefixEncoding {
+    if let Ok(idx) = usize::try_from(distance)
+        && let (Some(prefix_code), Some(&extra_bits_value)) =
+            (PREFIX_ENCODE_CODE.get(idx), PREFIX_ENCODE_EXTRA_BITS_VALUE.get(idx))
+    {
+        return PrefixEncoding {
+            code: prefix_code.code as c_int,
+            extra_bits: prefix_code.extra_bits as c_int,
+            extra_bits_value: extra_bits_value as c_int,
+        };
     }
+    vp8l_prefix_encode_no_lut(distance)
 }
 
 /// Sum of each component, mod 256.
@@ -234,4 +262,101 @@ macro_rules! generate_predictor_add {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn prefix_encode_matches_no_lut_and_reconstructs_distance() {
+        for d in 0..1024 {
+            let full = vp8l_prefix_encode(d);
+            let no_lut = vp8l_prefix_encode_no_lut(d);
+            let bits = vp8l_prefix_encode_bits(d);
+            let bits_no_lut = vp8l_prefix_encode_bits_no_lut(d);
+
+            expect_eq!(full, no_lut, "mismatch at distance {d}");
+            expect_eq!(bits, bits_no_lut, "bits mismatch at distance {d}");
+            expect_eq!(
+                bits,
+                PrefixEncodingBits { code: full.code, extra_bits: full.extra_bits },
+                "bits/full mismatch at distance {d}"
+            );
+
+            if d >= 3 {
+                expect_eq!(full.extra_bits, (full.code / 2) - 1, "extra_bits at distance {d}");
+                let second_bit = full.code % 2;
+                let reconstructed =
+                    ((2 + second_bit) << full.extra_bits) + full.extra_bits_value + 1;
+                expect_eq!(reconstructed, d, "reconstruction at distance {d}");
+            }
+        }
+    }
+
+    #[gtest]
+    fn prefix_encode_handles_edge_and_negative_distances() {
+        let zero = PrefixEncoding { code: 0, extra_bits: 0, extra_bits_value: 0 };
+        let zero_bits = PrefixEncodingBits { code: 0, extra_bits: 0 };
+        for d in [c_int::MIN, -100, -1, 0, 1] {
+            expect_eq!(vp8l_prefix_encode(d), zero);
+            expect_eq!(vp8l_prefix_encode_no_lut(d), zero);
+            expect_eq!(vp8l_prefix_encode_bits(d), zero_bits);
+            expect_eq!(vp8l_prefix_encode_bits_no_lut(d), zero_bits);
+        }
+
+        let two = PrefixEncoding { code: 1, extra_bits: 0, extra_bits_value: 0 };
+        let two_bits = PrefixEncodingBits { code: 1, extra_bits: 0 };
+        expect_eq!(vp8l_prefix_encode(2), two);
+        expect_eq!(vp8l_prefix_encode_no_lut(2), two);
+        expect_eq!(vp8l_prefix_encode_bits(2), two_bits);
+        expect_eq!(vp8l_prefix_encode_bits_no_lut(2), two_bits);
+
+        for d in [3, 4, 511, 512, 1 << 20, c_int::MAX - 1, c_int::MAX] {
+            let enc = vp8l_prefix_encode(d);
+            let bits = PrefixEncodingBits { code: enc.code, extra_bits: enc.extra_bits };
+            expect_eq!(vp8l_prefix_encode_no_lut(d), enc);
+            expect_eq!(vp8l_prefix_encode_bits(d), bits);
+            expect_eq!(vp8l_prefix_encode_bits_no_lut(d), bits);
+            let second_bit = enc.code % 2;
+            let reconstructed =
+                ((2u32 + second_bit as u32) << enc.extra_bits) + enc.extra_bits_value as u32 + 1;
+            expect_eq!(reconstructed, d as u32);
+        }
+    }
+
+    #[gtest]
+    fn fast_log2_and_slog2_work_without_init() {
+        for v in [0u32, 1, 2, 127, 255] {
+            expect_eq!(vp8l_fast_log2(v), LOG2_TABLE[v as usize]);
+            expect_eq!(vp8l_fast_s_log2(v), kSLog2Table[v as usize]);
+        }
+
+        for v in [256u32, 512, 4096, 65536, 1_000_000] {
+            let scale = (1u64 << LOG_2_PRECISION_BITS) as f64;
+            let expected_log2 = f64::from(v).log2();
+            let got_log2 = f64::from(vp8l_fast_log2(v)) / scale;
+            expect_near!(got_log2, expected_log2, 2e-2, "fast_log2({v})");
+
+            let expected_slog2 = f64::from(v) * expected_log2;
+            let got_slog2 = vp8l_fast_s_log2(v) as f64 / scale;
+            expect_near!(got_slog2, expected_slog2, expected_slog2 * 1e-3, "fast_s_log2({v})");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gtest]
+    fn fast_log2_and_slog2_are_thread_safe() {
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for v in [0u32, 1, 255, 256, 4096, 65536] {
+                        let _ = vp8l_fast_log2(v);
+                        let _ = vp8l_fast_s_log2(v);
+                    }
+                });
+            }
+        });
+    }
 }

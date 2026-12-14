@@ -194,14 +194,20 @@ fn plane_flip_params(stride: c_int, rows: c_int, size: size_t) -> Option<(isize,
     (offset.unsigned_abs() <= size).then_some((offset, neg_stride))
 }
 
-/// Shifts `ptr` to the opposite end of a plane and negates `stride`.
+/// Shifts `*ptr` to the opposite end of a plane and sets `*stride` to `neg_stride`.
 ///
 /// # Safety
 ///
-/// `ptr` must be non-null and within a live allocation covering `|offset|` bytes in the
-/// direction of `offset`.
+/// The caller must ensure that:
+/// - `*ptr` is non-null and points within a single live allocation whose size does not exceed
+///   `isize::MAX` bytes.
+/// - Both `*ptr` and `(*ptr).offset(offset)` remain within (or one byte past the end of) that
+///   same live allocation, covering `offset.unsigned_abs()` bytes forward from `*ptr` when
+///   `offset >= 0` or backward when `offset < 0`, without wrapping around the address space.
 unsafe fn flip_plane(ptr: &mut *mut u8, stride: &mut c_int, offset: isize, neg_stride: c_int) {
-    // SAFETY: Caller guarantees `ptr` and `ptr.offset(offset)` stay within one live allocation.
+    // SAFETY: By `# Safety`, `*ptr` is non-null and both `*ptr` and `(*ptr).offset(offset)` stay
+    // within (or one byte past the end of) the same single live allocation without wrapping the
+    // address space.
     *ptr = unsafe { ptr.offset(offset) };
     *stride = neg_stride;
 }
@@ -210,12 +216,14 @@ unsafe fn flip_plane(ptr: &mut *mut u8, stride: &mut c_int, offset: isize, neg_s
 ///
 /// # Safety
 ///
-/// If non-null, `buffer` must be initialized (including the `u` union variant selected by
-/// `colorspace`), properly aligned, and valid for exclusive reads and writes for the duration of
-/// this call. For each active plane, with `rows` being `height` (`Y`, `A`, `RGBA`) or
-/// `(height + 1) / 2` (`U`, `V`), the plane pointer must lie within a live allocation that extends
-/// at least `(rows - 1) * |stride|` bytes forward from it when `stride >= 0`, or backward when
-/// `stride < 0`.
+/// The caller must ensure that, if `buffer` is non-null, it is properly aligned, dereferenceable
+/// for exclusive reads and writes of `size_of::<WebPDecBuffer>()` bytes within a single live
+/// allocation for the duration of this call, and initialized (including the `u` union variant
+/// selected by `colorspace`). For each active plane, with `rows` being `height` (`Y`, `A`,
+/// `RGBA`) or `(height + 1) / 2` (`U`, `V`), the plane pointer must lie within a single live
+/// allocation (of size at most `isize::MAX` bytes) that extends at least `(rows - 1) * |stride|`
+/// bytes forward from it when `stride >= 0`, or backward when `stride < 0`, without wrapping
+/// around the address space.
 pub unsafe fn webp_flip_buffer(buffer: *mut WebPDecBuffer) -> VP8StatusCode {
     // SAFETY: By `# Safety`, non-null `buffer` is aligned, initialized, and valid for exclusive
     // reads and writes for the duration of this call.
@@ -233,9 +241,10 @@ pub unsafe fn webp_flip_buffer(buffer: *mut WebPDecBuffer) -> VP8StatusCode {
         let Some((offset, neg_stride)) = plane_flip_params(buf.stride, height, buf.size) else {
             return VP8StatusCode::Vp8StatusInvalidParam;
         };
-        // SAFETY: `plane_flip_params` verified `offset == (height - 1) * buf.stride` fits in
-        // `isize`; by `# Safety`, `buf.rgba` addresses a live allocation covering
-        // `(height - 1) * |buf.stride|` bytes in the direction of `offset`.
+        // SAFETY: `check_dec_buffer` verified `buf.rgba` is non-null, and `plane_flip_params`
+        // verified `offset == (height - 1) * buf.stride` fits in `isize`. By `# Safety`,
+        // `buf.rgba` and `buf.rgba.offset(offset)` stay within the same single live allocation
+        // covering `|offset|` bytes in the direction of `offset`.
         unsafe { flip_plane(&mut buf.rgba, &mut buf.stride, offset, neg_stride) };
     } else {
         let uv_height = ((i64::from(height) + 1) / 2) as c_int;
@@ -258,16 +267,20 @@ pub unsafe fn webp_flip_buffer(buffer: *mut WebPDecBuffer) -> VP8StatusCode {
         } else {
             None
         };
-        // SAFETY: `plane_flip_params` verified each `offset == (rows - 1) * stride` fits in
-        // `isize`; by `# Safety`, each active plane pointer addresses a live allocation covering
-        // `(rows - 1) * |stride|` bytes in the direction of `offset`.
+        // SAFETY: `check_dec_buffer` verified `buf.y` is non-null, and `plane_flip_params`
+        // verified `y_off == (height - 1) * buf.y_stride` fits in `isize`. By `# Safety`, `buf.y`
+        // and `buf.y.offset(y_off)` stay within the same single live allocation covering `|y_off|`
+        // bytes in the direction of `y_off`.
         unsafe { flip_plane(&mut buf.y, &mut buf.y_stride, y_off, y_neg) };
-        // SAFETY: Same `(rows - 1) * |stride|` directional live-buffer guarantee as `y` above.
+        // SAFETY: Same non-null and single-live-allocation `|offset|` guarantee for `buf.u`
+        // (`uv_height` rows) as `buf.y` above.
         unsafe { flip_plane(&mut buf.u, &mut buf.u_stride, u_off, u_neg) };
-        // SAFETY: Same `(rows - 1) * |stride|` directional live-buffer guarantee as `y` above.
+        // SAFETY: Same non-null and single-live-allocation `|offset|` guarantee for `buf.v`
+        // (`uv_height` rows) as `buf.y` above.
         unsafe { flip_plane(&mut buf.v, &mut buf.v_stride, v_off, v_neg) };
         if let Some((a_off, a_neg)) = alpha_params {
-            // SAFETY: Same `(rows - 1) * |stride|` directional live-buffer guarantee as `y` above.
+            // SAFETY: `buf.a` was checked non-null and `plane_flip_params` verified `a_off`; same
+            // single-live-allocation `|a_off|` guarantee for `buf.a` (`height` rows) as `buf.y`.
             unsafe { flip_plane(&mut buf.a, &mut buf.a_stride, a_off, a_neg) };
         }
     }

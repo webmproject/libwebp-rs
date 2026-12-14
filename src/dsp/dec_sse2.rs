@@ -564,24 +564,33 @@ unsafe fn do_filter6_sse2(
     }
 }
 
-/// reads 8 rows across a vertical edge.
+/// Reads 8 rows across a vertical edge.
+///
+/// # Safety
+///
+/// The caller must ensure that for `row in 0..8`, `b.offset(row * stride as isize)` points to at
+/// least 4 initialized bytes valid for reads within a single live allocation.
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
 unsafe fn load8x4_sse2(b: *const u8, stride: c_int, p: &mut __m128i, q: &mut __m128i) {
+    let stride = stride as isize;
+    // SAFETY: By the `# Safety` contract, for `row in 0..8`, `b.offset(row * stride)` lies within
+    // a single live allocation (so `row * stride` fits in `isize` and signed `isize` preserves
+    // negative strides without wrapping) and points to 4 initialized bytes for `WebPMemToInt32`.
     unsafe {
         // A0 = 63 62 61 60 23 22 21 20 43 42 41 40 03 02 01 00
         // A1 = 73 72 71 70 33 32 31 30 53 52 51 50 13 12 11 10
         let a0 = _mm_set_epi32(
-            WebPMemToInt32(b.add(6 * stride as usize)),
-            WebPMemToInt32(b.add(2 * stride as usize)),
-            WebPMemToInt32(b.add(4 * stride as usize)),
-            WebPMemToInt32(b.add(0 * stride as usize)),
+            WebPMemToInt32(b.offset(6 * stride)),
+            WebPMemToInt32(b.offset(2 * stride)),
+            WebPMemToInt32(b.offset(4 * stride)),
+            WebPMemToInt32(b.offset(0 * stride)),
         );
         let a1 = _mm_set_epi32(
-            WebPMemToInt32(b.add(7 * stride as usize)),
-            WebPMemToInt32(b.add(3 * stride as usize)),
-            WebPMemToInt32(b.add(5 * stride as usize)),
-            WebPMemToInt32(b.add(1 * stride as usize)),
+            WebPMemToInt32(b.offset(7 * stride)),
+            WebPMemToInt32(b.offset(3 * stride)),
+            WebPMemToInt32(b.offset(5 * stride)),
+            WebPMemToInt32(b.offset(1 * stride)),
         );
 
         // B0 = 53 43 52 42 51 41 50 40 13 03 12 02 11 01 10 00
@@ -646,19 +655,34 @@ unsafe fn load16x4_sse2(
     }
 }
 
+/// Stores 4 packed 32-bit rows from `x` into `dst` separated by `stride` bytes.
+///
+/// # Safety
+///
+/// The caller must ensure that for `row in 0..4`, `dst.offset(row * stride as isize)` points to
+/// at least 4 writable bytes within a single live allocation.
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
-unsafe fn store4x4_sse2(x: &mut __m128i, mut dst: *mut u8, stride: c_int) {
+unsafe fn store4x4_sse2(x: &mut __m128i, dst: *mut u8, stride: c_int) {
+    let stride = stride as isize;
+    // SAFETY: By the `# Safety` contract, for `i in 0..4`, `dst.offset(i * stride)` lies within a
+    // single live allocation (handling negative strides without wrapping and avoiding advancing past
+    // the final row) and points to 4 writable bytes for `WebPInt32ToMem`.
     unsafe {
-        for _ in 0..4 {
-            WebPInt32ToMem(dst, _mm_cvtsi128_si32(*x));
+        for i in 0..4 {
+            WebPInt32ToMem(dst.offset(i * stride), _mm_cvtsi128_si32(*x));
             *x = _mm_srli_si128(*x, 4);
-            dst = dst.add(stride as usize);
         }
     }
 }
 
-/// Transpose back and store
+/// Transposes back and stores 16x4 pixels across `r0` (rows 0..8) and `r8` (rows 8..16).
+///
+/// # Safety
+///
+/// The caller must ensure that for `row in 0..8`, `r0.offset(row * stride as isize)` and
+/// `r8.offset(row * stride as isize)` each point to at least 4 writable bytes within a single live
+/// allocation.
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
 unsafe fn store16x4_sse2(
@@ -666,10 +690,13 @@ unsafe fn store16x4_sse2(
     p0: &__m128i,
     q0: &__m128i,
     q1: &__m128i,
-    mut r0: *mut u8,
-    mut r8: *mut u8,
+    r0: *mut u8,
+    r8: *mut u8,
     stride: c_int,
 ) {
+    // SAFETY: By the `# Safety` contract, rows `0..8` at `r0` and `r8` each lie within a single
+    // live allocation and point to 4 writable bytes (`4 * stride as isize` preserves negative
+    // strides without wrapping), satisfying `store4x4_sse2`.
     unsafe {
         // p0 = 71 70 61 60 51 50 41 40 31 30 21 20 11 10 01 00
         // p1 = f1 f0 e1 e0 d1 d0 c1 c0 b1 b0 a1 a0 91 90 81 80
@@ -693,13 +720,12 @@ unsafe fn store16x4_sse2(
         p1_s = _mm_unpacklo_epi16(t1, q1_s);
         q1_s = _mm_unpackhi_epi16(t1, q1_s);
 
+        let stride4 = 4 * stride as isize;
         store4x4_sse2(&mut p0_s, r0, stride);
-        r0 = r0.add(4 * stride as usize);
-        store4x4_sse2(&mut q0_s, r0, stride);
+        store4x4_sse2(&mut q0_s, r0.offset(stride4), stride);
 
         store4x4_sse2(&mut p1_s, r8, stride);
-        r8 = r8.add(4 * stride as usize);
-        store4x4_sse2(&mut q1_s, r8, stride);
+        store4x4_sse2(&mut q1_s, r8.offset(stride4), stride);
     }
 }
 
@@ -723,19 +749,30 @@ unsafe fn simple_vfilter16_sse2(p: *mut u8, stride: c_int, thresh: c_int) {
     }
 }
 
+/// Applies the simple horizontal loop filter across 16 rows at edge `p`.
+///
+/// # Safety
+///
+/// The caller must ensure that for `row in 0..16`, `p.offset(row * stride as isize - 2)` points to
+/// at least 4 initialized, writable bytes within a single live allocation.
 #[cfg(target_feature = "sse2")]
-unsafe fn simple_hfilter16_sse2(mut p: *mut u8, stride: c_int, thresh: c_int) {
+unsafe fn simple_hfilter16_sse2(p: *mut u8, stride: c_int, thresh: c_int) {
+    // SAFETY: By the `# Safety` contract, for `row in 0..16`, `p.offset(row * stride as isize - 2)`
+    // lies within a single live allocation and points to 4 initialized, writable bytes (`8 * stride
+    // as isize` preserves negative strides without wrapping), satisfying `load16x4_sse2` (via
+    // `load8x4_sse2`) and `store16x4_sse2`.
     unsafe {
         let mut p1: __m128i = _mm_setzero_si128();
         let mut p0: __m128i = _mm_setzero_si128();
         let mut q0: __m128i = _mm_setzero_si128();
         let mut q1: __m128i = _mm_setzero_si128();
 
-        p = p.offset(-2); // beginning of p1
+        let r0 = p.offset(-2); // beginning of p1
+        let r8 = r0.offset(8 * stride as isize);
 
-        load16x4_sse2(p, p.add(8 * stride as usize), stride, &mut p1, &mut p0, &mut q0, &mut q1);
+        load16x4_sse2(r0, r8, stride, &mut p1, &mut p0, &mut q0, &mut q1);
         do_filter2_sse2(&mut p1, &mut p0, &mut q0, &mut q1, thresh);
-        store16x4_sse2(&p1, &p0, &q0, &q1, p, p.add(8 * stride as usize), stride);
+        store16x4_sse2(&p1, &p0, &q0, &q1, r0, r8, stride);
     }
 }
 
@@ -1644,7 +1681,6 @@ mod tests {
         let stride = BPS as usize;
         let mut buffer = vec![0u8; stride * 10];
         let dst_offset = stride + 1; // offset by 1 to have left column
-        let dst_ptr = unsafe { buffer.as_mut_ptr().add(dst_offset) };
 
         // Initialize top row (at dst - stride)
         let top_vals = [10, 20, 30, 40];
@@ -1662,14 +1698,19 @@ mod tests {
         let top_left = 5;
         buffer[dst_offset - stride - 1] = top_left;
 
+        // Derive `dst_ptr` after all `buffer` writes so Stacked Borrows provenance stays valid,
+        // keeping full `buffer` provenance for negative `dst - stride - 1` reads.
+        let dst_ptr = buffer.as_mut_ptr().wrapping_add(dst_offset);
+        // SAFETY: `buffer` has `stride * 10` initialized bytes (`dst_offset = stride + 1`), so
+        // `dst - stride - 1` (`0`) through the 4x4 block (`dst_offset + 3 * stride + 3`) lie
+        // within `buffer`.
         unsafe { tm4_sse2(dst_ptr) };
 
         // Verify
-        for y in 0..4 {
-            for x in 0..4 {
-                let expected = (top_vals[x] as i16 + left_vals[y] as i16 - top_left as i16)
-                    .max(0)
-                    .min(255) as u8;
+        for (y, &left_val) in left_vals.iter().enumerate() {
+            for (x, &top_val) in top_vals.iter().enumerate() {
+                let expected =
+                    (top_val as i16 + left_val as i16 - top_left as i16).max(0).min(255) as u8;
                 let actual = buffer[dst_offset + y * stride + x];
                 verify_eq!(actual, expected)?;
             }
@@ -1684,18 +1725,21 @@ mod tests {
         let stride = BPS as usize;
         let mut buffer = vec![0u8; stride * 20];
         let dst_offset = stride;
-        let dst_ptr = unsafe { buffer.as_mut_ptr().add(dst_offset) };
 
         let top_vals: Vec<u8> = (0..16).map(|i| (i * 10) as u8).collect();
         for (i, &v) in top_vals.iter().enumerate() {
             buffer[dst_offset - stride + i] = v;
         }
 
+        // Derive `dst_ptr` after `buffer` initialization with full `buffer` provenance so
+        // `dst - stride` reads remain in bounds of the pointer's provenance.
+        let dst_ptr = buffer.as_mut_ptr().wrapping_add(dst_offset);
+        // SAFETY: `buffer` has `stride * 20` initialized bytes (`dst_offset = stride`), so
+        // `dst - stride` (`0..16`) and the 16x16 destination block lie within `buffer`.
         unsafe { ve16_sse2(dst_ptr) };
 
         for y in 0..16 {
-            for x in 0..16 {
-                let expected = top_vals[x];
+            for (x, &expected) in top_vals.iter().enumerate() {
                 let actual = buffer[dst_offset + y * stride + x];
                 verify_eq!(actual, expected)?;
             }
@@ -1709,18 +1753,21 @@ mod tests {
         let stride = BPS as usize;
         let mut buffer = vec![0u8; stride * 20];
         let dst_offset = 1; // offset by 1 for left col
-        let dst_ptr = unsafe { buffer.as_mut_ptr().add(dst_offset) };
 
         let left_vals: Vec<u8> = (0..16).map(|i| (i * 5) as u8).collect();
         for (i, &v) in left_vals.iter().enumerate() {
             buffer[dst_offset + i * stride - 1] = v;
         }
 
+        // Derive `dst_ptr` after `buffer` initialization with full `buffer` provenance so
+        // `dst - 1` reads remain in bounds of the pointer's provenance.
+        let dst_ptr = buffer.as_mut_ptr().wrapping_add(dst_offset);
+        // SAFETY: `buffer` has `stride * 20` initialized bytes (`dst_offset = 1`), so all 16
+        // rows including `dst - 1` and the final post-loop pointer advance lie within `buffer`.
         unsafe { he16_sse2(dst_ptr) };
 
-        for y in 0..16 {
+        for (y, &expected) in left_vals.iter().enumerate() {
             for x in 0..16 {
-                let expected = left_vals[y];
                 let actual = buffer[dst_offset + y * stride + x];
                 verify_eq!(actual, expected)?;
             }
@@ -1745,9 +1792,10 @@ mod tests {
         let stride = BPS as usize;
         // 4 lines of output, stride BPS
         let mut dst = vec![10u8; stride * 4];
-        let dst_ptr = dst.as_mut_ptr();
 
-        unsafe { transform_sse2(in_data.as_ptr(), dst_ptr, 0) };
+        // SAFETY: `in_data` has 32 initialized `i16` values (16 required for `do_two == 0`) and
+        // `dst` has `stride * 4` initialized `u8` bytes covering the 4x4 output block.
+        unsafe { transform_sse2(in_data.as_ptr(), dst.as_mut_ptr(), 0) };
 
         // Verify first 4x4 block
         for y in 0..4 {
@@ -1758,6 +1806,46 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_simple_hfilter16_sse2_positive_and_negative_stride() -> Result<()> {
+        let stride = BPS as usize;
+        let edge_x = 4;
+        let thresh = 40;
+        let mut buf_pos = vec![0u8; stride * 16];
+        let mut buf_neg = vec![0u8; stride * 16];
+
+        // Even rows pass `needs_filter_sse2` (`2*|100-116| + |100-116|/2 = 40 <= 40`); odd rows
+        // exceed `thresh` (`|0-100| = 100`) and remain unchanged.
+        for row in 0..16 {
+            let pixels = if row % 2 == 0 { [100u8, 100, 116, 116] } else { [0u8, 0, 100, 100] };
+            let pos_base = row * stride + (edge_x - 2);
+            let neg_base = (15 - row) * stride + (edge_x - 2);
+            buf_pos[pos_base..pos_base + 4].copy_from_slice(&pixels);
+            buf_neg[neg_base..neg_base + 4].copy_from_slice(&pixels);
+        }
+
+        let pos_ptr = buf_pos.as_mut_ptr().wrapping_add(edge_x);
+        // SAFETY: `buf_pos` has `stride * 16` initialized bytes and `pos_ptr` points to row 0,
+        // `edge_x = 4`, so `row * stride + (edge_x - 2)..(edge_x + 2)` lies within `buf_pos` for
+        // `row in 0..16`.
+        unsafe { simple_hfilter16_sse2(pos_ptr, stride as c_int, thresh) };
+
+        let neg_ptr = buf_neg.as_mut_ptr().wrapping_add(15 * stride + edge_x);
+        // SAFETY: `buf_neg` has `stride * 16` initialized bytes and `neg_ptr` points to row 15,
+        // `edge_x = 4`, so `-(row * stride)` steps backward through rows `15..=0` within
+        // `buf_neg`.
+        unsafe { simple_hfilter16_sse2(neg_ptr, -(stride as c_int), thresh) };
+
+        for row in 0..16 {
+            let expected = if row % 2 == 0 { [100u8, 104, 112, 116] } else { [0u8, 0, 100, 100] };
+            let pos_base = row * stride + (edge_x - 2);
+            let neg_base = (15 - row) * stride + (edge_x - 2);
+            verify_eq!(&buf_pos[pos_base..pos_base + 4], &expected)?;
+            verify_eq!(&buf_neg[neg_base..neg_base + 4], &expected)?;
+        }
         Ok(())
     }
 }

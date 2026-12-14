@@ -7,31 +7,98 @@
 //
 //! JPEG decode.
 
-use libc::{c_char, c_int, c_long, c_uint, c_void, free, malloc, memcpy, qsort, size_t, uint8_t};
-use std::ffi::CStr;
-use std::mem;
-use std::ptr::{null, null_mut};
+#![deny(unsafe_code)]
 
+use libc::{c_int, size_t, uint8_t};
+#[cfg(feature = "have_jpeg")]
+use libc::{c_long, c_uint, c_void, free, malloc};
+#[cfg(feature = "have_jpeg")]
+use std::marker::PhantomData;
+#[cfg(feature = "have_jpeg")]
+use std::mem::{self, MaybeUninit};
+#[cfg(feature = "have_jpeg")]
+use std::ptr::{null, null_mut};
+#[cfg(feature = "have_jpeg")]
+use std::slice;
+
+#[cfg(feature = "have_jpeg")]
 use crate::example_format_decode::imageio_util::ImgIoUtilCheckSizeArgumentsOverflow;
 #[cfg(feature = "have_jpeg")]
 use crate::example_format_decode::jpeg_ffi::*;
-use crate::example_format_decode::metadata::{Metadata, MetadataPayload};
-use webp_rs::webp::encode::{WebPPicture, WebPPictureImportRGB};
+use crate::example_format_decode::metadata::Metadata;
+#[cfg(feature = "have_jpeg")]
+use crate::example_format_decode::metadata::MetadataPayload;
+use webp_rs::webp::encode::WebPPicture;
+#[cfg(feature = "have_jpeg")]
+use webp_rs::webp::encode::WebPPictureImportRGB;
 
 // -----------------------------------------------------------------------------
 // Metadata processing
 
 #[cfg(feature = "have_jpeg")]
 #[derive(Copy, Clone, Default)]
-#[repr(C)]
-struct ICCPSegment {
-    data: *const uint8_t,
-    data_length: size_t,
-    /// this segment's sequence number [1, 255] for use in reassembly.
-    seq: c_int,
+struct IccpSegment<'data> {
+    data: &'data [u8],
+    /// This segment's sequence number [1, 255] for use in reassembly.
+    seq: u8,
 }
 
 #[cfg(feature = "have_jpeg")]
+#[derive(Clone)]
+struct JpegMarkerIter<'dinfo> {
+    next: jpeg_saved_marker_ptr,
+    _marker: PhantomData<&'dinfo jpeg_marker_struct>,
+}
+
+#[cfg(feature = "have_jpeg")]
+impl<'dinfo> JpegMarkerIter<'dinfo> {
+    /// Creates an iterator over the saved marker linked list in `dinfo`.
+    ///
+    /// # Safety
+    ///
+    /// `dinfo.marker_list` must be null or point to the head of a valid, acyclic
+    /// singly-linked list of initialized `jpeg_marker_struct` nodes valid for
+    /// immutable reads for lifetime `'dinfo`. Each node with non-null `data` and
+    /// `data_length > 0` must have `data` point to at least `data_length`
+    /// consecutive initialized `u8` bytes (with `data_length <= isize::MAX`)
+    /// within a single live allocation, valid for immutable reads for `'dinfo`.
+    #[allow(unsafe_code)]
+    unsafe fn new(dinfo: &'dinfo jpeg_decompress_struct) -> Self {
+        Self { next: dinfo.marker_list, _marker: PhantomData }
+    }
+}
+
+#[cfg(feature = "have_jpeg")]
+impl<'dinfo> Iterator for JpegMarkerIter<'dinfo> {
+    type Item = (u8, &'dinfo [u8]);
+
+    #[allow(unsafe_code)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next.is_null() || !self.next.is_aligned() {
+            self.next = null_mut();
+            return None;
+        }
+        // SAFETY: `self.next` is non-null and aligned (checked above), and by
+        // `JpegMarkerIter::new`'s `# Safety` contract it points to a live,
+        // initialized `jpeg_marker_struct` valid for immutable reads for `'dinfo`.
+        let node = unsafe { &*self.next };
+        self.next = node.next;
+        let len = node.data_length as usize;
+        let data = if node.data.is_null() || len == 0 || len > isize::MAX as usize {
+            &[]
+        } else {
+            // SAFETY: `node.data` is non-null, `0 < len <= isize::MAX` (checked above),
+            // `u8` has alignment 1, and by `JpegMarkerIter::new`'s `# Safety` contract
+            // `node.data` points to `len` consecutive initialized `u8` bytes valid
+            // for immutable reads for `'dinfo`.
+            unsafe { slice::from_raw_parts(node.data, len) }
+        };
+        Some((node.marker, data))
+    }
+}
+
+#[cfg(feature = "have_jpeg")]
+#[allow(unsafe_code)]
 unsafe fn save_metadata_markers(dinfo: j_decompress_ptr) -> c_int {
     let max_marker_length: c_uint = 0xffff;
     // SAFETY: `dinfo` points to an active `jpeg_decompress_struct` with valid `err`.
@@ -43,225 +110,202 @@ unsafe fn save_metadata_markers(dinfo: j_decompress_ptr) -> c_int {
     }
 }
 
+/// Allocates a `libc::malloc` buffer holding the concatenation of `segments`
+/// and stores it in `iccp`.
 #[cfg(feature = "have_jpeg")]
-unsafe extern "C" fn compare_iccp_segments(a: *const c_void, b: *const c_void) -> c_int {
-    unsafe {
-        let s1 = a as *const ICCPSegment;
-        let s2 = b as *const ICCPSegment;
-        (*s1).seq - (*s2).seq
+fn copy_iccp_segments(segments: &[IccpSegment<'_>], iccp: &mut MetadataPayload) -> bool {
+    let Some(total_size) =
+        segments.iter().try_fold(0usize, |acc, seg| acc.checked_add(seg.data.len()))
+    else {
+        return false;
+    };
+    if total_size == 0 || total_size > isize::MAX as usize {
+        return false;
     }
+    // SAFETY: `total_size > 0` (checked above).
+    #[allow(unsafe_code)]
+    let bytes = unsafe { malloc(total_size) }.cast::<u8>();
+    if bytes.is_null() {
+        return false;
+    }
+    // SAFETY: `bytes` is non-null (checked above), `MaybeUninit<u8>` has alignment 1
+    // and requires no initialization, `total_size <= isize::MAX as usize` (checked
+    // above), and `bytes` is an exclusively owned fresh `malloc` allocation of
+    // `total_size` bytes.
+    #[allow(unsafe_code)]
+    let out = unsafe { slice::from_raw_parts_mut(bytes.cast::<MaybeUninit<u8>>(), total_size) };
+    let mut rest = out;
+    for seg in segments {
+        let Some((dst, tail)) = rest.split_at_mut_checked(seg.data.len()) else {
+            // SAFETY: `bytes` was allocated by `malloc` above and is not yet stored in `iccp`.
+            #[allow(unsafe_code)]
+            unsafe {
+                free(bytes.cast::<c_void>());
+            }
+            return false;
+        };
+        for (slot, &byte) in dst.iter_mut().zip(seg.data) {
+            slot.write(byte);
+        }
+        rest = tail;
+    }
+    iccp.bytes = bytes;
+    iccp.size = total_size;
+    true
 }
 
-/// Extract ICC profile segments from the marker list in 'dinfo', reassembling
-/// and storing them in 'iccp'.
-/// Returns true on success and false for memory errors and corrupt profiles.
+/// Extracts ICC profile segments from `markers`, reassembling and storing them in `iccp`.
+/// Returns `true` on success and `false` for memory errors and corrupt profiles.
 #[cfg(feature = "have_jpeg")]
-unsafe fn store_iccp(dinfo: j_decompress_ptr, iccp: *mut MetadataPayload) -> c_int {
+fn store_iccp<'data>(
+    markers: impl IntoIterator<Item = (u8, &'data [u8])>,
+    iccp: &mut MetadataPayload,
+) -> bool {
     // ICC.1:2010-12 (4.3.0.0) Annex B.4 Embedding ICC Profiles in JPEG files
     const ICCP_SIGNATURE: &[u8] = b"ICC_PROFILE\0";
-    const ICCP_SIGNATURE_LENGTH: size_t = 12; // signature includes '\0'
-    const ICCP_SKIP_LENGTH: size_t = 14; // signature + seq & count
-    let mut expected_count: c_int = 0;
-    let mut actual_count: c_int = 0;
-    let mut seq_max: c_int = 0;
-    let mut total_size: size_t = 0;
-    let mut iccp_segments = [ICCPSegment::default(); 255];
-    let mut marker: jpeg_saved_marker_ptr;
+    let mut expected_count: u8 = 0;
+    let mut actual_count: usize = 0;
+    let mut seq_max: u8 = 0;
+    let mut seen_seqs = [false; 255];
+    let mut iccp_segments = [IccpSegment::default(); 255];
 
-    unsafe {
-        marker = (*dinfo).marker_list;
-        while !marker.is_null() {
-            if (*marker).marker == JPEG_APP2 as uint8_t
-                && (*marker).data_length as size_t > ICCP_SKIP_LENGTH
-                && libc::memcmp(
-                    (*marker).data as *const c_void,
-                    ICCP_SIGNATURE.as_ptr() as *const c_void,
-                    ICCP_SIGNATURE_LENGTH,
-                ) == 0
-            {
-                // ICC_PROFILE\0<seq><count>; 'seq' starts at 1.
-                let seq: c_int = *(*marker).data.add(ICCP_SIGNATURE_LENGTH) as c_int;
-                let count: c_int = *(*marker).data.add(ICCP_SIGNATURE_LENGTH + 1) as c_int;
-                let segment_size: size_t = (*marker).data_length as size_t - ICCP_SKIP_LENGTH;
-                let segment: *mut ICCPSegment;
-
-                if segment_size == 0 || count == 0 || seq == 0 {
-                    eprintln!(
-                        "[ICCP] size ({}) / count ({}) / sequence number ({}) cannot be 0!",
-                        segment_size as c_int, seq, count
-                    );
-                    return 0;
-                }
-
-                if expected_count == 0 {
-                    expected_count = count;
-                } else if expected_count != count {
-                    eprintln!(
-                        "[ICCP] Inconsistent segment count ({} / {})!",
-                        expected_count, count
-                    );
-                    return 0;
-                }
-
-                segment = iccp_segments.as_mut_ptr().add((seq - 1) as usize);
-                if (*segment).data_length != 0 {
-                    eprintln!("[ICCP] Duplicate segment number ({})!", seq);
-                    return 0;
-                }
-
-                (*segment).data = (*marker).data.add(ICCP_SKIP_LENGTH);
-                (*segment).data_length = segment_size;
-                (*segment).seq = seq;
-                total_size += segment_size;
-                if seq > seq_max {
-                    seq_max = seq;
-                }
-                actual_count += 1;
-            }
-            marker = (*marker).next;
+    for (marker, data) in markers {
+        if marker != JPEG_APP2 as u8 {
+            continue;
         }
-
-        if actual_count == 0 {
-            return 1;
+        let Some(rest) = data.strip_prefix(ICCP_SIGNATURE) else {
+            continue;
+        };
+        let [seq, count, payload @ ..] = rest else {
+            continue;
+        };
+        if payload.is_empty() {
+            continue;
         }
-        if seq_max != actual_count {
+        let (seq, count) = (*seq, *count);
+
+        if count == 0 || seq == 0 {
             eprintln!(
-                "[ICCP] Discontinuous segments, expected: {} actual: {}!",
-                actual_count, seq_max
+                "[ICCP] size ({}) / count ({}) / sequence number ({}) cannot be 0!",
+                payload.len() as c_int,
+                seq,
+                count
             );
-            return 0;
-        }
-        if expected_count != actual_count {
-            eprintln!(
-                "[ICCP] Segment count: {} does not match expected: {}!",
-                actual_count, expected_count
-            );
-            return 0;
+            return false;
         }
 
-        // The segments may appear out of order in the file, sort them based on
-        // sequence number before assembling the payload.
-        qsort(
-            iccp_segments.as_mut_ptr() as *mut c_void,
-            actual_count as size_t,
-            mem::size_of::<ICCPSegment>(),
-            Some(compare_iccp_segments),
-        );
-
-        (*iccp).bytes = malloc(total_size) as *mut uint8_t;
-        if (*iccp).bytes.is_null() {
-            return 0;
+        if expected_count == 0 {
+            expected_count = count;
+        } else if expected_count != count {
+            eprintln!("[ICCP] Inconsistent segment count ({} / {})!", expected_count, count);
+            return false;
         }
-        (*iccp).size = total_size;
 
-        {
-            let mut i: c_int;
-            let mut offset: size_t = 0;
-            i = 0;
-            while i < seq_max {
-                memcpy(
-                    (*iccp).bytes.add(offset) as *mut c_void,
-                    iccp_segments[i as usize].data as *const c_void,
-                    iccp_segments[i as usize].data_length,
-                );
-                offset += iccp_segments[i as usize].data_length;
-                i += 1;
-            }
+        let Some(seq_idx) = seq.checked_sub(1).map(usize::from) else {
+            return false;
+        };
+        let Some(seen) = seen_seqs.get_mut(seq_idx) else {
+            return false;
+        };
+        if *seen {
+            eprintln!("[ICCP] Duplicate segment number ({})!", seq);
+            return false;
         }
-        1
+        let Some(slot) = iccp_segments.get_mut(actual_count) else {
+            return false;
+        };
+        *seen = true;
+
+        *slot = IccpSegment { data: payload, seq };
+        seq_max = seq_max.max(seq);
+        actual_count += 1;
     }
+
+    if actual_count == 0 {
+        return true;
+    }
+    if usize::from(seq_max) != actual_count {
+        eprintln!("[ICCP] Discontinuous segments, expected: {} actual: {}!", actual_count, seq_max);
+        return false;
+    }
+    if usize::from(expected_count) != actual_count {
+        eprintln!(
+            "[ICCP] Segment count: {} does not match expected: {}!",
+            actual_count, expected_count
+        );
+        return false;
+    }
+
+    let Some(active_segments) = iccp_segments.get_mut(..actual_count) else {
+        return false;
+    };
+    // The segments may appear out of order in the file; sort them based on
+    // sequence number before assembling the payload.
+    active_segments.sort_unstable_by_key(|seg| seg.seq);
+
+    copy_iccp_segments(active_segments, iccp)
 }
 
-/// Returns true on success and false for memory errors and corrupt profiles.
-/// The caller must use MetadataFree() on 'metadata' in all cases.
+/// Extracts ICCP, EXIF, and XMP metadata from JPEG `markers` into `metadata`.
+/// Returns `true` on success and `false` for memory errors and corrupt profiles.
 #[cfg(feature = "have_jpeg")]
-unsafe fn extract_metadata_from_jpeg(dinfo: j_decompress_ptr, metadata: *mut Metadata) -> c_int {
-    #[derive(Copy, Clone)]
-    struct JPEGMetadataMapEntry {
-        marker: c_int,
-        signature: *const c_char,
-        signature_length: size_t,
-        storage_offset: size_t,
+fn extract_metadata_from_markers<'data, I>(markers: I, metadata: &mut Metadata) -> bool
+where
+    I: IntoIterator<Item = (u8, &'data [u8])>,
+    I::IntoIter: Clone,
+{
+    // Exif 2.2 Section 4.7.2 Interoperability Structure of APP1 ...
+    const EXIF_SIGNATURE: &[u8] = b"Exif\0\0";
+    // XMP Specification Part 3 Section 3 Embedding XMP Metadata ... #JPEG
+    // TODO(jzern): Add support for 'ExtendedXMP'.
+    const XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+
+    let iter = markers.into_iter();
+    // Treat ICC profiles separately as they may be segmented and out of order.
+    if !store_iccp(iter.clone(), &mut metadata.iccp) {
+        return false;
     }
 
-    const JPEG_METADATA_MAP: [JPEGMetadataMapEntry; 3] = [
-        // Exif 2.2 Section 4.7.2 Interoperability Structure of APP1 ...
-        JPEGMetadataMapEntry {
-            marker: JPEG_APP1,
-            signature: b"Exif\0\0".as_ptr() as *const c_char,
-            signature_length: 6,
-            storage_offset: mem::offset_of!(Metadata, exif) as size_t,
-        },
-        // XMP Specification Part 3 Section 3 Embedding XMP Metadata ... #JPEG
-        // TODO(jzern) Add support for 'ExtendedXMP'
-        JPEGMetadataMapEntry {
-            marker: JPEG_APP1,
-            signature: b"http://ns.adobe.com/xap/1.0/\0".as_ptr() as *const c_char,
-            signature_length: 29,
-            storage_offset: mem::offset_of!(Metadata, xmp) as size_t,
-        },
-        JPEGMetadataMapEntry {
-            marker: 0,
-            signature: null(),
-            signature_length: 0,
-            storage_offset: 0,
-        },
-    ];
-
-    unsafe {
-        let mut marker: jpeg_saved_marker_ptr;
-        // Treat ICC profiles separately as they may be segmented and out of order.
-        if store_iccp(dinfo, &mut (*metadata).iccp) == 0 {
-            return 0;
+    for (marker, data) in iter {
+        if marker != JPEG_APP1 as u8 {
+            continue;
         }
-
-        marker = (*dinfo).marker_list;
-        while !marker.is_null() {
-            let mut i: usize = 0;
-            while JPEG_METADATA_MAP[i].marker != 0 {
-                if (*marker).marker == JPEG_METADATA_MAP[i].marker as uint8_t
-                    && (*marker).data_length as size_t > JPEG_METADATA_MAP[i].signature_length
-                    && libc::memcmp(
-                        (*marker).data as *const c_void,
-                        JPEG_METADATA_MAP[i].signature as *const c_void,
-                        JPEG_METADATA_MAP[i].signature_length,
-                    ) == 0
-                {
-                    let payload: *mut MetadataPayload = (metadata as *mut u8)
-                        .add(JPEG_METADATA_MAP[i].storage_offset)
-                        as *mut MetadataPayload;
-
-                    if (*payload).bytes.is_null() {
-                        let marker_data = (*marker).data.add(JPEG_METADATA_MAP[i].signature_length);
-                        let marker_data_length: size_t =
-                            (*marker).data_length as size_t - JPEG_METADATA_MAP[i].signature_length;
-                        if marker_data_length > isize::MAX as usize {
-                            return 0;
-                        }
-                        // SAFETY: `(*marker).data_length as size_t > signature_length` was checked
-                        // above and `save_metadata_markers` caps JPEG markers at `0xffff` bytes, so
-                        // `marker_data` is non-null and within libjpeg's live marker buffer; `u8`
-                        // has alignment 1, `marker_data_length <= isize::MAX` (checked above), and
-                        // `marker_data` points to `marker_data_length` initialized, immutably
-                        // valid bytes disjoint from `*payload`.
-                        let marker_slice =
-                            std::slice::from_raw_parts(marker_data, marker_data_length);
-                        if !(*payload).copy_from(marker_slice) {
-                            return 0;
-                        }
-                    } else {
-                        eprintln!(
-                            "Ignoring additional '{}' marker",
-                            CStr::from_ptr(JPEG_METADATA_MAP[i].signature).to_str().unwrap_or("")
-                        );
+        for (signature, name, payload) in [
+            (EXIF_SIGNATURE, "Exif", &mut metadata.exif),
+            (XMP_SIGNATURE, "http://ns.adobe.com/xap/1.0/", &mut metadata.xmp),
+        ] {
+            if let Some(marker_data) = data.strip_prefix(signature)
+                && !marker_data.is_empty()
+            {
+                if payload.bytes.is_null() {
+                    if !payload.copy_from(marker_data) {
+                        return false;
                     }
+                } else {
+                    eprintln!("Ignoring additional '{name}' marker");
                 }
-                i += 1;
             }
-            marker = (*marker).next;
         }
-        1
     }
+    true
+}
+
+/// Returns `true` on success and `false` for memory errors and corrupt profiles.
+/// The caller must use `metadata.free()` on `metadata` in all cases.
+///
+/// # Safety
+///
+/// `dinfo` must satisfy [`JpegMarkerIter::new`]'s `# Safety` contract for its
+/// `marker_list`.
+#[cfg(feature = "have_jpeg")]
+#[allow(unsafe_code)]
+unsafe fn extract_metadata_from_jpeg(
+    dinfo: &jpeg_decompress_struct,
+    metadata: &mut Metadata,
+) -> bool {
+    // SAFETY: Caller guarantees `dinfo.marker_list` satisfies `JpegMarkerIter::new`.
+    let markers = unsafe { JpegMarkerIter::new(dinfo) };
+    extract_metadata_from_markers(markers, metadata)
 }
 
 // -----------------------------------------------------------------------------
@@ -275,6 +319,7 @@ unsafe fn extract_metadata_from_jpeg(dinfo: j_decompress_ptr, metadata: *mut Met
 // SAFETY: Only jpeg_cfi_shims.c refers to this symbol, with this signature,
 // and passes a valid `j_common_ptr` with non-null `err`.
 // TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ImgIoJpegErrorExit))]
 unsafe extern "C" fn my_error_exit(dinfo: j_common_ptr) {
     #[cfg(not(fuzzing))]
@@ -305,6 +350,7 @@ struct JPEGReadContext {
 #[cfg(feature = "have_jpeg")]
 // SAFETY: Only jpeg_cfi_shims.c refers to this symbol, with this signature.
 // TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ImgIoJpegContextInit))]
 unsafe extern "C" fn context_init(cinfo: j_decompress_ptr) {
     unsafe {
@@ -318,6 +364,7 @@ unsafe extern "C" fn context_init(cinfo: j_decompress_ptr) {
 // SAFETY: Only jpeg_cfi_shims.c refers to this symbol, with this signature,
 // and triggers `(*cinfo->err->error_exit)(cinfo)` in C when `FALSE` is returned.
 // TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ImgIoJpegContextFill))]
 unsafe extern "C" fn context_fill(cinfo: j_decompress_ptr) -> c_int {
     // we shouldn't get here.
@@ -330,6 +377,7 @@ unsafe extern "C" fn context_fill(cinfo: j_decompress_ptr) -> c_int {
 #[cfg(feature = "have_jpeg")]
 // SAFETY: Only jpeg_cfi_shims.c refers to this symbol, with this signature.
 // TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ImgIoJpegContextSkip))]
 unsafe extern "C" fn context_skip(cinfo: j_decompress_ptr, jump_size: c_long) {
     unsafe {
@@ -350,6 +398,7 @@ unsafe extern "C" fn context_skip(cinfo: j_decompress_ptr, jump_size: c_long) {
 #[cfg(feature = "have_jpeg")]
 // SAFETY: Only jpeg_cfi_shims.c refers to this symbol, with this signature.
 // TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ImgIoJpegContextTerm))]
 unsafe extern "C" fn context_term(_cinfo: j_decompress_ptr) {}
 
@@ -380,6 +429,7 @@ fn context_setup(cinfo: &mut jpeg_decompress_struct, ctx: &mut JPEGReadContext) 
 /// `height_out` must each be null or point to an aligned, writable,
 /// exclusively accessible `c_int`.
 #[cfg(feature = "have_jpeg")]
+#[allow(unsafe_code)]
 unsafe fn ReadJPEGInternal(
     data: *const uint8_t,
     data_size: size_t,
@@ -439,7 +489,6 @@ unsafe fn ReadJPEGInternal(
     // primitives, pointers, and byte arrays for which all-zero bytes is valid.
     let mut dinfo: jpeg_decompress_struct = unsafe { mem::zeroed() };
     let mut rgb: *mut uint8_t = null_mut();
-    let mut buffer: [*mut uint8_t; 1] = [null_mut()];
     let mut ctx = JPEGReadContext { pub_mgr: jpeg_source_mgr::default(), data, data_size };
 
     let dinfo_ptr: *mut jpeg_decompress_struct = &raw mut dinfo;
@@ -535,7 +584,7 @@ unsafe fn ReadJPEGInternal(
         // SAFETY: `metadata`, `dinfo_ptr`, `err_ptr`, and `rgb` satisfy `goto_error`.
         return unsafe { goto_error(metadata, dinfo_ptr, err_ptr, rgb) };
     }
-    buffer[0] = rgb;
+    let mut buffer: [*mut uint8_t; 1] = [rgb];
 
     loop {
         // SAFETY: `dinfo_ptr` points to the live local `jpeg_decompress_struct`.
@@ -560,12 +609,16 @@ unsafe fn ReadJPEGInternal(
         buffer[0] = unsafe { buffer[0].add(stride as usize) };
     }
 
-    let mut ok: c_int = 0;
     if !metadata.is_null() {
-        // SAFETY: `dinfo_ptr` points to the initialized `jpeg_decompress_struct`
-        // and `metadata` is non-null and valid per caller contract.
-        ok = unsafe { extract_metadata_from_jpeg(dinfo_ptr, metadata) };
-        if ok == 0 {
+        // SAFETY: `dinfo_ptr` points to the initialized local `jpeg_decompress_struct`,
+        // and no other reference aliases it at this point.
+        let dinfo_ref = unsafe { &*dinfo_ptr };
+        // SAFETY: `metadata` is non-null, aligned, initialized, and exclusively
+        // accessible per `ReadJPEGInternal`'s `# Safety` contract.
+        let metadata_ref = unsafe { &mut *metadata };
+        // SAFETY: `dinfo_ref.marker_list` was populated by libjpeg and remains valid
+        // for immutable reads until `jpeg_destroy_decompress`.
+        if !unsafe { extract_metadata_from_jpeg(dinfo_ref, metadata_ref) } {
             eprintln!("Error extracting JPEG metadata!");
             // SAFETY: `metadata`, `dinfo_ptr`, `err_ptr`, and `rgb` satisfy `goto_error`.
             return unsafe { goto_error(metadata, dinfo_ptr, err_ptr, rgb) };
@@ -590,7 +643,7 @@ unsafe fn ReadJPEGInternal(
     unsafe { (*pic).height = height };
     // SAFETY: `pic` is non-null and valid per `ReadJPEG` caller contract, and
     // `rgb` holds `height` rows of `stride` RGB bytes.
-    ok = unsafe { WebPPictureImportRGB(pic, rgb, stride as c_int) };
+    let ok = unsafe { WebPPictureImportRGB(pic, rgb, stride as c_int) };
     if ok == 0 {
         // SAFETY: `pic` is non-null and valid for writes per `ReadJPEG` caller contract.
         unsafe { (*pic).width = 0 }; // WebPPictureImportRGB() barely touches 'pic' on failure.
@@ -621,6 +674,7 @@ unsafe fn ReadJPEGInternal(
 #[cfg(feature = "have_jpeg")]
 // SAFETY: Declared in imageio/jpegdec.h; image_dec_cfi_shims.c calls it by this name.
 // TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ReadJPEG))]
 pub unsafe extern "C" fn ReadJPEG(
     data: *const uint8_t,
@@ -647,6 +701,7 @@ pub unsafe extern "C" fn ReadJPEG(
 /// accessible `c_int`.
 #[cfg(feature = "have_jpeg")]
 // SAFETY: Declared in imageio/jpegdec.h; symbol name matches the C header.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ReadJpegDimensions))]
 pub unsafe extern "C" fn ReadJpegDimensions(
     data: *const uint8_t,
@@ -667,6 +722,7 @@ pub unsafe extern "C" fn ReadJpegDimensions(
 #[cfg(not(feature = "have_jpeg"))]
 // SAFETY: Declared in imageio/jpegdec.h; image_dec_cfi_shims.c calls it by this name.
 // TODO(b/586036867): Remove this export once rustc emits the type hashes.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ReadJPEG))]
 pub unsafe extern "C" fn ReadJPEG(
     _data: *const uint8_t,
@@ -688,6 +744,7 @@ pub unsafe extern "C" fn ReadJPEG(
 /// Matches the C ABI signature in `imageio/jpegdec.h`.
 #[cfg(not(feature = "have_jpeg"))]
 // SAFETY: Declared in imageio/jpegdec.h; symbol name matches the C header.
+#[allow(unsafe_code)]
 #[unsafe(export_name = prefix!(ReadJpegDimensions))]
 pub unsafe extern "C" fn ReadJpegDimensions(
     _data: *const uint8_t,
@@ -705,6 +762,7 @@ mod tests {
     use webp_rs::webp::encode::webp_picture_init;
 
     #[gtest]
+    #[allow(unsafe_code)]
     fn context_setup_wires_whole_ctx_and_callbacks() {
         // SAFETY: `jpeg_decompress_struct` is valid when zeroed.
         let mut dinfo: jpeg_decompress_struct = unsafe { mem::zeroed() };
@@ -726,6 +784,7 @@ mod tests {
     }
 
     #[gtest]
+    #[allow(unsafe_code)]
     fn read_jpeg_rejects_invalid_inputs_and_recovers_from_longjmp() {
         let mut pic = WebPPicture::default();
         expect_eq!(webp_picture_init(&mut pic), 1);
@@ -749,6 +808,7 @@ mod tests {
     }
 
     #[gtest]
+    #[allow(unsafe_code)]
     fn read_jpeg_dimensions_rejects_null_outputs_and_recovers_from_longjmp() {
         let mut w: c_int = -1;
         let mut h: c_int = -1;
@@ -779,5 +839,149 @@ mod tests {
                 0
             );
         }
+    }
+
+    fn make_iccp_marker(seq: u8, count: u8, payload: &[u8]) -> Vec<u8> {
+        let mut data = Vec::with_capacity(14 + payload.len());
+        data.extend_from_slice(b"ICC_PROFILE\0");
+        data.push(seq);
+        data.push(count);
+        data.extend_from_slice(payload);
+        data
+    }
+
+    #[allow(unsafe_code)]
+    fn payload_as_slice<'a>(payload: &'a MetadataPayload) -> &'a [u8] {
+        if payload.bytes.is_null() || payload.size == 0 {
+            &[]
+        } else {
+            // SAFETY: `payload` was populated by `store_iccp` / `MetadataPayload::copy_from`
+            // with `payload.size` initialized bytes valid for reads while `payload` lives.
+            unsafe { slice::from_raw_parts(payload.bytes, payload.size) }
+        }
+    }
+
+    #[gtest]
+    fn store_iccp_reassembles_out_of_order_segments() {
+        let seg2 = make_iccp_marker(2, 3, b"-middle-");
+        let seg3 = make_iccp_marker(3, 3, b"tail");
+        let seg1 = make_iccp_marker(1, 3, b"head");
+        let non_iccp = b"ICC_PROFILE\0\x01\x01".as_slice();
+        let markers = [
+            (JPEG_APP1 as u8, b"Exif\0\0abc".as_slice()),
+            (JPEG_APP2 as u8, non_iccp),
+            (JPEG_APP2 as u8, seg2.as_slice()),
+            (JPEG_APP2 as u8, seg3.as_slice()),
+            (JPEG_APP2 as u8, seg1.as_slice()),
+        ];
+
+        let mut iccp = MetadataPayload::default();
+        expect_true!(store_iccp(markers, &mut iccp));
+        expect_eq!(payload_as_slice(&iccp), b"head-middle-tail");
+        // SAFETY: `iccp` was allocated via `libc::malloc` inside `store_iccp`.
+        #[allow(unsafe_code)]
+        unsafe {
+            iccp.delete();
+        }
+    }
+
+    #[gtest]
+    fn store_iccp_rejects_corrupt_segment_metadata() {
+        let mut iccp = MetadataPayload::default();
+
+        let zero_seq = make_iccp_marker(0, 1, b"abc");
+        expect_false!(store_iccp([(JPEG_APP2 as u8, zero_seq.as_slice())], &mut iccp));
+
+        let zero_count = make_iccp_marker(1, 0, b"abc");
+        expect_false!(store_iccp([(JPEG_APP2 as u8, zero_count.as_slice())], &mut iccp));
+
+        let seg1 = make_iccp_marker(1, 2, b"a");
+        let seg2_bad_count = make_iccp_marker(2, 3, b"b");
+        expect_false!(store_iccp(
+            [(JPEG_APP2 as u8, seg1.as_slice()), (JPEG_APP2 as u8, seg2_bad_count.as_slice())],
+            &mut iccp
+        ));
+
+        let seg1_dup = make_iccp_marker(1, 2, b"c");
+        expect_false!(store_iccp(
+            [(JPEG_APP2 as u8, seg1.as_slice()), (JPEG_APP2 as u8, seg1_dup.as_slice())],
+            &mut iccp
+        ));
+
+        let seg3_gap = make_iccp_marker(3, 2, b"d");
+        expect_false!(store_iccp(
+            [(JPEG_APP2 as u8, seg1.as_slice()), (JPEG_APP2 as u8, seg3_gap.as_slice())],
+            &mut iccp
+        ));
+
+        expect_false!(store_iccp([(JPEG_APP2 as u8, seg1.as_slice())], &mut iccp));
+        expect_true!(iccp.bytes.is_null());
+    }
+
+    #[gtest]
+    fn store_iccp_rejects_256th_duplicate_segment() {
+        let mut owned_markers: Vec<Vec<u8>> =
+            (1u8..=255).map(|seq| make_iccp_marker(seq, 255, &[seq])).collect();
+        owned_markers.push(make_iccp_marker(1, 255, b"dup"));
+        let markers: Vec<(u8, &[u8])> =
+            owned_markers.iter().map(|bytes| (JPEG_APP2 as u8, bytes.as_slice())).collect();
+
+        let mut iccp = MetadataPayload::default();
+        expect_false!(store_iccp(markers, &mut iccp));
+        expect_true!(iccp.bytes.is_null());
+    }
+
+    #[gtest]
+    fn extract_metadata_from_markers_populates_all_fields_and_ignores_duplicates() {
+        let iccp_seg1 = make_iccp_marker(1, 1, b"icc-bytes");
+        let markers = [
+            (JPEG_APP1 as u8, b"Exif\0\0".as_slice()),
+            (JPEG_APP1 as u8, b"Exif\0\0first-exif".as_slice()),
+            (JPEG_APP1 as u8, b"Exif\0\0second-exif".as_slice()),
+            (JPEG_APP1 as u8, b"http://ns.adobe.com/xap/1.0/\0first-xmp".as_slice()),
+            (JPEG_APP1 as u8, b"http://ns.adobe.com/xap/1.0/\0second-xmp".as_slice()),
+            (JPEG_APP2 as u8, iccp_seg1.as_slice()),
+        ];
+
+        let mut metadata = Metadata::default();
+        expect_true!(extract_metadata_from_markers(markers, &mut metadata));
+        expect_eq!(payload_as_slice(&metadata.exif), b"first-exif");
+        expect_eq!(payload_as_slice(&metadata.xmp), b"first-xmp");
+        expect_eq!(payload_as_slice(&metadata.iccp), b"icc-bytes");
+        // SAFETY: All populated payloads in `metadata` were allocated by `libc::malloc`.
+        #[allow(unsafe_code)]
+        unsafe {
+            metadata.free();
+        }
+    }
+
+    #[gtest]
+    #[allow(unsafe_code)]
+    fn jpeg_marker_iter_walks_linked_list_and_normalizes_empty_nodes() {
+        let mut empty_node = jpeg_marker_struct {
+            next: null_mut(),
+            marker: JPEG_APP2 as u8,
+            original_length: 0,
+            data_length: 0,
+            data: null_mut(),
+        };
+        let mut app1_bytes = *b"Exif\0\0hi";
+        let mut head_node = jpeg_marker_struct {
+            next: &raw mut empty_node,
+            marker: JPEG_APP1 as u8,
+            original_length: app1_bytes.len() as c_uint,
+            data_length: app1_bytes.len() as c_uint,
+            data: app1_bytes.as_mut_ptr(),
+        };
+        // SAFETY: `jpeg_decompress_struct` is valid when zeroed.
+        let mut dinfo: jpeg_decompress_struct = unsafe { mem::zeroed() };
+        dinfo.marker_list = &raw mut head_node as jpeg_saved_marker_ptr;
+
+        // SAFETY: `head_node` -> `empty_node` is a valid acyclic marker list with
+        // initialized `app1_bytes` for the lifetime of `dinfo`.
+        let collected: Vec<(u8, &[u8])> = unsafe { JpegMarkerIter::new(&dinfo) }.collect();
+        expect_eq!(collected.len(), 2);
+        expect_eq!(collected[0], (JPEG_APP1 as u8, b"Exif\0\0hi".as_slice()));
+        expect_eq!(collected[1], (JPEG_APP2 as u8, b"".as_slice()));
     }
 }

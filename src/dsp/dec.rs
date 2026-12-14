@@ -1193,6 +1193,9 @@ mod tests {
 
     #[gtest]
     fn test_vp8_dsp_init_populates_complete_dispatch_table() -> Result<()> {
+        // Some tests temporarily replace `VP8GetCPUInfo` while holding `CPU_TEST_LOCK`, which would
+        // violate `replace_vp8_cpu_info`'s safety precondition or select the non-SIMD fallback.
+        let _lock = crate::CPU_TEST_LOCK.lock().expect("CPU_TEST_LOCK poisoned");
         verify_false!(Vp8DecDsp::new_empty().is_complete())?;
         VP8DspInit();
         verify_true!(vp8_dec_dsp().is_complete())?;
@@ -1202,6 +1205,9 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[gtest]
     fn test_vp8_dsp_init_concurrent() -> Result<()> {
+        // Some tests temporarily replace `VP8GetCPUInfo` while holding `CPU_TEST_LOCK`, which would
+        // violate `replace_vp8_cpu_info`'s safety precondition or select the non-SIMD fallback.
+        let _lock = crate::CPU_TEST_LOCK.lock().expect("CPU_TEST_LOCK poisoned");
         const NUM_THREADS: usize = 4;
         let barrier = std::sync::Barrier::new(NUM_THREADS);
         std::thread::scope(|s| {

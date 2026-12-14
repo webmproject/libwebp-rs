@@ -490,12 +490,21 @@ unsafe fn write_filter_slot(filter_type: WebPFilterType, func: WebPFilterFunc) {
 /// Initializes the global `WebPFilters` and `WebPUnfilters` dispatch tables for the active CPU
 /// features.
 ///
+/// Calls serialize on an internal mutex. Once initialization has completed for a given
+/// `get_vp8_cpu_info()` callback, subsequent calls observing the same callback return immediately
+/// without reading, writing, or creating Rust references to `WebPFilters` or `WebPUnfilters`.
+///
 /// # Safety
 ///
-/// The caller must ensure that for the duration of this call:
-/// - No other thread concurrently reads or writes `WebPFilters` or `WebPUnfilters` (including via
-///   C callers or dispatch-table invocations).
-/// - No Rust references (`&` or `&mut`) to `WebPFilters` or `WebPUnfilters` are live.
+/// The caller must ensure that:
+/// - Whenever this call may write `WebPFilters` or `WebPUnfilters` (on the first call for a given
+///   `get_vp8_cpu_info()` value, or when `get_vp8_cpu_info()` changes), no other thread
+///   concurrently reads or writes `WebPFilters` or `WebPUnfilters` (including via C callers or
+///   dispatch-table invocations) and no Rust references (`&` or `&mut`) to `WebPFilters` or
+///   `WebPUnfilters` are live until this call returns. Consequently, if `VP8GetCPUInfo` is never
+///   mutated, `VP8FiltersInitSSE2`/`VP8FiltersInitNEON` are never called directly, and every
+///   thread reading `WebPFilters`/`WebPUnfilters` completes a `VP8FiltersInit()` call before its
+///   first read, concurrent `VP8FiltersInit()` calls and subsequent shared reads are sound.
 /// - `VP8GetCPUInfo` (as loaded via `get_vp8_cpu_info()`) is `None` or a valid
 ///   `extern "C" fn(CPUFeature) -> c_int` callback that returns non-zero only for features
 ///   supported by the host CPU at runtime and does not reentrantly access `WebPFilters`,
@@ -528,9 +537,9 @@ pub unsafe fn VP8FiltersInit() {
         ]
     };
     for &(filter_type, func) in unfilters {
-        // SAFETY: `LAST_CPU_INFO_USED` mutex serializes `VP8FiltersInit`, and `VP8FiltersInit`
-        // `# Safety` forbids concurrent external accesses or live references to `WebPUnfilters`;
-        // `filter_type as usize < 4` (`WebPFilterType::Last as usize`).
+        // SAFETY: `LAST_CPU_INFO_USED` mutex serializes `VP8FiltersInit`, and when `should_init`
+        // is true `VP8FiltersInit` `# Safety` guarantees no concurrent external accesses or live
+        // references to `WebPUnfilters`; `filter_type as usize < 4` (`WebPFilterType::Last as usize`).
         unsafe {
             write_unfilter_slot(filter_type, func);
         }
@@ -547,9 +556,9 @@ pub unsafe fn VP8FiltersInit() {
         ]
     };
     for &(filter_type, func) in filters {
-        // SAFETY: `LAST_CPU_INFO_USED` mutex serializes `VP8FiltersInit`, and `VP8FiltersInit`
-        // `# Safety` forbids concurrent external accesses or live references to `WebPFilters`;
-        // `filter_type as usize < 4` (`WebPFilterType::Last as usize`).
+        // SAFETY: `LAST_CPU_INFO_USED` mutex serializes `VP8FiltersInit`, and when `should_init`
+        // is true `VP8FiltersInit` `# Safety` guarantees no concurrent external accesses or live
+        // references to `WebPFilters`; `filter_type as usize < 4` (`WebPFilterType::Last as usize`).
         unsafe {
             write_filter_slot(filter_type, func);
         }
@@ -560,8 +569,9 @@ pub unsafe fn VP8FiltersInit() {
         {
             if cpu_info_func(CPUFeature::Sse2) != 0 {
                 // SAFETY: `LAST_CPU_INFO_USED` mutex serializes `VP8FiltersInit`, no references to
-                // `WebPUnfilters`/`WebPFilters` exist, and `VP8FiltersInit` `# Safety` forbids
-                // external accesses during `VP8FiltersInitSSE2`.
+                // `WebPUnfilters`/`WebPFilters` exist, and when `should_init` is true
+                // `VP8FiltersInit` `# Safety` guarantees no external accesses during
+                // `VP8FiltersInitSSE2`.
                 unsafe {
                     VP8FiltersInitSSE2();
                 }
@@ -574,8 +584,8 @@ pub unsafe fn VP8FiltersInit() {
             || vp8_get_cpu_info.is_some_and(|get_cpu_info| get_cpu_info(CPUFeature::Neon) != 0))
     {
         // SAFETY: `LAST_CPU_INFO_USED` mutex serializes `VP8FiltersInit`, no references to
-        // `WebPUnfilters`/`WebPFilters` exist, and `VP8FiltersInit` `# Safety` forbids external
-        // accesses during `VP8FiltersInitNEON`.
+        // `WebPUnfilters`/`WebPFilters` exist, and when `should_init` is true `VP8FiltersInit`
+        // `# Safety` guarantees no external accesses during `VP8FiltersInitNEON`.
         unsafe {
             VP8FiltersInitNEON();
         }
@@ -585,13 +595,13 @@ pub unsafe fn VP8FiltersInit() {
     {
         // SAFETY: `&raw const WebPUnfilters` points to the `'static`, properly aligned,
         // initialized `Copy` `[WebPUnfilterFunc; 4]` array; `LAST_CPU_INFO_USED` mutex serializes
-        // `VP8FiltersInit`, and `VP8FiltersInit` `# Safety` forbids concurrent external accesses
-        // or live references during this read.
+        // `VP8FiltersInit`, and when `should_init` is true `VP8FiltersInit` `# Safety` guarantees
+        // no concurrent external accesses or live references during this read.
         let webp_unfilters = unsafe { (&raw const WebPUnfilters).read() };
         // SAFETY: `&raw const WebPFilters` points to the `'static`, properly aligned,
         // initialized `Copy` `[WebPFilterFunc; 4]` array; `LAST_CPU_INFO_USED` mutex serializes
-        // `VP8FiltersInit`, and `VP8FiltersInit` `# Safety` forbids concurrent external accesses
-        // or live references during this read.
+        // `VP8FiltersInit`, and when `should_init` is true `VP8FiltersInit` `# Safety` guarantees
+        // no concurrent external accesses or live references during this read.
         let webp_filters = unsafe { (&raw const WebPFilters).read() };
         debug_assert!(webp_unfilters[WebPFilterType::None as usize].is_some());
         debug_assert!(webp_unfilters[WebPFilterType::Horizontal as usize].is_some());

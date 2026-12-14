@@ -15,13 +15,12 @@ use crate::dsp::{
     VP8LAddVectorFunc, VP8LBitEntropy, VP8LBundleColorMapFunc, VP8LCollectColorBlueTransformsFunc,
     VP8LCollectColorRedTransformsFunc, VP8LCombinedShannonEntropyFunc, VP8LCostFunc, VP8LDspInit,
     VP8LEncDspInitAVX2, VP8LEncDspInitNEON, VP8LEncDspInitSSE2, VP8LEncDspInitSSE41,
-    VP8LFastLog2SlowFunc, VP8LFastSLog2SlowFunc, VP8LGetCombinedEntropyUnrefinedFunc,
-    VP8LGetEntropyUnrefinedFunc, VP8LMultipliers, VP8LPredictorAddSubFunc, VP8LPrefixCode,
-    VP8LProcessEncBlueAndRedFunc, VP8LShannonEntropyFunc, VP8LStreaks, VP8LTransformColorFunc,
-    VP8LVectorMismatchFunc, APPROX_LOG_MAX, APPROX_LOG_WITH_CORRECTION_MAX, LOG_2_PRECISION_BITS,
-    LOG_2_RECIPROCAL_FIXED, LOG_2_RECIPROCAL_FIXED_DOUBLE, LOG_LOOKUP_IDX_MAX,
-    PREFIX_LOOKUP_IDX_MAX, WEBP_NEON_OMIT_C_CODE, WEBP_USE_AVX2, WEBP_USE_NEON, WEBP_USE_SSE2,
-    WEBP_USE_SSE41,
+    VP8LGetCombinedEntropyUnrefinedFunc, VP8LGetEntropyUnrefinedFunc, VP8LMultipliers,
+    VP8LPredictorAddSubFunc, VP8LPrefixCode, VP8LProcessEncBlueAndRedFunc, VP8LShannonEntropyFunc,
+    VP8LStreaks, VP8LTransformColorFunc, VP8LVectorMismatchFunc, APPROX_LOG_MAX,
+    APPROX_LOG_WITH_CORRECTION_MAX, LOG_2_PRECISION_BITS, LOG_2_RECIPROCAL_FIXED,
+    LOG_2_RECIPROCAL_FIXED_DOUBLE, LOG_LOOKUP_IDX_MAX, PREFIX_LOOKUP_IDX_MAX,
+    WEBP_NEON_OMIT_C_CODE, WEBP_USE_AVX2, WEBP_USE_NEON, WEBP_USE_SSE2, WEBP_USE_SSE41,
 };
 use crate::enc::VP8L_NON_TRIVIAL_SYM;
 use crate::utils::BitsLog2Floor;
@@ -873,7 +872,7 @@ pub const PREFIX_ENCODE_EXTRA_BITS_VALUE: [u8; PREFIX_LOOKUP_IDX_MAX] = [
     109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
 ];
 
-fn fast_slog2_slow_rust(mut v: u32) -> u64 {
+pub(super) fn fast_slog2_slow_rust(mut v: u32) -> u64 {
     debug_assert!(v as usize >= LOG_LOOKUP_IDX_MAX);
     if (v as usize) < APPROX_LOG_WITH_CORRECTION_MAX {
         let orig_v = v as u64;
@@ -908,7 +907,7 @@ fn fast_slog2_slow_rust(mut v: u32) -> u64 {
     }
 }
 
-fn fast_log2_slow_rust(mut v: u32) -> u32 {
+pub(super) fn fast_log2_slow_rust(mut v: u32) -> u32 {
     debug_assert!(v as usize >= LOG_LOOKUP_IDX_MAX);
     if (v as usize) < APPROX_LOG_WITH_CORRECTION_MAX {
         let orig_v = v;
@@ -1478,9 +1477,6 @@ pub static mut VP8LCollectColorBlueTransforms_SSE: VP8LCollectColorBlueTransform
 pub static mut VP8LCollectColorRedTransforms: VP8LCollectColorRedTransformsFunc = None;
 pub static mut VP8LCollectColorRedTransforms_SSE: VP8LCollectColorRedTransformsFunc = None;
 
-pub static mut VP8LFastLog2Slow: VP8LFastLog2SlowFunc = None;
-pub static mut VP8LFastSLog2Slow: VP8LFastSLog2SlowFunc = None;
-
 pub static mut VP8LExtraCost: VP8LCostFunc = None;
 pub static mut VP8LCombinedShannonEntropy: VP8LCombinedShannonEntropyFunc = None;
 pub static mut VP8LShannonEntropy: VP8LShannonEntropyFunc = None;
@@ -1528,9 +1524,6 @@ webp_dsp_init_func!(vp8l_enc_dsp_init, {
             &raw mut VP8LCollectColorRedTransforms,
             Some(VP8LCollectColorRedTransforms_C),
         );
-
-        std::ptr::write(&raw mut VP8LFastLog2Slow, Some(fast_log2_slow_rust));
-        std::ptr::write(&raw mut VP8LFastSLog2Slow, Some(fast_slog2_slow_rust));
 
         std::ptr::write(&raw mut VP8LExtraCost, Some(extra_cost_rust));
         std::ptr::write(&raw mut VP8LCombinedShannonEntropy, Some(combined_shannon_entropy_rust));
@@ -1622,8 +1615,6 @@ webp_dsp_init_func!(vp8l_enc_dsp_init, {
         debug_assert!((&raw const VP8LTransformColor).read().is_some());
         debug_assert!((&raw const VP8LCollectColorBlueTransforms).read().is_some());
         debug_assert!((&raw const VP8LCollectColorRedTransforms).read().is_some());
-        debug_assert!((&raw const VP8LFastLog2Slow).read().is_some());
-        debug_assert!((&raw const VP8LFastSLog2Slow).read().is_some());
         debug_assert!((&raw const VP8LExtraCost).read().is_some());
         debug_assert!((&raw const VP8LCombinedShannonEntropy).read().is_some());
         debug_assert!((&raw const VP8LShannonEntropy).read().is_some());

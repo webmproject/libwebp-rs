@@ -28,18 +28,41 @@ use std::ptr;
 // ALPHDecoder object.
 
 /// Allocates a new alpha decoder instance.
+///
+/// # Safety-usable invariant
+///
+/// Returns either null (on allocation failure) or a non-null, exclusively owned pointer to a
+/// zero-initialized `ALPHDecoder` (with `vp8l_dec` null) allocated via `WebPSafeCalloc`
+/// (compatible with `WebPSafeFree`), properly aligned and dereferenceable for reads and writes of
+/// `size_of::<ALPHDecoder>()` bytes within a single live allocation.
 #[must_use]
 fn alph_new() -> *mut ALPHDecoder {
     WebPSafeCalloc(1, std::mem::size_of::<ALPHDecoder>()) as *mut ALPHDecoder
 }
 
 /// Clears and deallocates an alpha decoder instance.
-fn alph_delete(dec: *mut ALPHDecoder) {
+///
+/// # Safety
+///
+/// The caller must ensure that `dec` is either null (in which case this is a no-op) or:
+/// - Properly aligned for `ALPHDecoder` and dereferenceable for reads and writes of
+///   `size_of::<ALPHDecoder>()` bytes within a single live allocation.
+/// - Allocated via `WebPSafeMalloc` or `WebPSafeCalloc` (compatible with `WebPSafeFree`), not
+///   previously freed, and never accessed or freed again after this call.
+/// - Exclusively owned for the duration of this call (no other references or aliases).
+/// - Has an initialized `vp8l_dec` field that is either null or a live, exclusively owned
+///   `VP8LDecoder` satisfying `VP8LDelete`'s safety preconditions.
+unsafe fn alph_delete(dec: *mut ALPHDecoder) {
     if !dec.is_null() {
-        unsafe {
-            VP8LDelete((*dec).vp8l_dec);
-            (*dec).vp8l_dec = ptr::null_mut();
-        }
+        // SAFETY: By `# Safety`, non-null `dec` is aligned, dereferenceable for reads of
+        // `size_of::<ALPHDecoder>()` bytes, and exclusively owned with `vp8l_dec` initialized.
+        let vp8l_dec = unsafe { (*dec).vp8l_dec };
+        // SAFETY: By `# Safety`, `vp8l_dec` is either null or a live, exclusively owned
+        // `VP8LDecoder` satisfying `VP8LDelete`'s preconditions.
+        unsafe { VP8LDelete(vp8l_dec) };
+        // SAFETY: By `# Safety`, `dec` is still live, aligned, and valid for exclusive writes
+        // of `size_of::<ALPHDecoder>()` bytes before `WebPSafeFree`.
+        unsafe { (*dec).vp8l_dec = ptr::null_mut() };
     }
     WebPSafeFree(dec as *mut c_void);
 }
@@ -52,6 +75,13 @@ fn alph_delete(dec: *mut ALPHDecoder) {
 /// Returns VP8_STATUS_OK on success, the reason for the failure otherwise
 /// (data too short, invalid compression method or filter, error in the
 /// lossless header data, etc.).
+///
+/// # Safety-usable invariant
+///
+/// Preserves the `WebPSafeCalloc` allocation and ownership of `dec`. Assuming `(*dec).vp8l_dec`
+/// already satisfies the null-or-valid `VP8LDelete` invariant on entry (for example from
+/// `alph_new`), preserves that invariant across all paths (early-return and
+/// `ALPHA_NO_COMPRESSION` paths leave `(*dec).vp8l_dec` untouched).
 #[must_use]
 fn alph_init(
     dec: *mut ALPHDecoder,
@@ -95,8 +125,7 @@ fn alph_init(
     // Copy the necessary parameters from src_io to io
     // SAFETY: dec is non-null and valid for the duration of this call.
     let io = unsafe { &mut (*dec).io };
-    // SAFETY: `io` is a valid mutable reference to `(*dec).io`.
-    if unsafe { vp8_init_io(io) } == 0 {
+    if vp8_init_io(io) == 0 {
         return VP8StatusCode::Vp8StatusInvalidParam;
     }
     unsafe {
@@ -259,8 +288,28 @@ fn alph_decode(dec: *mut VP8Decoder, row: c_int, num_rows: c_int) -> c_int {
 }
 
 /// Deallocate memory associated to dec->alpha_plane decoding
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `dec` is non-null, properly aligned for `VP8Decoder`, dereferenceable for exclusive reads
+///   and writes of `size_of::<VP8Decoder>()` bytes within a single live allocation for the
+///   duration of this call, and has an initialized `alph_dec` field.
+/// - `(*dec).alph_dec` satisfies `alph_delete`'s safety preconditions: it is either null, or a
+///   non-null, properly aligned pointer dereferenceable for reads and writes of
+///   `size_of::<ALPHDecoder>()` bytes within a single live allocation from `WebPSafeMalloc` or
+///   `WebPSafeCalloc` (compatible with `WebPSafeFree`), not previously freed, exclusively owned
+///   with no other aliases, and with `vp8l_dec` initialized to either null or a live, exclusively
+///   owned `VP8LDecoder` satisfying `VP8LDelete`'s safety preconditions.
 pub unsafe fn webp_deallocate_alpha_memory(dec: *mut VP8Decoder) {
     debug_assert!(!dec.is_null());
+    // SAFETY: By `# Safety`, `dec` is non-null, aligned, and valid for exclusive reads and writes
+    // of `size_of::<VP8Decoder>()` bytes, and `(*dec).alph_dec` satisfies all `alph_delete`
+    // preconditions (either null, or aligned and dereferenceable for `size_of::<ALPHDecoder>()`
+    // bytes within a single live, unfreed, exclusively owned `WebPSafeMalloc`/`WebPSafeCalloc`
+    // allocation whose `vp8l_dec` is null or a live, exclusively owned `VP8LDecoder` valid for
+    // `VP8LDelete`). Clearing `(*dec).alph_dec` to null immediately after `alph_delete` preserves
+    // the invariant and prevents subsequent double-free or use-after-free.
     unsafe {
         (*dec).alpha_plane = ptr::null_mut();
         alph_delete((*dec).alph_dec);
@@ -271,6 +320,23 @@ pub unsafe fn webp_deallocate_alpha_memory(dec: *mut VP8Decoder) {
 //------------------------------------------------------------------------------
 // Main entry point.
 
+/// Decompresses alpha rows `[row, row + num_rows)` and returns a pointer to row `row` in
+/// `(*dec).alpha_plane`, or null on error or invalid range.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `dec` is non-null, properly aligned for `VP8Decoder`, and dereferenceable for exclusive
+///   reads and writes of `size_of::<VP8Decoder>()` bytes within a single live allocation for the
+///   duration of this call, with its alpha fields initialized.
+/// - `io` is non-null, properly aligned for `VP8Io`, and valid for reads of `size_of::<VP8Io>()`
+///   bytes for the duration of this call.
+/// - If `(*dec).is_alpha_decoded` is false, `(*dec).alph_dec` is either null (on the initial
+///   call) or a non-null `ALPHDecoder` carried over from an earlier call that satisfies all
+///   `alph_delete` preconditions (aligned, dereferenceable for `size_of::<ALPHDecoder>()` bytes
+///   within a single live, unfreed, exclusively owned `WebPSafeCalloc` allocation, with
+///   `vp8l_dec` either null or a live, exclusively owned `VP8LDecoder` valid for `VP8LDelete`),
+///   and `(*dec).alpha_data` / `(*dec).alpha_plane` are valid for the configured dimensions.
 #[must_use]
 pub unsafe fn vp8_decompress_alpha_rows(
     dec: *mut VP8Decoder,
@@ -341,6 +407,19 @@ pub unsafe fn vp8_decompress_alpha_rows(
 
         // finished?
         if unsafe { (*dec).is_alpha_decoded } {
+            // SAFETY:
+            // - By `# Safety`, `dec` is non-null, aligned, and valid for exclusive reads and
+            //   writes of `size_of::<VP8Decoder>()` bytes.
+            // - `(*dec).alph_dec` is either freshly allocated by `alph_new` and initialized by
+            //   `alph_init` in this call (see their `# Safety-usable invariant`s) or carried over
+            //   from an earlier call per `# Safety`, and remains live after `alph_decode`
+            //   succeeds.
+            // - In both paths, `(*dec).alph_dec` satisfies all `alph_delete` preconditions
+            //   (aligned, dereferenceable for `size_of::<ALPHDecoder>()` bytes within a single
+            //   live, unfreed, exclusively owned `WebPSafeCalloc` allocation, with `vp8l_dec`
+            //   null or a live, exclusively owned `VP8LDecoder` valid for `VP8LDelete`).
+            // - Clearing `(*dec).alph_dec` to null immediately after `alph_delete` prevents
+            //   double-free or use-after-free.
             unsafe {
                 alph_delete((*dec).alph_dec);
                 (*dec).alph_dec = ptr::null_mut();

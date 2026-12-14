@@ -1299,7 +1299,7 @@ fn pick_best_intra_4(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) -> c_int {
                 }
 
                 // finish computing score
-                rd_tmp.r += vp8_get_cost_luma4(it, &tmp_levels[0]) as i64;
+                rd_tmp.r += vp8_get_cost_luma4(it, tmp_levels.as_ptr()) as i64;
                 set_rd_score(lambda, &mut rd_tmp);
 
                 if best_mode < 0 || rd_tmp.score < rd_i4.score {

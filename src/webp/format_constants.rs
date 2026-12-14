@@ -82,9 +82,10 @@ pub const NUM_TRANSFORM_BITS: c_int = 3;
 pub const TRANSFORM_PRESENT: u32 = 1;
 /// Maximum number of allowed transform in a bitstream.
 pub const NUM_TRANSFORMS: c_int = 4;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub enum VP8LImageTransformType {
+    #[default]
     PredictorTransform = 0,
     CrossColorTransform = 1,
     SubtractGreenTransform = 2,

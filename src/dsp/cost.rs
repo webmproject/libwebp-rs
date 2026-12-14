@@ -5,13 +5,21 @@
 // https://developers.google.com/open-source/licenses/bsd
 // -----------------------------------------------------------------------------
 
+#![deny(unsafe_code)]
+
+use crate::dec::{NUM_BANDS, NUM_CTX};
 use crate::dsp::{
     get_vp8_cpu_info, CPUFeature, VP8EncDspCostInitNEON, VP8EncDspCostInitSSE2,
     VP8GetResidualCostFunc, VP8SetResidualCoeffsFunc, WEBP_USE_NEON, WEBP_USE_SSE2,
 };
-use crate::enc::{vp8_bit_cost, vp8_level_cost, VP8Residual, MAX_LEVEL};
+use crate::enc::{ProbaArray, VP8Residual, MAX_LEVEL, MAX_VARIABLE_LEVEL};
 use crate::webp_dsp_init_func;
 use libc::c_int;
+use std::mem::{align_of, size_of, transmute};
+use std::ptr;
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 //------------------------------------------------------------------------------
 // Boolean-cost cost table
@@ -173,6 +181,7 @@ pub const VP8_LEVEL_FIXED_COSTS: [u16; MAX_LEVEL + 1] = [
 //------------------------------------------------------------------------------
 // Tables for level coding
 
+/// Band mapping for the 16 zigzag coefficient positions (plus sentinel).
 pub const VP8_ENC_BANDS: [u8; 16 + 1] = [
     0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0, // sentinel
 ];
@@ -180,91 +189,727 @@ pub const VP8_ENC_BANDS: [u8; 16 + 1] = [
 //------------------------------------------------------------------------------
 // Mode costs
 
-unsafe fn get_residual_cost_rust(ctx0: c_int, res: *const VP8Residual) -> c_int {
-    unsafe {
-        let mut n = (*res).first;
-        // should be prob[VP8_ENC_BANDS[n]], but it's equivalent for n=0 or 1
-        let p0 = (*(*res).prob.offset(n as isize))[ctx0 as usize][0];
-        let costs = (*res).costs;
-        let mut t = (*costs.offset(n as isize))[ctx0 as usize];
-        // bit_cost(1, p0) is already incorporated in t[] tables, but only if ctx != 0
-        // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
-        // be missing during the loop.
-        let mut cost = if ctx0 == 0 { vp8_bit_cost(1, p0) } else { 0 };
-
-        if (*res).last < 0 {
-            return vp8_bit_cost(0, p0);
-        }
-        while n < (*res).last {
-            let v = (*(*res).coeffs.offset(n as isize)).abs();
-            let ctx = if v >= 2 { 2 } else { v };
-            cost += vp8_level_cost(t, v as c_int);
-            t = (*costs.offset(n as isize + 1))[ctx as usize];
-            n += 1;
-        }
-        // Last coefficient is always non-zero
-        {
-            let v = (*(*res).coeffs.offset(n as isize)).abs();
-            debug_assert!(v != 0);
-            cost += vp8_level_cost(t, v as c_int);
-            if n < 15 {
-                let b = VP8_ENC_BANDS[(n + 1) as usize];
-                let ctx = if v == 1 { 1 } else { 2 };
-                let last_p0 = (*(*res).prob.add(b as usize))[ctx][0];
-                cost += vp8_bit_cost(0, last_p0);
-            }
-        }
-        cost
-    }
+#[inline(always)]
+fn bit_cost_safe(bit: c_int, proba: u8) -> c_int {
+    let p = if bit == 0 { proba } else { !proba };
+    VP8_ENTROPY_COST[usize::from(p)] as c_int
 }
 
-unsafe fn set_residual_coeffs_rust(
+#[inline(always)]
+fn level_cost_precomputed_safe(
+    table: &[u16; MAX_VARIABLE_LEVEL + 1],
+    level: usize,
+    flevel: usize,
+) -> c_int {
+    let fixed_cost = VP8_LEVEL_FIXED_COSTS[flevel.min(MAX_LEVEL)] as c_int;
+    let variable_cost = table[level] as c_int;
+    fixed_cost + variable_cost
+}
+
+#[inline(always)]
+fn level_cost_safe(table: &[u16; MAX_VARIABLE_LEVEL + 1], level: usize) -> c_int {
+    level_cost_precomputed_safe(table, level.min(MAX_VARIABLE_LEVEL), level)
+}
+
+pub(super) struct ResidualLevels {
+    pub ctxs: [u8; 16],
+    pub levels: [u8; 16],
+    pub abs_levels: [u16; 16],
+}
+
+#[inline(always)]
+fn get_residual_cost_precomputed_safe<'a>(
+    ctx0: usize,
+    first: usize,
+    last: usize,
+    p0: u8,
+    prob: &[ProbaArray; NUM_BANDS as usize],
+    precomputed: &ResidualLevels,
+    mut get_table: impl FnMut(usize, usize) -> &'a [u16; MAX_VARIABLE_LEVEL + 1],
+) -> c_int {
+    let mut t = get_table(first, ctx0);
+    // bit_cost(1, p0) is already incorporated in t[] tables, but only if ctx != 0
+    // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
+    // be missing during the loop.
+    let mut cost = if ctx0 == 0 { bit_cost_safe(1, p0) } else { 0 };
+    for n in first..last {
+        let ctx = usize::from(precomputed.ctxs[n]);
+        let level = usize::from(precomputed.levels[n]);
+        let flevel = usize::from(precomputed.abs_levels[n]);
+        cost += level_cost_precomputed_safe(t, level, flevel);
+        t = get_table(n + 1, ctx);
+    }
+    // Last coefficient is always non-zero
+    let level = usize::from(precomputed.levels[last]);
+    let flevel = usize::from(precomputed.abs_levels[last]);
+    debug_assert!(flevel != 0);
+    cost += level_cost_precomputed_safe(t, level, flevel);
+    if last < 15 {
+        let b = usize::from(VP8_ENC_BANDS[last + 1]);
+        let ctx = usize::from(precomputed.ctxs[last]);
+        let last_p0 = prob[b][ctx][0];
+        cost += bit_cost_safe(0, last_p0);
+    }
+    cost
+}
+
+#[inline(always)]
+fn get_residual_cost_safe<'a>(
+    ctx0: usize,
+    first: usize,
+    last: c_int,
+    prob: &[ProbaArray; NUM_BANDS as usize],
+    coeffs: Option<&[i16; 16]>,
+    mut get_table: impl FnMut(usize, usize) -> Option<&'a [u16; MAX_VARIABLE_LEVEL + 1]>,
+) -> c_int {
+    if ctx0 >= NUM_CTX as usize || first >= 16 {
+        return 0;
+    }
+    // `VP8_ENC_BANDS[n] == n` for `n = 0` or `1`, and stays within `0..NUM_BANDS` for `n < 16`.
+    let band0 = usize::from(VP8_ENC_BANDS[first]);
+    let p0 = prob[band0][ctx0][0];
+    if last < 0 {
+        return bit_cost_safe(0, p0);
+    }
+    let Ok(last_usize) = usize::try_from(last) else {
+        return 0;
+    };
+    if last_usize >= 16 || last_usize < first {
+        return 0;
+    }
+    let Some(coeffs) = coeffs else {
+        return 0;
+    };
+    let Some(mut t) = get_table(first, ctx0) else {
+        return 0;
+    };
+    // bit_cost(1, p0) is already incorporated in t[] tables, but only if ctx != 0
+    // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
+    // be missing during the loop.
+    let mut cost = if ctx0 == 0 { bit_cost_safe(1, p0) } else { 0 };
+    for (offset, &coeff) in coeffs[first..last_usize].iter().enumerate() {
+        let v = usize::from(coeff.unsigned_abs());
+        let ctx = v.min(2);
+        cost += level_cost_safe(t, v);
+        let Some(next_t) = get_table(first + offset + 1, ctx) else {
+            return 0;
+        };
+        t = next_t;
+    }
+    // Last coefficient is always non-zero
+    let v = usize::from(coeffs[last_usize].unsigned_abs());
+    debug_assert!(v != 0);
+    cost += level_cost_safe(t, v);
+    if last_usize < 15 {
+        let b = usize::from(VP8_ENC_BANDS[last_usize + 1]);
+        let ctx = if v == 1 { 1 } else { 2 };
+        let last_p0 = prob[b][ctx][0];
+        cost += bit_cost_safe(0, last_p0);
+    }
+    cost
+}
+
+#[inline(always)]
+fn find_last_nonzero_safe(coeffs: &[i16; 16]) -> c_int {
+    coeffs.iter().rposition(|&c| c != 0).map_or(-1, |idx| idx as c_int)
+}
+
+/// Extracts the level-cost lookup table for `(pos, ctx)` from `costs`.
+///
+/// # Safety
+///
+/// `pos < 16` and `ctx < NUM_CTX as usize` must hold, and `costs[pos][ctx]` must be non-null,
+/// `u16`-aligned, and point to `MAX_VARIABLE_LEVEL + 1` (`68`) consecutive initialized `u16`
+/// values within a single live allocation, valid for reads of
+/// `(MAX_VARIABLE_LEVEL + 1) * size_of::<u16>()` bytes, and not mutated through any alias for the
+/// entire returned lifetime `'a`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn table_from_costs_slice<'a>(
+    costs: &'a [[*mut u16; NUM_CTX as usize]; 16],
+    pos: usize,
+    ctx: usize,
+) -> &'a [u16; MAX_VARIABLE_LEVEL + 1] {
+    debug_assert!(pos < 16 && ctx < NUM_CTX as usize);
+    let ptr = costs[pos][ctx];
+    debug_assert!(!ptr.is_null() && ptr.is_aligned());
+    // SAFETY: `# Safety` guarantees `ptr` is non-null, `u16`-aligned, and points to `68`
+    // (`MAX_VARIABLE_LEVEL + 1`) consecutive initialized `u16` elements in one live allocation
+    // unmutated for `'a` (`68 * size_of::<u16>() == 136 <= isize::MAX`).
+    unsafe { &*ptr.cast::<[u16; MAX_VARIABLE_LEVEL + 1]>() }
+}
+
+/// Validates `ctx0` and `res` pointers/bounds and invokes `eval` when `res.last >= 0`.
+///
+/// # Safety
+///
+/// When `res` is non-null, the caller must ensure:
+/// - `res` is aligned, points to a live initialized `VP8Residual`, and is unmutated during this call.
+/// - When `res.prob` is non-null, it is aligned and points to `NUM_BANDS` (`8`) initialized
+///   `ProbaArray`s in one live unmutated allocation.
+/// - When `res.last >= 0` and `res.coeffs` / `res.costs` are non-null: `res.coeffs` is aligned and
+///   points to `16` initialized `i16`s in one live unmutated allocation, and `res.costs` is aligned
+///   and points to `16` initialized rows in one live unmutated allocation whose `costs[pos][ctx]`
+///   pointers are non-null, aligned, and point to `MAX_VARIABLE_LEVEL + 1` (`68`) initialized `u16`s
+///   in live unmutated allocations for the duration of this call.
+///
+/// If these preconditions hold, `eval` is invoked only during this call with a `costs` array
+/// whose entries satisfy [`table_from_costs_slice`]'s `# Safety` contract for the duration of `eval`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn get_residual_cost_validated(
+    ctx0: c_int,
+    res: *const VP8Residual,
+    eval: impl FnOnce(
+        usize,
+        usize,
+        usize,
+        u8,
+        &[ProbaArray; NUM_BANDS as usize],
+        &[i16; 16],
+        &[[*mut u16; NUM_CTX as usize]; 16],
+    ) -> c_int,
+) -> c_int {
+    if res.is_null() {
+        return 0;
+    }
+    debug_assert!(res.is_aligned());
+    let Ok(ctx0_usize) = usize::try_from(ctx0) else {
+        return 0;
+    };
+    if ctx0_usize >= NUM_CTX as usize {
+        return 0;
+    }
+    // SAFETY: `res` is non-null above, and `# Safety` guarantees it is aligned and points to a
+    // live, initialized, unmutated `VP8Residual` for this call.
+    let res_ref = unsafe { &*res };
+    let Ok(first_usize) = usize::try_from(res_ref.first) else {
+        return 0;
+    };
+    if first_usize >= 16 || res_ref.prob.is_null() {
+        return 0;
+    }
+    debug_assert!(res_ref.prob.is_aligned());
+    // SAFETY: `res_ref.prob` is non-null above, `NUM_BANDS * size_of::<ProbaArray>()
+    // <= isize::MAX`, and `# Safety` guarantees alignment and `NUM_BANDS` initialized elements.
+    let prob = unsafe { &*res_ref.prob.cast::<[ProbaArray; NUM_BANDS as usize]>() };
+    let band0 = if first_usize <= 1 { first_usize } else { usize::from(VP8_ENC_BANDS[first_usize]) };
+    let p0 = prob[band0][ctx0_usize][0];
+    if res_ref.last < 0 {
+        return bit_cost_safe(0, p0);
+    }
+    let Ok(last_usize) = usize::try_from(res_ref.last) else {
+        return 0;
+    };
+    if last_usize >= 16
+        || last_usize < first_usize
+        || res_ref.coeffs.is_null()
+        || res_ref.costs.is_null()
+    {
+        return 0;
+    }
+    debug_assert!(res_ref.coeffs.is_aligned() && res_ref.costs.is_aligned());
+    // SAFETY: `res_ref.coeffs` is non-null and aligned above, `16 * size_of::<i16>() <=
+    // isize::MAX`, and `# Safety` guarantees `16` initialized unmutated `i16` elements.
+    let coeffs = unsafe { &*res_ref.coeffs.cast::<[i16; 16]>() };
+    // SAFETY: `res_ref.costs` is non-null and aligned above, `16 * size_of::<[*mut u16; 3]>() <=
+    // isize::MAX`, and `# Safety` guarantees `16` initialized unmutated rows.
+    let costs = unsafe { &*res_ref.costs.cast::<[[*mut u16; NUM_CTX as usize]; 16]>() };
+    eval(ctx0_usize, first_usize, last_usize, p0, prob, coeffs, costs)
+}
+
+/// Validates `ctx0` and `res` pointers/bounds and computes residual bit cost using `precompute`.
+///
+/// # Safety
+///
+/// Same preconditions as [`get_residual_cost_rust`].
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(super) unsafe fn get_residual_cost_with_simd(
+    ctx0: c_int,
+    res: *const VP8Residual,
+    precompute: impl FnOnce(&[i16; 16]) -> ResidualLevels,
+) -> c_int {
+    let eval = |ctx0_u,
+                first_u,
+                last_u,
+                p0,
+                prob: &[ProbaArray; NUM_BANDS as usize],
+                coeffs: &[i16; 16],
+                costs: &[[*mut u16; NUM_CTX as usize]; 16]| {
+        let precomputed = precompute(coeffs);
+        get_residual_cost_precomputed_safe(
+            ctx0_u,
+            first_u,
+            last_u,
+            p0,
+            prob,
+            &precomputed,
+            |pos, ctx| {
+                // SAFETY: `get_residual_cost_validated`'s `# Safety` postcondition guarantees that
+                // `costs` entries satisfy `table_from_costs_slice`'s `# Safety` contract for the
+                // duration of `eval` (covering the returned borrow).
+                unsafe { table_from_costs_slice(costs, pos, ctx) }
+            },
+        )
+    };
+    // SAFETY: Caller upholds all `# Safety` preconditions of `get_residual_cost_validated`.
+    unsafe { get_residual_cost_validated(ctx0, res, eval) }
+}
+
+/// Computes the bit cost of coding the residual coefficients in `res` starting from context `ctx0`.
+///
+/// # Safety
+///
+/// When `res` is non-null, the caller must ensure:
+/// - `res` is aligned, points to a live initialized `VP8Residual`, and is unmutated during this call.
+/// - When `res.prob` is non-null, it is aligned and points to `NUM_BANDS` (`8`) initialized
+///   `ProbaArray`s in one live unmutated allocation.
+/// - When `res.last >= 0` and `res.coeffs` / `res.costs` are non-null: `res.coeffs` is aligned and
+///   points to `16` initialized `i16`s in one live unmutated allocation, and `res.costs` is aligned
+///   and points to `16` initialized rows in one live unmutated allocation whose `costs[pos][ctx]`
+///   pointers are non-null, aligned, and point to `MAX_VARIABLE_LEVEL + 1` (`68`) initialized `u16`s
+///   in live unmutated allocations for the duration of this call.
+#[allow(unsafe_code)]
+pub(super) unsafe fn get_residual_cost_rust(ctx0: c_int, res: *const VP8Residual) -> c_int {
+    let eval = |ctx0_u,
+                first_u,
+                last_u,
+                _p0,
+                prob: &[ProbaArray; NUM_BANDS as usize],
+                coeffs: &[i16; 16],
+                costs: &[[*mut u16; NUM_CTX as usize]; 16]| {
+        get_residual_cost_safe(ctx0_u, first_u, last_u as c_int, prob, Some(coeffs), |pos, ctx| {
+            // SAFETY: `get_residual_cost_validated`'s `# Safety` postcondition guarantees that
+            // `costs` entries satisfy `table_from_costs_slice`'s `# Safety` contract for the
+            // duration of `eval` (covering the returned borrow).
+            Some(unsafe { table_from_costs_slice(costs, pos, ctx) })
+        })
+    };
+    // SAFETY: Caller upholds all `# Safety` preconditions of `get_residual_cost_validated`.
+    unsafe { get_residual_cost_validated(ctx0, res, eval) }
+}
+
+/// Validates `coeffs` and `res`, runs `find_last` on `coeffs[0..16]`, and updates `res`.
+///
+/// # Safety
+///
+/// Same preconditions as [`set_residual_coeffs_rust`].
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(super) unsafe fn set_residual_coeffs_with(
+    coeffs: *const i16,    // WEBP_RESTRICT
+    res: *mut VP8Residual, // WEBP_RESTRICT
+    find_last: impl FnOnce(&[i16; 16]) -> c_int,
+) {
+    if coeffs.is_null() || res.is_null() {
+        return;
+    }
+    debug_assert!(coeffs.is_aligned() && res.is_aligned());
+    // SAFETY: `coeffs` is non-null and aligned above, `16 * size_of::<i16>() <= isize::MAX`, and
+    // `# Safety` guarantees `16` initialized unmutated `i16` elements disjoint from `res`.
+    let coeffs_arr = unsafe { &*coeffs.cast::<[i16; 16]>() };
+    // SAFETY: `res` is non-null and aligned above, and `# Safety` guarantees an exclusive
+    // initialized `VP8Residual` disjoint from `coeffs`.
+    let res_ref = unsafe { &mut *res };
+    debug_assert!(res_ref.first == 0 || coeffs_arr[0] == 0);
+    res_ref.last = find_last(coeffs_arr);
+    res_ref.coeffs = coeffs;
+}
+
+/// Finds the last non-zero coefficient in `coeffs[0..16]` and updates `res.last` and `res.coeffs`.
+///
+/// # Safety
+///
+/// When `coeffs` and `res` are non-null, the caller must ensure `coeffs` is aligned and valid for
+/// reads of `16` initialized `i16`s in one unmutated allocation, and `res` is aligned, valid for
+/// reads/writes of an initialized `VP8Residual`, and exclusive/disjoint from `coeffs`.
+#[allow(unsafe_code)]
+pub(super) unsafe fn set_residual_coeffs_rust(
     coeffs: *const i16,    // WEBP_RESTRICT
     res: *mut VP8Residual, // WEBP_RESTRICT
 ) {
-    unsafe {
-        (*res).last = -1;
-        debug_assert!((*res).first == 0 || *coeffs == 0);
-        for n in (0..=15).rev() {
-            if *coeffs.add(n) != 0 {
-                (*res).last = n as c_int;
-                break;
-            }
-        }
-        (*res).coeffs = coeffs;
-    }
+    // SAFETY: Caller upholds all `# Safety` preconditions of `set_residual_coeffs_with`.
+    unsafe { set_residual_coeffs_with(coeffs, res, find_last_nonzero_safe) };
 }
 
 //------------------------------------------------------------------------------
 // init function
 
-pub static mut VP8GetResidualCost: VP8GetResidualCostFunc = None;
-pub static mut VP8SetResidualCoeffs: VP8SetResidualCoeffsFunc = None;
+static VP8_GET_RESIDUAL_COST: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+static VP8_SET_RESIDUAL_COEFFS: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 
-/// must be called before anything using the above
-pub unsafe fn VP8EncDspCostInit() {
+const _: () = {
+    assert!(size_of::<VP8GetResidualCostFunc>() == size_of::<AtomicPtr<()>>());
+    assert!(align_of::<VP8GetResidualCostFunc>() == align_of::<AtomicPtr<()>>());
+    assert!(size_of::<VP8SetResidualCoeffsFunc>() == size_of::<AtomicPtr<()>>());
+    assert!(align_of::<VP8SetResidualCoeffsFunc>() == align_of::<AtomicPtr<()>>());
+};
+
+/// Atomically loads the current `VP8GetResidualCost` dispatch pointer.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub fn get_vp8_residual_cost() -> VP8GetResidualCostFunc {
+    let ptr = VP8_GET_RESIDUAL_COST.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `ptr` is non-null, and `VP8_GET_RESIDUAL_COST` starts null and is only written
+        // via `replace_vp8_residual_cost`, whose `# Safety` contract guarantees valid function ptrs.
+        Some(unsafe { transmute::<*mut (), unsafe fn(c_int, *const VP8Residual) -> c_int>(ptr) })
+    }
+}
+
+/// Atomically replaces `VP8GetResidualCost` and returns the previous value.
+///
+/// This bypasses `VP8EncDspCostInit`'s `LAST_CPU_INFO_USED` memoization cache; clearing to `None`
+/// without changing `VP8GetCPUInfo` will not be re-populated by `VP8EncDspCostInit()`, and
+/// callers that expect initialization will panic at `.expect(...)` while `None` is stored.
+///
+/// # Safety
+///
+/// Any `Some(f)` must be valid to call on the host CPU under [`VP8GetResidualCostFunc`].
+#[allow(unsafe_code)]
+#[inline(always)]
+pub unsafe fn replace_vp8_residual_cost(func: VP8GetResidualCostFunc) -> VP8GetResidualCostFunc {
+    let new_ptr = match func {
+        Some(f) => f as *mut (),
+        None => ptr::null_mut(),
+    };
+    let prev_ptr = VP8_GET_RESIDUAL_COST.swap(new_ptr, Ordering::AcqRel);
+    if prev_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `prev_ptr` is non-null and came from `VP8_GET_RESIDUAL_COST`, which only holds
+        // null or valid function pointers passed to this function.
+        Some(unsafe {
+            transmute::<*mut (), unsafe fn(c_int, *const VP8Residual) -> c_int>(prev_ptr)
+        })
+    }
+}
+
+/// Atomically loads the current `VP8SetResidualCoeffs` dispatch pointer.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub fn get_vp8_set_residual_coeffs() -> VP8SetResidualCoeffsFunc {
+    let ptr = VP8_SET_RESIDUAL_COEFFS.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `ptr` is non-null, and `VP8_SET_RESIDUAL_COEFFS` starts null and is only written
+        // via `replace_vp8_set_residual_coeffs`, whose `# Safety` contract guarantees valid ptrs.
+        Some(unsafe { transmute::<*mut (), unsafe fn(*const i16, *mut VP8Residual)>(ptr) })
+    }
+}
+
+/// Atomically replaces `VP8SetResidualCoeffs` and returns the previous value.
+///
+/// This bypasses `VP8EncDspCostInit`'s `LAST_CPU_INFO_USED` memoization cache; clearing to `None`
+/// without changing `VP8GetCPUInfo` will not be re-populated by `VP8EncDspCostInit()`, and
+/// callers that expect initialization will panic at `.expect(...)` while `None` is stored.
+///
+/// # Safety
+///
+/// Any `Some(f)` must be valid to call on the host CPU under [`VP8SetResidualCoeffsFunc`].
+#[allow(unsafe_code)]
+#[inline(always)]
+pub unsafe fn replace_vp8_set_residual_coeffs(
+    func: VP8SetResidualCoeffsFunc,
+) -> VP8SetResidualCoeffsFunc {
+    let new_ptr = match func {
+        Some(f) => f as *mut (),
+        None => ptr::null_mut(),
+    };
+    let prev_ptr = VP8_SET_RESIDUAL_COEFFS.swap(new_ptr, Ordering::AcqRel);
+    if prev_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `prev_ptr` is non-null and came from `VP8_SET_RESIDUAL_COEFFS`, which only holds
+        // null or valid function pointers passed to this function.
+        Some(unsafe { transmute::<*mut (), unsafe fn(*const i16, *mut VP8Residual)>(prev_ptr) })
+    }
+}
+
+/// Initializes the global cost DSP function pointers (`get_vp8_residual_cost` and
+/// `get_vp8_set_residual_coeffs`) for the active CPU features; must be called before using them.
+pub fn VP8EncDspCostInit() {
     vp8_enc_dsp_cost_init();
 }
 
-webp_dsp_init_func!(vp8_enc_dsp_cost_init, {
+#[allow(unsafe_code)]
+fn init_cost_dsp_ptrs() {
+    // SAFETY: `get_residual_cost_rust` is valid on all host CPUs and upholds `VP8GetResidualCostFunc`.
     unsafe {
-        VP8GetResidualCost = Some(get_residual_cost_rust);
-        VP8SetResidualCoeffs = Some(set_residual_coeffs_rust);
+        replace_vp8_residual_cost(Some(get_residual_cost_rust));
+    }
+    // SAFETY: `set_residual_coeffs_rust` is valid on all host CPUs and upholds `VP8SetResidualCoeffsFunc`.
+    unsafe {
+        replace_vp8_set_residual_coeffs(Some(set_residual_coeffs_rust));
+    }
 
-        // If defined, use CPUInfo() to overwrite some pointers with faster versions.
-        if let Some(get_cpu_info) = get_vp8_cpu_info() {
-            if WEBP_USE_SSE2 {
-                if get_cpu_info(CPUFeature::Sse2) != 0 {
-                    VP8EncDspCostInitSSE2();
-                }
+    // If defined, use CPUInfo() to overwrite some pointers with faster versions.
+    if let Some(get_cpu_info) = get_vp8_cpu_info() {
+        if WEBP_USE_SSE2 && get_cpu_info(CPUFeature::Sse2) != 0 {
+            // SAFETY: `WEBP_USE_SSE2` and `get_cpu_info(CPUFeature::Sse2) != 0` confirm host
+            // SSE2 support, and `VP8EncDspCostInitSSE2` updates atomic dispatch slots.
+            unsafe {
+                VP8EncDspCostInitSSE2();
             }
-            if WEBP_USE_NEON {
-                if get_cpu_info(CPUFeature::Neon) != 0 {
-                    VP8EncDspCostInitNEON();
-                }
+        }
+        if WEBP_USE_NEON && get_cpu_info(CPUFeature::Neon) != 0 {
+            // SAFETY: `WEBP_USE_NEON` and `get_cpu_info(CPUFeature::Neon) != 0` confirm host
+            // NEON support, and `VP8EncDspCostInitNEON` updates atomic dispatch slots.
+            unsafe {
+                VP8EncDspCostInitNEON();
             }
         }
     }
+}
+
+webp_dsp_init_func!(vp8_enc_dsp_cost_init, {
+    init_cost_dsp_ptrs();
 });
+
+#[cfg(test)]
+pub(crate) static COST_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use std::array;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+
+    #[allow(unsafe_code)]
+    #[gtest]
+    fn set_residual_coeffs_rust_tracks_last_nonzero() {
+        let mut res = VP8Residual::default();
+        let zeros = [0i16; 16];
+        // SAFETY: `zeros` has 16 `i16`s and `res` is an exclusive `VP8Residual`.
+        unsafe { set_residual_coeffs_rust(zeros.as_ptr(), &mut res) };
+        expect_eq!(res.last, -1);
+
+        let mut coeffs = [0i16; 16];
+        coeffs[0] = 3;
+        // SAFETY: `coeffs` has 16 `i16`s and `res` is an exclusive `VP8Residual`.
+        unsafe { set_residual_coeffs_rust(coeffs.as_ptr(), &mut res) };
+        expect_eq!(res.last, 0);
+
+        res.first = 1;
+        coeffs[0] = 0;
+        coeffs[5] = 10;
+        coeffs[14] = -1;
+        // SAFETY: `coeffs` has 16 `i16`s and `res` is an exclusive `VP8Residual`.
+        unsafe { set_residual_coeffs_rust(coeffs.as_ptr(), &mut res) };
+        expect_eq!(res.last, 14);
+
+        coeffs[15] = i16::MIN;
+        // SAFETY: `coeffs` has 16 `i16`s and `res` is an exclusive `VP8Residual`.
+        unsafe { set_residual_coeffs_rust(coeffs.as_ptr(), &mut res) };
+        expect_eq!(res.last, 15);
+    }
+
+    #[gtest]
+    fn get_residual_cost_safe_handles_empty_simple_and_last_band() {
+        let mut prob: [ProbaArray; NUM_BANDS as usize] = [[[0; 11]; 3]; NUM_BANDS as usize];
+        prob[0][0][0] = 128;
+        let cost_empty = get_residual_cost_safe(0, 0, -1, &prob, None, |_, _| None);
+        expect_eq!(cost_empty, bit_cost_safe(0, 128));
+
+        prob[0][0][0] = 100;
+        let band2 = usize::from(VP8_ENC_BANDS[2]);
+        prob[band2][1][0] = 50;
+        let table: [u16; MAX_VARIABLE_LEVEL + 1] = array::from_fn(|i| i as u16);
+        let coeffs: [i16; 16] = [1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cost_simple =
+            get_residual_cost_safe(0, 0, 1, &prob, Some(&coeffs), |_, _| Some(&table));
+        let expected = bit_cost_safe(1, 100)
+            + 2 * (VP8_LEVEL_FIXED_COSTS[1] as c_int + 1)
+            + bit_cost_safe(0, 50);
+        expect_eq!(cost_simple, expected);
+
+        // `last == 15` omits the trailing EOB bit cost and skips `bit_cost(1, p0)` when `ctx0 != 0`.
+        let mut coeffs_15 = [0i16; 16];
+        coeffs_15[1] = 2;
+        coeffs_15[15] = -3;
+        let cost_last_15 =
+            get_residual_cost_safe(1, 1, 15, &prob, Some(&coeffs_15), |_, _| Some(&table));
+        let expected_15 = (VP8_LEVEL_FIXED_COSTS[2] as c_int + 2)
+            + 13 * (VP8_LEVEL_FIXED_COSTS[0] as c_int)
+            + (VP8_LEVEL_FIXED_COSTS[3] as c_int + 3);
+        expect_eq!(cost_last_15, expected_15);
+    }
+
+    #[gtest]
+    fn get_residual_cost_safe_handles_i16_min_and_invalid_bounds_without_overflow() {
+        let mut prob: [ProbaArray; NUM_BANDS as usize] = [[[0; 11]; 3]; NUM_BANDS as usize];
+        prob[0][0][0] = 90;
+        prob[usize::from(VP8_ENC_BANDS[2])][2][0] = 40;
+        let mut seen_ctxs = Vec::new();
+        let table: [u16; MAX_VARIABLE_LEVEL + 1] = array::from_fn(|i| (i * 2) as u16);
+        let coeffs: [i16; 16] = [i16::MIN, i16::MAX, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cost = get_residual_cost_safe(0, 0, 1, &prob, Some(&coeffs), |pos, ctx| {
+            seen_ctxs.push((pos, ctx));
+            Some(&table)
+        });
+        expect_eq!(seen_ctxs, vec![(0, 0), (1, 2)]);
+        let expected = bit_cost_safe(1, 90)
+            + 2 * (VP8_LEVEL_FIXED_COSTS[MAX_LEVEL] as c_int + table[MAX_VARIABLE_LEVEL] as c_int)
+            + bit_cost_safe(0, 40);
+        expect_eq!(cost, expected);
+
+        expect_eq!(get_residual_cost_safe(3, 0, 0, &prob, Some(&coeffs), |_, _| Some(&table)), 0);
+        expect_eq!(get_residual_cost_safe(0, 16, 0, &prob, Some(&coeffs), |_, _| Some(&table)), 0);
+        expect_eq!(get_residual_cost_safe(0, 0, 16, &prob, Some(&coeffs), |_, _| Some(&table)), 0);
+        expect_eq!(get_residual_cost_safe(0, 2, 1, &prob, Some(&coeffs), |_, _| Some(&table)), 0);
+    }
+
+    #[allow(unsafe_code)]
+    #[gtest]
+    fn get_residual_cost_and_set_coeffs_rust_boundary_guards() {
+        let mut prob: [ProbaArray; NUM_BANDS as usize] = [[[0; 11]; 3]; NUM_BANDS as usize];
+        prob[0][0][0] = 128;
+        let coeffs: [i16; 16] = [i16::MIN, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut table: [u16; MAX_VARIABLE_LEVEL + 1] = [5; MAX_VARIABLE_LEVEL + 1];
+        let mut costs: [[*mut u16; NUM_CTX as usize]; 16] =
+            [[table.as_mut_ptr(); NUM_CTX as usize]; 16];
+
+        // SAFETY: Null pointer guard paths return early without dereferencing.
+        expect_eq!(unsafe { get_residual_cost_rust(0, ptr::null()) }, 0);
+        let null_prob_res = VP8Residual { last: -1, ..VP8Residual::default() };
+        // SAFETY: `null_prob_res` is initialized and returns early on null `prob`.
+        expect_eq!(unsafe { get_residual_cost_rust(0, &null_prob_res) }, 0);
+
+        let empty_res = VP8Residual { last: -1, prob: prob.as_mut_ptr(), ..VP8Residual::default() };
+        // SAFETY: `empty_res` has `last = -1` and valid `prob` of length `NUM_BANDS`.
+        expect_eq!(unsafe { get_residual_cost_rust(0, &empty_res) }, bit_cost_safe(0, 128));
+
+        let null_coeffs_res = VP8Residual {
+            last: 0,
+            prob: prob.as_mut_ptr(),
+            costs: costs.as_mut_ptr(),
+            ..VP8Residual::default()
+        };
+        // SAFETY: `null_coeffs_res` is initialized and returns early on null `coeffs`.
+        expect_eq!(unsafe { get_residual_cost_rust(0, &null_coeffs_res) }, 0);
+
+        let mut res = VP8Residual::default();
+        // SAFETY: Null `coeffs` returns early without dereferencing.
+        unsafe { set_residual_coeffs_rust(ptr::null(), &mut res) };
+        // SAFETY: Null `res` returns early without dereferencing.
+        unsafe { set_residual_coeffs_rust(coeffs.as_ptr(), ptr::null_mut()) };
+        // SAFETY: `coeffs` has 16 `i16`s and `res` is an exclusive `VP8Residual`.
+        unsafe { set_residual_coeffs_rust(coeffs.as_ptr(), &mut res) };
+        expect_eq!(res.last, 0);
+        expect_eq!(res.coeffs, coeffs.as_ptr());
+
+        prob[usize::from(VP8_ENC_BANDS[1])][2][0] = 64;
+        res.prob = prob.as_mut_ptr();
+        res.costs = costs.as_mut_ptr();
+        // SAFETY: `res` points to live `prob` (`NUM_BANDS`), `coeffs` (`16`), and `costs` (`16`).
+        let cost = unsafe { get_residual_cost_rust(0, &res) };
+        let expected = bit_cost_safe(1, 128)
+            + (VP8_LEVEL_FIXED_COSTS[MAX_LEVEL] as c_int + 5)
+            + bit_cost_safe(0, 64);
+        expect_eq!(cost, expected);
+    }
+
+    #[allow(unsafe_code)]
+    #[cfg(not(target_family = "wasm"))]
+    #[gtest]
+    fn vp8_enc_dsp_cost_init_and_atomic_dispatch_concurrent() -> Result<()> {
+        // Some tests temporarily replace `VP8GetCPUInfo` while holding `CPU_TEST_LOCK`, which would
+        // violate `replace_vp8_cpu_info`'s safety precondition.
+        let _cpu_lock = crate::CPU_TEST_LOCK.lock().expect("CPU_TEST_LOCK poisoned");
+        let _lock = COST_TEST_LOCK.lock().expect("COST_TEST_LOCK poisoned");
+        struct RestoreCostState(VP8GetResidualCostFunc, VP8SetResidualCoeffsFunc);
+        impl Drop for RestoreCostState {
+            fn drop(&mut self) {
+                if self.0.is_none() || self.1.is_none() {
+                    init_cost_dsp_ptrs();
+                    if let Some(get_fn) = self.0 {
+                        // SAFETY: `COST_TEST_LOCK` stays held until drop completes, and `get_fn`
+                        // came from the live dispatch slot.
+                        unsafe { replace_vp8_residual_cost(Some(get_fn)) };
+                    }
+                    if let Some(set_fn) = self.1 {
+                        // SAFETY: `COST_TEST_LOCK` stays held until drop completes, and `set_fn`
+                        // came from the live dispatch slot.
+                        unsafe { replace_vp8_set_residual_coeffs(Some(set_fn)) };
+                    }
+                } else {
+                    // SAFETY: `COST_TEST_LOCK` stays held until drop completes.
+                    unsafe { replace_vp8_residual_cost(self.0) };
+                    // SAFETY: `COST_TEST_LOCK` stays held until drop completes.
+                    unsafe { replace_vp8_set_residual_coeffs(self.1) };
+                }
+            }
+        }
+        let _restore = RestoreCostState(get_vp8_residual_cost(), get_vp8_set_residual_coeffs());
+
+        // SAFETY: `COST_TEST_LOCK` serializes this reset before spawning worker threads.
+        unsafe { replace_vp8_residual_cost(None) };
+        // SAFETY: `COST_TEST_LOCK` serializes this reset before spawning worker threads.
+        unsafe { replace_vp8_set_residual_coeffs(None) };
+        verify_true!(get_vp8_residual_cost().is_none())?;
+        verify_true!(get_vp8_set_residual_coeffs().is_none())?;
+
+        init_cost_dsp_ptrs();
+        VP8EncDspCostInit();
+        verify_true!(get_vp8_residual_cost().is_some())?;
+        verify_true!(get_vp8_set_residual_coeffs().is_some())?;
+
+        let saw_none = AtomicBool::new(false);
+        let barrier = Barrier::new(4);
+        let barrier_ref = &barrier;
+        let saw_none_ref = &saw_none;
+        std::thread::scope(|s| {
+            for tid in 0..4 {
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    let coeffs = [0i16; 16];
+                    let mut table = [0u16; MAX_VARIABLE_LEVEL + 1];
+                    let mut costs = [[table.as_mut_ptr(); NUM_CTX as usize]; 16];
+                    let mut prob: [ProbaArray; NUM_BANDS as usize] =
+                        [[[128; 11]; 3]; NUM_BANDS as usize];
+                    let mut res = VP8Residual {
+                        last: -1,
+                        prob: prob.as_mut_ptr(),
+                        costs: costs.as_mut_ptr(),
+                        ..VP8Residual::default()
+                    };
+                    for iter in 0..50 {
+                        if tid == 0 {
+                            if iter % 2 == 0 {
+                                init_cost_dsp_ptrs();
+                            } else {
+                                // SAFETY: `get_residual_cost_rust` and `set_residual_coeffs_rust`
+                                // are valid on all host CPUs and uphold the dispatch signatures.
+                                unsafe {
+                                    replace_vp8_residual_cost(Some(get_residual_cost_rust));
+                                    replace_vp8_set_residual_coeffs(Some(set_residual_coeffs_rust));
+                                }
+                            }
+                        } else {
+                            VP8EncDspCostInit();
+                            match (get_vp8_set_residual_coeffs(), get_vp8_residual_cost()) {
+                                (Some(set_fn), Some(get_fn)) => {
+                                    // SAFETY: `coeffs` has 16 `i16`s and `res` is valid/disjoint.
+                                    unsafe { set_fn(coeffs.as_ptr(), &mut res) };
+                                    // SAFETY: `res.last == -1` and `res.prob` / `res.costs` are valid.
+                                    let _ = unsafe { get_fn(0, &res) };
+                                }
+                                _ => saw_none_ref.store(true, Ordering::Relaxed),
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        verify_false!(saw_none.load(Ordering::Relaxed))?;
+        Ok(())
+    }
+}
 
 //------------------------------------------------------------------------------

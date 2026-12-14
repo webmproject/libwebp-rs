@@ -62,47 +62,43 @@ use std::ptr;
 /// and VP8_STATUS_OK otherwise.
 /// In case there are not enough bytes (partial RIFF container), return 0 for
 /// *riff_size. Else return the RIFF size extracted from the header.
-unsafe fn parse_riff(
-    data: *mut *const u8,
-    data_size: *mut size_t,
+///
+/// `header` only needs to cover the leading `RIFF_HEADER_SIZE` (12) bytes so callers
+/// do not have to form a slice over the entire `data_size` buffer; `data_size` holds
+/// the full input length (used for the `have_all_data` truncation check and decremented
+/// by `RIFF_HEADER_SIZE` when a RIFF header is consumed).
+fn parse_riff(
+    header: &[u8; RIFF_HEADER_SIZE],
+    data_size: &mut size_t,
     have_all_data: bool,
-    riff_size: *mut size_t,
+    riff_size: &mut size_t,
 ) -> VP8StatusCode {
-    debug_assert!(!data.is_null());
-    debug_assert!(!data_size.is_null());
-    debug_assert!(!riff_size.is_null());
-
-    unsafe { *riff_size = 0 }; // Default: no RIFF present.
-    if unsafe {
-        *data_size >= RIFF_HEADER_SIZE
-            && memcmp((*data) as *const c_void, c"RIFF".as_ptr() as *const c_void, TAG_SIZE) == 0
-    } {
-        if unsafe {
-            memcmp((*data).add(8) as *const c_void, c"WEBP".as_ptr() as *const c_void, TAG_SIZE)
-        } != 0
-        {
+    *riff_size = 0; // Default: no RIFF present.
+    if *data_size >= RIFF_HEADER_SIZE && &header[..TAG_SIZE] == b"RIFF" {
+        if &header[8..8 + TAG_SIZE] != b"WEBP" {
             return VP8StatusCode::Vp8StatusBitstreamError; // Wrong image file signature.
-        } else {
-            let size = unsafe { get_le32((*data).add(TAG_SIZE)) } as size_t;
-            // Check that we have at least one chunk (i.e "WEBP" + "VP8?nnnn").
-            if (size < TAG_SIZE + CHUNK_HEADER_SIZE) {
-                return VP8StatusCode::Vp8StatusBitstreamError;
-            }
-            if (size > MAX_CHUNK_PAYLOAD) {
-                return VP8StatusCode::Vp8StatusBitstreamError;
-            }
-            if have_all_data && (size > unsafe { *data_size } - CHUNK_HEADER_SIZE) {
-                return VP8StatusCode::Vp8StatusNotEnoughData; // Truncated bitstream.
-            }
-            // We have a RIFF container. Skip it.
-            unsafe {
-                *riff_size = size;
-                *data = (*data).add(RIFF_HEADER_SIZE);
-                *data_size -= RIFF_HEADER_SIZE;
-            }
         }
+        let size = u32::from_le_bytes([
+            header[TAG_SIZE],
+            header[TAG_SIZE + 1],
+            header[TAG_SIZE + 2],
+            header[TAG_SIZE + 3],
+        ]) as size_t;
+        // Check that we have at least one chunk (i.e "WEBP" + "VP8?nnnn").
+        if size < TAG_SIZE + CHUNK_HEADER_SIZE {
+            return VP8StatusCode::Vp8StatusBitstreamError;
+        }
+        if size > MAX_CHUNK_PAYLOAD {
+            return VP8StatusCode::Vp8StatusBitstreamError;
+        }
+        if have_all_data && (size > *data_size - CHUNK_HEADER_SIZE) {
+            return VP8StatusCode::Vp8StatusNotEnoughData; // Truncated bitstream.
+        }
+        // We have a RIFF container. Skip it.
+        *riff_size = size;
+        *data_size -= RIFF_HEADER_SIZE;
     }
-    return VP8StatusCode::Vp8StatusOk;
+    VP8StatusCode::Vp8StatusOk
 }
 
 /// Validates the VP8X header and skips over it.
@@ -328,6 +324,18 @@ unsafe fn parse_vp8_header(
 /// RIFF + VP8X + (optional chunks) + VP8(L)
 /// ALPH + VP8 <-- Not a valid WebP format: only allowed for internal purpose.
 /// VP8(L)     <-- Not a valid WebP format: only allowed for internal purpose.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - If `data` is non-null and `data_size >= RIFF_HEADER_SIZE`, `data` points
+///   to `data_size` consecutive readable, initialized bytes within a single
+///   live allocation that are not mutated for the duration of this call.
+/// - Each non-null output pointer (`width`, `height`, `has_alpha`,
+///   `has_animation`, `format`, `headers`) is properly aligned, valid for
+///   writes (and reads for `headers`, which must be initialized), within a
+///   single live allocation, and non-aliasing with `data` and with each other
+///   for the duration of this call.
 unsafe fn parse_headers_internal(
     mut data: *const u8,
     mut data_size: size_t,
@@ -336,9 +344,11 @@ unsafe fn parse_headers_internal(
     has_alpha: *mut c_int,
     has_animation: *mut c_int,
     format: *mut c_int,
-    headers: *mut WebPHeaderStructure,
+    headers: *mut WebPHeaderStructure<'_>,
 ) -> VP8StatusCode {
     unsafe {
+        let base_data = data;
+        let base_size = data_size;
         let mut canvas_width = 0;
         let mut canvas_height = 0;
         let mut image_width = 0;
@@ -346,24 +356,33 @@ unsafe fn parse_headers_internal(
         let mut found_riff = false;
         let mut found_vp8x = 0;
         let mut animation_present = false;
-        let have_all_data = !headers.is_null() && unsafe { (*headers).have_all_data != 0 };
+        let have_all_data = !headers.is_null() && unsafe { (*headers).have_all_data };
 
         if data.is_null() || data_size < RIFF_HEADER_SIZE {
             return VP8StatusCode::Vp8StatusNotEnoughData;
         }
-        let mut hdrs = WebPHeaderStructure { data, data_size, ..Default::default() };
+        let mut riff_size: size_t = 0;
+        let mut alpha_data: *const u8 = ptr::null();
+        let mut alpha_data_size: size_t = 0;
+        let mut compressed_size: size_t = 0;
 
         // Skip over RIFF header.
-        let mut status = parse_riff(
-            &mut data as *mut *const u8,
-            &mut data_size as *mut size_t,
-            have_all_data,
-            &mut hdrs.riff_size as *mut size_t,
-        );
+        // SAFETY: `data` is non-null and `data_size >= RIFF_HEADER_SIZE` (checked above),
+        // `align_of::<[u8; RIFF_HEADER_SIZE]>() == 1`, and by `parse_headers_internal`'s
+        // `# Safety` contract `data` points to at least `RIFF_HEADER_SIZE` consecutive
+        // readable, initialized bytes within a single live allocation that are not mutated
+        // for the lifetime of `header`.
+        let header: &[u8; RIFF_HEADER_SIZE] = &*data.cast::<[u8; RIFF_HEADER_SIZE]>();
+        let mut status = parse_riff(header, &mut data_size, have_all_data, &mut riff_size);
         if (status != VP8StatusCode::Vp8StatusOk) {
             return status; // Wrong RIFF header / insufficient data.
         }
-        found_riff = hdrs.riff_size > 0;
+        found_riff = riff_size > 0;
+        if found_riff {
+            // SAFETY: `data_size` was `>= RIFF_HEADER_SIZE` above, and `data` points to at
+            // least `data_size` bytes within a single live allocation.
+            data = data.add(RIFF_HEADER_SIZE);
+        }
 
         // Skip over VP8X.
         {
@@ -404,7 +423,7 @@ unsafe fn parse_headers_internal(
                     found_vp8x,
                     headers,
                     has_alpha,
-                    &hdrs,
+                    !alpha_data.is_null(),
                     image_width,
                     image_height,
                     width,
@@ -420,7 +439,7 @@ unsafe fn parse_headers_internal(
                 found_vp8x,
                 headers,
                 has_alpha,
-                &hdrs,
+                !alpha_data.is_null(),
                 image_width,
                 image_height,
                 width,
@@ -437,9 +456,9 @@ unsafe fn parse_headers_internal(
             status = parse_optional_chunks(
                 &mut data,
                 &mut data_size,
-                hdrs.riff_size,
-                &mut hdrs.alpha_data,
-                &mut hdrs.alpha_data_size,
+                riff_size,
+                &mut alpha_data,
+                &mut alpha_data_size,
             );
             if status != VP8StatusCode::Vp8StatusOk {
                 return return_width_height(
@@ -447,7 +466,7 @@ unsafe fn parse_headers_internal(
                     found_vp8x,
                     headers,
                     has_alpha,
-                    &hdrs,
+                    !alpha_data.is_null(),
                     image_width,
                     image_height,
                     width,
@@ -462,25 +481,24 @@ unsafe fn parse_headers_internal(
             &mut data,
             &mut data_size,
             have_all_data,
-            hdrs.riff_size,
-            &mut hdrs.compressed_size,
+            riff_size,
+            &mut compressed_size,
             &mut is_lossless,
         );
-        hdrs.is_lossless = c_int::from(is_lossless);
         if status != VP8StatusCode::Vp8StatusOk {
             return return_width_height(
                 status,
                 found_vp8x,
                 headers,
                 has_alpha,
-                &hdrs,
+                !alpha_data.is_null(),
                 image_width,
                 image_height,
                 width,
                 height,
             ); // Wrong VP8/VP8L chunk-header / insufficient data.
         }
-        if (hdrs.compressed_size > MAX_CHUNK_PAYLOAD) {
+        if (compressed_size > MAX_CHUNK_PAYLOAD) {
             return VP8StatusCode::Vp8StatusBitstreamError;
         }
 
@@ -496,7 +514,7 @@ unsafe fn parse_headers_internal(
                     found_vp8x,
                     headers,
                     has_alpha,
-                    &hdrs,
+                    !alpha_data.is_null(),
                     image_width,
                     image_height,
                     width,
@@ -507,7 +525,7 @@ unsafe fn parse_headers_internal(
             if vp8_get_info(
                 data,
                 data_size,
-                hdrs.compressed_size as size_t,
+                compressed_size,
                 &mut image_width as *mut c_int,
                 &mut image_height as *mut c_int,
             ) == 0
@@ -522,7 +540,7 @@ unsafe fn parse_headers_internal(
                     found_vp8x,
                     headers,
                     has_alpha,
-                    &hdrs,
+                    !alpha_data.is_null(),
                     image_width,
                     image_height,
                     width,
@@ -548,18 +566,69 @@ unsafe fn parse_headers_internal(
             }
         }
         if !headers.is_null() {
-            *headers = hdrs.clone();
-            (*headers).offset = data.offset_from((*headers).data) as usize;
-            debug_assert!((data.offset_from((*headers).data) as usize) < MAX_CHUNK_PAYLOAD);
-            debug_assert!((*headers).offset == (*headers).data_size - data_size);
+            // SAFETY: When `headers` is non-null, the sole caller in this module
+            // (`webp_parse_headers`) passes `base_data` and `base_size` from a shared
+            // `&[u8]` slice (`headers.data`), so `base_data` is aligned for `u8`
+            // (alignment 1) and points to a single allocated object of at most
+            // `isize::MAX` readable bytes (non-empty because the early check above
+            // requires `base_size >= RIFF_HEADER_SIZE`). The caller-side RIFF skip
+            // above and the helpers `parse_vp8x`, `parse_optional_chunks`, and
+            // `parse_vp8_header` only advance `data` via `ptr::add` by byte counts
+            // checked against and subtracted from `data_size`, so `data` retains `base_data`'s provenance,
+            // remains in-bounds or one-past-the-end of that same allocated object, and
+            // lies at a byte offset in `0..=base_size` (fitting in `isize` and a
+            // multiple of `size_of::<u8>()`).
+            let Ok(offset) = usize::try_from(data.offset_from(base_data)) else {
+                return VP8StatusCode::Vp8StatusBitstreamError;
+            };
+            if offset > base_size {
+                return VP8StatusCode::Vp8StatusBitstreamError;
+            }
+            let alpha_range = if alpha_data.is_null() {
+                None
+            } else {
+                // SAFETY: `alpha_data` starts null and is only set non-null inside
+                // `parse_optional_chunks` to `buf.add(CHUNK_HEADER_SIZE)` after
+                // verifying `buf_size >= disk_chunk_size` (with
+                // `disk_chunk_size >= CHUNK_HEADER_SIZE`, computed without `u32`
+                // overflow because `chunk_size <= MAX_CHUNK_PAYLOAD`), where `buf` is
+                // derived solely by bounded `ptr::add` steps from `base_data`. Under
+                // `webp_parse_headers` (the sole caller passing non-null `headers`),
+                // `base_data` and `base_size` come from `headers.data: &[u8]` (single
+                // allocated object, alignment 1, `base_size <= isize::MAX`), so
+                // `alpha_data` and `base_data` share provenance in that same object
+                // and their byte distance lies in `0..=base_size`, fitting in `isize`
+                // and a multiple of `size_of::<u8>()`.
+                let Ok(start) = usize::try_from(alpha_data.offset_from(base_data)) else {
+                    return VP8StatusCode::Vp8StatusBitstreamError;
+                };
+                let Some(end) = start.checked_add(alpha_data_size) else {
+                    return VP8StatusCode::Vp8StatusBitstreamError;
+                };
+                if end > base_size {
+                    return VP8StatusCode::Vp8StatusBitstreamError;
+                }
+                Some(start..end)
+            };
+            debug_assert!(offset < MAX_CHUNK_PAYLOAD);
+            debug_assert!(offset == base_size - data_size);
+            *headers = WebPHeaderStructure {
+                data: (*headers).data,
+                have_all_data: false,
+                offset,
+                alpha_range,
+                compressed_size,
+                riff_size,
+                is_lossless,
+            };
         }
         #[inline(always)]
         unsafe fn return_width_height(
             status: VP8StatusCode,
             found_vp8x: i32,
-            headers: *mut WebPHeaderStructure,
+            headers: *mut WebPHeaderStructure<'_>,
             has_alpha: *mut c_int,
-            hdrs: &WebPHeaderStructure,
+            has_alpha_chunk: bool,
             image_width: c_int,
             image_height: c_int,
             width: *mut c_int,
@@ -574,7 +643,7 @@ unsafe fn parse_headers_internal(
                     if !has_alpha.is_null() {
                         // If the data did not contain a VP8X/VP8L chunk the only definitive way
                         // to set this is by looking for alpha data (from an ALPH chunk).
-                        *has_alpha |= if !hdrs.alpha_data.is_null() { 1 } else { 0 };
+                        *has_alpha |= c_int::from(has_alpha_chunk);
                     }
                     if !width.is_null() {
                         *width = image_width;
@@ -594,7 +663,7 @@ unsafe fn parse_headers_internal(
             found_vp8x,
             headers,
             has_alpha,
-            &hdrs,
+            !alpha_data.is_null(),
             image_width,
             image_height,
             width,
@@ -609,16 +678,25 @@ unsafe fn parse_headers_internal(
 /// in the case of non-decodable features (animation for instance).
 /// In 'headers', compressed_size, offset, alpha_data, alpha_size, and lossless
 /// fields are updated appropriately upon success.
-pub unsafe fn webp_parse_headers(headers: *mut WebPHeaderStructure) -> VP8StatusCode {
+/// # Safety
+///
+/// `headers.data` is a shared byte slice valid for reads of its full length; this
+/// wrapper stays `unsafe` pending full slice conversion and safety verification of
+/// `parse_headers_internal`, `vp8_get_info`, `vp8l_get_info`, and
+/// `vp8l_check_signature`.
+///
+/// On returning `VP8StatusCode::Vp8StatusOk`, `headers.offset <= headers.data.len()`,
+/// and whenever `headers.alpha_range` is `Some(ref range)`,
+/// `range.start <= range.end && range.end <= headers.data.len()`.
+pub unsafe fn webp_parse_headers(headers: &mut WebPHeaderStructure<'_>) -> VP8StatusCode {
     unsafe {
         // status is marked volatile as a workaround for a clang-3.8 (aarch64) bug
         // volatile VP8StatusCode status;
         let mut has_animation = 0;
-        debug_assert!(!headers.is_null());
         // fill out headers, ignore width/height/has_alpha.
         let mut status = parse_headers_internal(
-            (*headers).data,
-            (*headers).data_size,
+            headers.data.as_ptr(),
+            headers.data.len(),
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -655,37 +733,70 @@ pub unsafe fn webp_reset_dec_params(params: *mut WebPDecParams) {
 // "Into" decoding variants
 
 /// Main flow
+///
+/// # Safety
+///
+/// If `data` is non-null, it must refer to a single live allocation containing
+/// `data_size` initialized bytes that are not mutated concurrently for the call.
+/// `params` must be non-null, aligned, and point to an initialized `WebPDecParams`
+/// exclusively accessible for this call, with `(*params).output` and (when
+/// non-null) `(*params).options` valid and disjoint from `data`.
 #[must_use]
 unsafe fn decode_into(
     data: *const u8,
     data_size: size_t,
     params: *mut WebPDecParams,
 ) -> VP8StatusCode {
+    if data.is_null() {
+        return VP8StatusCode::Vp8StatusNotEnoughData;
+    }
+    if data_size > isize::MAX as usize {
+        return VP8StatusCode::Vp8StatusInvalidParam;
+    }
+    let input = if data_size == 0 {
+        &[]
+    } else {
+        // SAFETY: `data` is non-null, aligned for `u8`, and by `# Safety` valid
+        // for reads of `data_size` initialized bytes in one allocation without
+        // concurrent mutation; `data_size <= isize::MAX` was checked above.
+        unsafe { std::slice::from_raw_parts(data, data_size) }
+    };
     let mut io = VP8Io::default();
     let mut headers =
-        WebPHeaderStructure { data, data_size, have_all_data: 1, ..Default::default() };
+        WebPHeaderStructure { data: input, have_all_data: true, ..Default::default() };
+    // SAFETY: `headers.data` borrows the validated caller input buffer.
     let mut status = unsafe { webp_parse_headers(&mut headers) }; // Process Pre-VP8 chunks.
     if status != VP8StatusCode::Vp8StatusOk {
         return status;
     }
 
     debug_assert!(!params.is_null());
-    // SAFETY: `io` is a valid local `VP8Io` variable.
-    if unsafe { vp8_init_io(&mut io) } == 0 {
+    if vp8_init_io(&mut io) == 0 {
         return VP8StatusCode::Vp8StatusInvalidParam;
     }
-    io.data = unsafe { headers.data.add(headers.offset) };
-    io.data_size = headers.data_size - headers.offset;
+    // SAFETY: `webp_parse_headers` returned `Vp8StatusOk`, ensuring
+    // `headers.offset <= data_size`, and `data` covers `data_size <= isize::MAX` bytes.
+    io.data = unsafe { data.add(headers.offset) };
+    io.data_size = data_size - headers.offset;
     unsafe { webp_init_custom_io(params, &mut io) }; // Plug the I/O functions.
 
-    if headers.is_lossless == 0 {
+    if !headers.is_lossless {
         let dec = unsafe { vp8_new() };
         if dec.is_null() {
             return VP8StatusCode::Vp8StatusOutOfMemory;
         }
+        let (alpha_data, alpha_data_size) = match headers.alpha_range.clone() {
+            Some(range) => (
+                // SAFETY: `webp_parse_headers` returned `Vp8StatusOk`, ensuring
+                // `range.start <= range.end <= data_size` within `data`.
+                unsafe { data.add(range.start) },
+                range.len(),
+            ),
+            None => (ptr::null(), 0),
+        };
         unsafe {
-            (*dec).alpha_data = headers.alpha_data;
-            (*dec).alpha_data_size = headers.alpha_data_size;
+            (*dec).alpha_data = alpha_data;
+            (*dec).alpha_data_size = alpha_data_size;
         }
 
         // Decode bitstream header, update io->width/io->height.
@@ -1088,16 +1199,22 @@ pub unsafe extern "C" fn WebPDecodeYUV(
     out
 }
 
-unsafe fn default_features(features: *mut WebPBitstreamFeatures) {
-    debug_assert!(!features.is_null());
-    // SAFETY: Caller of `unsafe fn default_features` guarantees `features` is non-null, valid
-    // for writes, and properly aligned for `WebPBitstreamFeatures`.
-    unsafe {
-        ptr::write(features, WebPBitstreamFeatures::default());
-    }
+fn default_features(features: &mut WebPBitstreamFeatures) {
+    *features = WebPBitstreamFeatures::default();
 }
 
-fn get_features(
+/// # Safety
+///
+/// The caller must ensure that:
+/// - If `features` is non-null, it is properly aligned for
+///   [`WebPBitstreamFeatures`], valid for reads and writes of
+///   `size_of::<WebPBitstreamFeatures>()` bytes within a single live
+///   allocation, and exclusively accessed (disjoint from `data`) for the
+///   duration of this call.
+/// - If `data` is non-null and `data_size >= RIFF_HEADER_SIZE`, `data` points
+///   to `data_size` consecutive readable, initialized bytes within a single
+///   live allocation that are not mutated for the duration of this call.
+unsafe fn get_features(
     data: *const u8,
     data_size: size_t,
     features: *mut WebPBitstreamFeatures,
@@ -1105,20 +1222,31 @@ fn get_features(
     if features.is_null() || data.is_null() {
         return VP8StatusCode::Vp8StatusInvalidParam;
     }
-    // SAFETY: `features` is checked non-null above and points to a valid `WebPBitstreamFeatures`
-    // provided by the caller.
-    unsafe { default_features(features) };
+    // SAFETY: `features` is checked non-null above, and by `get_features`'s `# Safety` contract
+    // it is properly aligned, valid for reads and writes of `size_of::<WebPBitstreamFeatures>()`
+    // bytes within a single live allocation, and exclusively accessed. Initialize it via
+    // `ptr::write` before forming `&mut WebPBitstreamFeatures` in case the caller passed
+    // uninitialized memory.
+    let features = unsafe {
+        ptr::write(features, WebPBitstreamFeatures::default());
+        &mut *features
+    };
+    default_features(features);
 
     // Only parse enough of the data to retrieve the features.
+    // SAFETY: `data` is non-null (checked above); by `get_features`'s `# Safety` contract `data`
+    // is valid for `data_size` consecutive readable, initialized bytes within a single live
+    // allocation and disjoint from `features`, and `features` fields are aligned, initialized,
+    // and exclusively borrowed.
     return unsafe {
         parse_headers_internal(
             data,
             data_size,
-            &raw mut (*features).width,
-            &raw mut (*features).height,
-            &raw mut (*features).has_alpha,
-            &raw mut (*features).has_animation,
-            &raw mut (*features).format,
+            &mut features.width,
+            &mut features.height,
+            &mut features.has_alpha,
+            &mut features.has_animation,
+            &mut features.format,
             ptr::null_mut(),
         )
     };
@@ -1167,6 +1295,14 @@ pub unsafe extern "C" fn WebPGetInfo(
 // Advance decoding API
 
 /// Internal, version-checked, entry point
+///
+/// # Safety
+///
+/// If `config` is non-null, the caller must ensure that `config` is properly
+/// aligned for [`WebPDecoderConfig`], valid for reads and writes of
+/// `size_of::<WebPDecoderConfig>()` bytes within a single live allocation, and
+/// exclusively accessed (no aliasing reads or writes) for the duration of this
+/// call.
 #[must_use]
 #[unsafe(export_name = prefix!(WebPInitDecoderConfigInternal))]
 pub unsafe extern "C" fn WebPInitDecoderConfigInternal(
@@ -1180,13 +1316,15 @@ pub unsafe extern "C" fn WebPInitDecoderConfigInternal(
         if config.is_null() {
             return 0;
         }
-        // SAFETY: `config` is non-null (checked above) and the caller guarantees it is valid for
-        // writes and aligned; `ptr::write` doesn't read or drop the old (possibly uninitialized)
-        // value.
+        // SAFETY: `config` is non-null (checked above) and by `WebPInitDecoderConfigInternal`'s
+        // `# Safety` contract it is valid for writes and aligned; `ptr::write` doesn't read or
+        // drop the old (possibly uninitialized) value.
         ptr::write(config, WebPDecoderConfig::default());
-        // SAFETY: `config` is non-null and initialized above, so `&raw mut (*config).input` is
-        // valid and properly aligned.
-        default_features(&raw mut (*config).input);
+        // SAFETY: `config` is non-null and initialized above, and by
+        // `WebPInitDecoderConfigInternal`'s `# Safety` contract it is properly aligned, valid
+        // for reads and writes, and exclusively accessed, so `&mut (*config).input` is valid
+        // and exclusive.
+        default_features(&mut (*config).input);
         if webp_init_dec_buffer(&raw mut (*config).output) == 0 {
             return 0;
         }
@@ -1282,6 +1420,18 @@ pub unsafe extern "C" fn WebPValidateDecoderConfig(config: *const WebPDecoderCon
 }
 
 /// Internal, version-checked, entry point
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - If `features` is non-null, it is properly aligned for
+///   [`WebPBitstreamFeatures`], valid for reads and writes of
+///   `size_of::<WebPBitstreamFeatures>()` bytes within a single live
+///   allocation, and exclusively accessed (disjoint from `data`) for the
+///   duration of this call.
+/// - If `data` is non-null and `data_size >= RIFF_HEADER_SIZE`, `data` points
+///   to `data_size` consecutive readable, initialized bytes within a single
+///   live allocation that are not mutated for the duration of this call.
 #[unsafe(export_name = prefix!(WebPGetFeaturesInternal))]
 pub unsafe extern "C" fn WebPGetFeaturesInternal(
     data: *const u8,
@@ -1295,7 +1445,8 @@ pub unsafe extern "C" fn WebPGetFeaturesInternal(
     if features.is_null() {
         return VP8StatusCode::Vp8StatusInvalidParam;
     }
-    get_features(data, data_size, features)
+    // SAFETY: Upheld by `WebPGetFeaturesInternal`'s `# Safety` contract.
+    unsafe { get_features(data, data_size, features) }
 }
 
 /// Non-incremental version. This version decodes the full data at once, taking

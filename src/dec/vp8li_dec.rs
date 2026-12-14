@@ -7,24 +7,31 @@
 //
 //! Lossless decoder: internal header.
 
-use crate::dec::alphai_dec::ALPHDecoder;
+#![deny(unsafe_code)]
+
 use crate::dec::vp8_dec::VP8Io;
 use crate::utils::{HTreeGroup, HuffmanTables, VP8LBitReader, VP8LColorCache, WebPRescaler};
 use crate::webp::decode::{VP8StatusCode, WebPDecBuffer};
 use crate::webp::format_constants::{VP8LImageTransformType, NUM_TRANSFORMS};
-use libc::{c_int, size_t};
+use libc::c_int;
 
+/// Maximum number of pixel rows cached in `VP8LDecoder::argb_cache`.
 pub const NUM_ARGB_CACHE_ROWS: c_int = 16;
 
-#[derive(PartialEq, Clone, Copy)]
+/// Incremental decoding phase of a `VP8LDecoder`.
+// Kept #[repr(C)] because it precedes `VP8LDecoder::br`, whose C-ABI offset (48)
+// is asserted by `tests/fuzzer/huffman_fuzzer.cc`.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 #[repr(C)]
 pub enum VP8LDecodeState {
+    #[default]
     ReadData = 0,
     ReadHdr = 1,
     ReadDim = 2,
 }
 
-#[repr(C)]
+/// Lossless image transform parameters and decoded transform data.
+#[derive(Default)]
 pub struct VP8LTransform {
     pub type_: VP8LImageTransformType, // transform type.
     pub bits: c_int,                   // subsampling bits defining transform window.
@@ -33,7 +40,7 @@ pub struct VP8LTransform {
     pub data: *mut u32,                // transform data.
 }
 
-#[repr(C)]
+/// Lossless metadata holding color-cache and Huffman-table state.
 #[derive(Default)]
 pub struct VP8LMetadata {
     pub color_cache_size: c_int,
@@ -49,7 +56,15 @@ pub struct VP8LMetadata {
     pub huffman_tables: HuffmanTables,
 }
 
+/// Lossless WebP decoder state.
+// Kept #[repr(C)] through `br` because `VP8LNew`, `VP8LDelete`, and
+// `ReadHuffmanCodesHelper` cross C++ FFI for `tests/fuzzer/huffman_fuzzer.cc`,
+// which reads `dec->br` and asserts `offsetof(VP8LDecoder, br) == 48` against
+// `src/dec/vp8li_dec.h`. Only the prefix through `br` is C ABI; `hdr`
+// (`VP8LMetadata`) and `transforms` (`VP8LTransform`) use Rust layout and
+// fields from `hdr` onward must not be accessed from C/C++.
 #[repr(C)]
+#[derive(Default)]
 pub struct VP8LDecoder {
     pub status: VP8StatusCode,
     pub state: VP8LDecodeState,
@@ -86,4 +101,47 @@ pub struct VP8LDecoder {
 
     pub rescaler_memory: *mut u8, // Working memory for rescaling work.
     pub rescaler: *mut WebPRescaler, // Common rescaler for all channels.
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_vp8li_defaults_and_abi_offset() {
+        expect_eq!(VP8LDecodeState::default(), VP8LDecodeState::ReadData);
+
+        let transform = VP8LTransform::default();
+        expect_eq!(transform.type_, VP8LImageTransformType::PredictorTransform);
+        expect_eq!(transform.bits, 0);
+        expect_eq!(transform.xsize, 0);
+        expect_eq!(transform.ysize, 0);
+        expect_true!(transform.data.is_null());
+
+        let dec = VP8LDecoder::default();
+        expect_eq!(dec.status, VP8StatusCode::Vp8StatusOk);
+        expect_eq!(dec.state, VP8LDecodeState::ReadData);
+        expect_true!(dec.io.is_null());
+        expect_true!(dec.output.is_null());
+        expect_true!(dec.pixels.is_null());
+        expect_true!(dec.argb_cache.is_null());
+        expect_true!(dec.accumulated_rgb_pixels.is_null());
+        expect_eq!(dec.incremental, 0);
+        expect_eq!(dec.next_transform, 0);
+        expect_eq!(dec.transforms_seen, 0);
+        expect_true!(dec.rescaler_memory.is_null());
+        expect_true!(dec.rescaler.is_null());
+        #[cfg(target_pointer_width = "64")]
+        expect_eq!(std::mem::offset_of!(VP8LDecoder, br), 48);
+        #[cfg(target_pointer_width = "32")]
+        expect_eq!(
+            std::mem::offset_of!(VP8LDecoder, br),
+            (std::mem::size_of::<VP8StatusCode>()
+                + std::mem::size_of::<VP8LDecodeState>()
+                + 5 * std::mem::size_of::<*const ()>())
+            .next_multiple_of(std::mem::align_of::<VP8LBitReader>())
+        );
+    }
 }

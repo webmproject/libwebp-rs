@@ -15,8 +15,13 @@ pub(crate) use r#impl::*;
 
 use crate::example_format_decode::image_enc::{WebPOutputFileFormat, WebPSaveImage};
 use crate::example_format_decode::webpdec::{DecodeWebP, DecodeWebPIncremental, LoadWebP, PrintWebPError};
+#[cfg(target_os = "windows")]
+use crate::example_utils_rs::cstr_to_wide_nul;
 use crate::example_utils_rs::stopwatch::Stopwatch;
-use crate::example_utils_rs::ExUtilGetInt;
+use crate::example_utils_rs::{
+    c_argv_to_cstrs, collect_os_args_cstrings, eprint_bytes, ex_util_get_int, flush_stdio,
+    os_str_to_cstring as try_os_str_to_cstring, write_stdout_fmt,
+};
 use libc::{c_char, c_int, c_void, size_t, EXIT_FAILURE, EXIT_SUCCESS};
 #[cfg(test)]
 use std::cell::RefCell;
@@ -24,7 +29,6 @@ use std::ffi::{CStr, CString, OsStr};
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::slice;
 use webp_rs::dsp::replace_vp8_cpu_info;
 #[cfg(test)]
 use webp_rs::dsp::{get_vp8_cpu_info, CPUFeature, VP8CPUInfo};
@@ -39,7 +43,7 @@ const FORMAT_TYPE: [&str; 3] = ["unspecified", "lossy", "lossless"];
 /// # Safety
 ///
 /// `buffer` must have been populated by `DecodeWebP` or `DecodeWebPIncremental` and not modified
-/// since, and `out_file` must be a valid NUL-terminated C string.
+/// since.
 unsafe fn save_output(
     buffer: &WebPDecBuffer,
     format: WebPOutputFileFormat,
@@ -55,8 +59,7 @@ unsafe fn save_output(
     }
 
     #[cfg(target_os = "windows")]
-    // SAFETY: `out_file.as_ptr()` is a valid NUL-terminated C string.
-    let out_file_wide = unsafe { cstr_to_wide_nul(out_file.as_ptr()) };
+    let out_file_wide = cstr_to_wide_nul(out_file);
     #[cfg(target_os = "windows")]
     let out_file_platform: *const c_char = out_file_wide.as_ptr().cast::<c_char>();
     #[cfg(not(target_os = "windows"))]
@@ -72,10 +75,7 @@ unsafe fn save_output(
             if use_stdout {
                 let _ = writeln!(io::stderr(), "Saved to stdout");
             } else {
-                let mut err = io::stderr().lock();
-                let _ = err.write_all(b"Saved file ");
-                let _ = err.write_all(out_file.to_bytes());
-                let _ = err.write_all(b"\n");
+                eprint_bytes("Saved file ", out_file.to_bytes(), "\n");
             }
         }
         if verbose {
@@ -85,10 +85,7 @@ unsafe fn save_output(
     } else if use_stdout {
         let _ = writeln!(io::stderr(), "Error writing to stdout !!");
     } else {
-        let mut err = io::stderr().lock();
-        let _ = err.write_all(b"Error writing file ");
-        let _ = err.write_all(out_file.to_bytes());
-        let _ = err.write_all(b" !!\n");
+        eprint_bytes("Error writing file ", out_file.to_bytes(), " !!\n");
     }
     ok
 }
@@ -136,31 +133,28 @@ fn allocate_external_buffer(
     use_external_memory: c_int,
 ) -> *mut u8 {
     let output_buffer = &mut config.output;
-    let mut w = config.input.width;
-    let mut h = config.input.height;
-    if config.options.use_scaling != 0 {
-        w = config.options.scaled_width;
-        h = config.options.scaled_height;
+    let (w, h) = if config.options.use_scaling != 0 {
+        (config.options.scaled_width, config.options.scaled_height)
     } else if config.options.use_cropping != 0 {
-        w = config.options.crop_width;
-        h = config.options.crop_height;
-    }
+        (config.options.crop_width, config.options.crop_height)
+    } else {
+        (config.input.width, config.input.height)
+    };
+    let rgb_bpp = match format {
+        WebPOutputFileFormat::RGB | WebPOutputFileFormat::BGR => Some(3u32),
+        WebPOutputFileFormat::RGBA_4444
+        | WebPOutputFileFormat::rgbA_4444
+        | WebPOutputFileFormat::RGB_565 => Some(2u32),
+        WebPOutputFileFormat::RGBA
+        | WebPOutputFileFormat::BGRA
+        | WebPOutputFileFormat::ARGB
+        | WebPOutputFileFormat::rgbA
+        | WebPOutputFileFormat::bgrA
+        | WebPOutputFileFormat::Argb => Some(4u32),
+        _ => None,
+    };
     let external_buffer: *mut u8;
-    if (format as u32) >= (WebPOutputFileFormat::RGB as u32)
-        && (format as u32) <= (WebPOutputFileFormat::rgbA_4444 as u32)
-    {
-        let bpp: u32 = if matches!(format, WebPOutputFileFormat::RGB | WebPOutputFileFormat::BGR) {
-            3
-        } else if matches!(
-            format,
-            WebPOutputFileFormat::RGBA_4444
-                | WebPOutputFileFormat::rgbA_4444
-                | WebPOutputFileFormat::RGB_565
-        ) {
-            2
-        } else {
-            4
-        };
+    if let Some(bpp) = rgb_bpp {
         let stride = bpp.wrapping_mul(w as u32).wrapping_add(7); // <- just for exercising
         let size = stride.wrapping_mul(h as u32) as usize;
         external_buffer = WebPMalloc(size).cast::<u8>();
@@ -198,52 +192,80 @@ fn allocate_external_buffer(
         let y_size_usize = y_size as usize;
         let a_size_usize = a_size as usize;
         let uv_size_usize = uv_size as usize;
-        // SAFETY: `external_buffer` points to a single allocation of `total_size` bytes, and the
-        // guard above ensures `y_size + a_size + 2 * uv_size <= total_size`, so all pointer
-        // offsets remain in bounds of that allocation.
-        unsafe {
-            let mut tmp = external_buffer;
-            let y_ptr = tmp;
-            tmp = tmp.add(y_size_usize);
-            let (a_ptr, a_stride) = if has_alpha {
-                let p = tmp;
-                tmp = tmp.add(a_size_usize);
-                (p, stride as c_int)
-            } else {
-                (ptr::null_mut(), 0)
-            };
-            let u_ptr = tmp;
-            tmp = tmp.add(uv_size_usize);
-            let v_ptr = tmp;
-            tmp = tmp.add(uv_size_usize);
-            debug_assert!(tmp <= external_buffer.add(total_size));
-            output_buffer.u.yuva = WebPYUVABuffer {
-                y: y_ptr,
-                u: u_ptr,
-                v: v_ptr,
-                a: a_ptr,
-                y_stride: stride as c_int,
-                u_stride: uv_stride as c_int,
-                v_stride: uv_stride as c_int,
-                a_stride,
-                y_size: y_size_usize,
-                u_size: uv_size_usize,
-                v_size: uv_size_usize,
-                a_size: a_size_usize,
-            };
-        }
+        let mut tmp = external_buffer;
+        let y_ptr = tmp;
+        tmp = tmp.wrapping_add(y_size_usize);
+        let (a_ptr, a_stride) = if has_alpha {
+            let p = tmp;
+            tmp = tmp.wrapping_add(a_size_usize);
+            (p, stride as c_int)
+        } else {
+            (ptr::null_mut(), 0)
+        };
+        let u_ptr = tmp;
+        tmp = tmp.wrapping_add(uv_size_usize);
+        let v_ptr = tmp;
+        tmp = tmp.wrapping_add(uv_size_usize);
+        debug_assert!(tmp <= external_buffer.wrapping_add(total_size));
+        output_buffer.u.yuva = WebPYUVABuffer {
+            y: y_ptr,
+            u: u_ptr,
+            v: v_ptr,
+            a: a_ptr,
+            y_stride: stride as c_int,
+            u_stride: uv_stride as c_int,
+            v_stride: uv_stride as c_int,
+            a_stride,
+            y_size: y_size_usize,
+            u_size: uv_size_usize,
+            v_size: uv_size_usize,
+            a_size: a_size_usize,
+        };
     }
     output_buffer.is_external_memory = use_external_memory;
     external_buffer
 }
 
+fn parse_int_arg(arg: &CStr, parse_error: &mut c_int) -> c_int {
+    ex_util_get_int(Some(arg), 0, Some(parse_error))
+}
+
+fn log_decode_summary(in_file: &CStr, config: &WebPDecoderConfig, saving: bool) {
+    let alpha_suffix = if config.input.has_alpha != 0 { " (with alpha)" } else { "" };
+    let fmt_idx = config.input.format as usize;
+    debug_assert!(fmt_idx < FORMAT_TYPE.len());
+    let fmt_name = FORMAT_TYPE.get(fmt_idx).copied().unwrap_or("unspecified");
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(if saving { b"Decoded " } else { b"File " });
+    let _ = err.write_all(in_file.to_bytes());
+    if saving {
+        let _ = writeln!(
+            err,
+            ". Dimensions: {} x {} {alpha_suffix}. Format: {fmt_name}. Now saving...",
+            config.output.width, config.output.height,
+        );
+    } else {
+        let _ = writeln!(
+            err,
+            " can be decoded (dimensions: {} x {} {alpha_suffix}. Format: {fmt_name}).",
+            config.output.width, config.output.height,
+        );
+        let _ = writeln!(err, "Nothing written; use -o flag to save the result as e.g. PNG.");
+    }
+}
+
 /// Entry point matching `dwebp`'s `main(int argc, const char* argv[])`.
-/// Returns `EXIT_SUCCESS` on success, `EXIT_FAILURE` on failure.
+/// Returns `EXIT_SUCCESS` on success, `EXIT_FAILURE` on failure (including when `argc < 0`,
+/// `argv` is null or unaligned while `argc > 0`, `argc` exceeds
+/// `isize::MAX / size_of::<*const c_char>()`, or any element in `argv[..argc]` is null).
 ///
 /// # Safety
 ///
-/// * If `argc > 0`, `argv` must be non-null and point to `argc` valid pointers to NUL-terminated C
-///   strings that remain valid for the duration of this call.
+/// * When `argc > 0` and `argv` is non-null and aligned for `*const c_char`, `argv` must point
+///   to `argc` consecutive initialized pointers within a single live allocation of size
+///   `<= isize::MAX` bytes, and each non-null element must point to a NUL-terminated C string
+///   within a single live allocation of size `<= isize::MAX` bytes; all must remain valid for reads
+///   and unmodified for the duration of this call.
 /// * If `-noasm` is passed in `argv`, `dwebp_main` sets `VP8GetCPUInfo` to `None` and leaves it
 ///   as `None` after returning. Callers must ensure external synchronization such that no other
 ///   threads call `dwebp_main`, perform non-atomic accesses to `VP8GetCPUInfo`, execute DSP
@@ -251,8 +273,34 @@ fn allocate_external_buffer(
 ///   for the duration of this call and until `VP8GetCPUInfo` is restored (if desired) and any
 ///   subsequent DSP re-initialization completes.
 pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
-    let mut in_file: *const c_char = ptr::null();
-    let mut out_file: *const c_char = ptr::null();
+    if argc > 0 && !argv.is_null() && !argv.is_aligned() {
+        let _ = writeln!(io::stderr(), "Invalid command-line arguments!");
+        return EXIT_FAILURE;
+    }
+    // SAFETY: When `argc > 0` and `argv` is non-null, `argv.is_aligned()` was checked above, so the
+    // caller guarantees `argv` and each non-null element up to `argc` satisfy `c_argv_to_cstrs`'s
+    // `# Safety` contract for the duration of this call.
+    let Some(args) = (unsafe { c_argv_to_cstrs(argc, argv.cast_const()) }) else {
+        let _ = writeln!(io::stderr(), "Invalid command-line arguments!");
+        return EXIT_FAILURE;
+    };
+    // SAFETY: Caller upholds the `-noasm` external-synchronization precondition of `dwebp_args`.
+    unsafe { dwebp_args(&args) }
+}
+
+/// Runs `dwebp` on pre-validated `&CStr` CLI arguments (`args[0]` is the program name).
+///
+/// # Safety
+///
+/// If `-noasm` is passed in `args`, `dwebp_args` sets `VP8GetCPUInfo` to `None` and leaves it as
+/// `None` after returning. Callers must ensure external synchronization such that no other threads
+/// call `dwebp_args` / `dwebp_main`, perform non-atomic accesses to `VP8GetCPUInfo`, execute DSP
+/// initialization (`*Init()`), or call through global `static mut` DSP function-pointer tables for
+/// the duration of this call and until `VP8GetCPUInfo` is restored (if desired) and any subsequent
+/// DSP re-initialization completes.
+unsafe fn dwebp_args(args: &[&CStr]) -> c_int {
+    let mut in_file: Option<&CStr> = None;
+    let mut out_file: Option<&CStr> = None;
 
     let mut config_uninit = MaybeUninit::<WebPDecoderConfig>::zeroed();
     if webp_init_decoder_config(config_uninit.as_mut_ptr()) == 0 {
@@ -272,30 +320,19 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     let mut verbose = false;
     let mut quiet = false;
 
-    let args: &[*const c_char] = if argc > 0 {
-        debug_assert!(!argv.is_null());
-        // SAFETY: Caller guarantees `argv` is non-null and points to `argc` valid `*const c_char`
-        // elements when `argc > 0`.
-        unsafe { slice::from_raw_parts(argv.cast_const(), argc as usize) }
-    } else {
-        &[]
-    };
-
     let mut c = 1;
-    while c < args.len() {
+    while let Some(&arg) = args.get(c) {
         let mut parse_error: c_int = 0;
-        let arg_ptr = args[c];
-        // SAFETY: Caller guarantees every `args[c]` is a valid NUL-terminated C string.
-        let arg = unsafe { CStr::from_ptr(arg_ptr) }.to_bytes();
+        let rest = &args[c + 1..];
 
-        match arg {
+        match arg.to_bytes() {
             b"-h" | b"-help" => {
                 print_help();
                 return EXIT_SUCCESS;
             }
-            b"-o" if c + 1 < args.len() => {
+            b"-o" if let Some(&val) = rest.first() => {
                 c += 1;
-                out_file = args[c];
+                out_file = Some(val);
             }
             b"-alpha" => {
                 format = WebPOutputFileFormat::ALPHA_PLANE_ONLY;
@@ -338,10 +375,8 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
             b"-yuv" => {
                 format = WebPOutputFileFormat::RAW_YUV;
             }
-            b"-pixel_format" if c + 1 < args.len() => {
+            b"-pixel_format" if let Some(&fmt) = rest.first() => {
                 c += 1;
-                // SAFETY: `args[c]` is a valid NUL-terminated C string.
-                let fmt = unsafe { CStr::from_ptr(args[c]) };
                 match fmt.to_bytes() {
                     b"RGB" => format = WebPOutputFileFormat::RGB,
                     b"RGBA" => format = WebPOutputFileFormat::RGBA,
@@ -357,28 +392,19 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
                     b"YUV" => format = WebPOutputFileFormat::YUV,
                     b"YUVA" => format = WebPOutputFileFormat::YUVA,
                     _ => {
-                        let mut err = io::stderr().lock();
-                        let _ = err.write_all(b"Can't parse pixel_format ");
-                        let _ = err.write_all(fmt.to_bytes());
-                        let _ = err.write_all(b"\n");
+                        eprint_bytes("Can't parse pixel_format ", fmt.to_bytes(), "\n");
                         parse_error = 1;
                     }
                 }
             }
-            b"-external_memory" if c + 1 < args.len() => {
+            b"-external_memory" if let Some(&val) = rest.first() => {
                 c += 1;
-                // SAFETY: `args[c]` is a valid NUL-terminated C string.
-                use_external_memory = unsafe { ExUtilGetInt(args[c], 0, &raw mut parse_error) };
+                use_external_memory = parse_int_arg(val, &mut parse_error);
                 if !(0..=2).contains(&use_external_memory) {
                     parse_error = 1;
                 }
                 if parse_error != 0 {
-                    // SAFETY: `args[c]` is a valid NUL-terminated C string.
-                    let val_bytes = unsafe { CStr::from_ptr(args[c]) }.to_bytes();
-                    let mut err = io::stderr().lock();
-                    let _ = err.write_all(b"Can't parse 'external_memory' value ");
-                    let _ = err.write_all(val_bytes);
-                    let _ = err.write_all(b"\n");
+                    eprint_bytes("Can't parse 'external_memory' value ", val.to_bytes(), "\n");
                 }
             }
             b"-mt" => {
@@ -390,37 +416,23 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
             b"-nodither" => {
                 res.config.options.dithering_strength = 0;
             }
-            b"-dither" if c + 1 < args.len() => {
+            b"-dither" if let Some(&val) = rest.first() => {
                 c += 1;
-                // SAFETY: `args[c]` is a valid NUL-terminated C string.
-                res.config.options.dithering_strength =
-                    unsafe { ExUtilGetInt(args[c], 0, &raw mut parse_error) };
+                res.config.options.dithering_strength = parse_int_arg(val, &mut parse_error);
             }
-            b"-crop" if c + 4 < args.len() => {
+            b"-crop" if let [x, y, w, h, ..] = rest => {
                 res.config.options.use_cropping = 1;
-                // SAFETY: `args[c + 1..=c + 4]` are valid NUL-terminated C strings.
-                unsafe {
-                    res.config.options.crop_left =
-                        ExUtilGetInt(args[c + 1], 0, &raw mut parse_error);
-                    res.config.options.crop_top =
-                        ExUtilGetInt(args[c + 2], 0, &raw mut parse_error);
-                    res.config.options.crop_width =
-                        ExUtilGetInt(args[c + 3], 0, &raw mut parse_error);
-                    res.config.options.crop_height =
-                        ExUtilGetInt(args[c + 4], 0, &raw mut parse_error);
-                }
+                res.config.options.crop_left = parse_int_arg(x, &mut parse_error);
+                res.config.options.crop_top = parse_int_arg(y, &mut parse_error);
+                res.config.options.crop_width = parse_int_arg(w, &mut parse_error);
+                res.config.options.crop_height = parse_int_arg(h, &mut parse_error);
                 c += 4;
             }
-            b"-scale" | b"-resize" if c + 2 < args.len() => {
+            b"-scale" | b"-resize" if let [w, h, ..] = rest => {
                 // '-scale' is left for compatibility
                 res.config.options.use_scaling = 1;
-                // SAFETY: `args[c + 1]` and `args[c + 2]` are valid NUL-terminated C strings.
-                unsafe {
-                    res.config.options.scaled_width =
-                        ExUtilGetInt(args[c + 1], 0, &raw mut parse_error);
-                    res.config.options.scaled_height =
-                        ExUtilGetInt(args[c + 2], 0, &raw mut parse_error);
-                }
+                res.config.options.scaled_width = parse_int_arg(w, &mut parse_error);
+                res.config.options.scaled_height = parse_int_arg(h, &mut parse_error);
                 c += 2;
             }
             b"-flip" => {
@@ -444,22 +456,18 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
                 incremental = true;
             }
             b"--" => {
-                if c + 1 < args.len() {
-                    in_file = args[c + 1];
+                if let Some(&file) = rest.first() {
+                    in_file = Some(file);
                 }
                 break;
             }
             opt if opt.starts_with(b"-") => {
-                let mut err = io::stderr().lock();
-                let _ = err.write_all(b"Unknown option '");
-                let _ = err.write_all(opt);
-                let _ = err.write_all(b"'\n");
-                drop(err);
+                eprint_bytes("Unknown option '", opt, "'\n");
                 print_help();
                 return EXIT_FAILURE;
             }
             _ => {
-                in_file = arg_ptr;
+                in_file = Some(arg);
             }
         }
 
@@ -470,11 +478,11 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         c += 1;
     }
 
-    if in_file.is_null() {
+    let Some(in_file) = in_file else {
         let _ = writeln!(io::stderr(), "missing input file!!");
         print_help();
         return EXIT_FAILURE;
-    }
+    };
 
     if quiet {
         verbose = false;
@@ -482,12 +490,11 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
     let mut data_size: size_t = 0;
     #[cfg(target_os = "windows")]
-    // SAFETY: `in_file` is a valid NUL-terminated C string from `argv`.
-    let in_file_wide = unsafe { cstr_to_wide_nul(in_file) };
+    let in_file_wide = cstr_to_wide_nul(in_file);
     #[cfg(target_os = "windows")]
     let in_file_platform: *const c_char = in_file_wide.as_ptr().cast::<c_char>();
     #[cfg(not(target_os = "windows"))]
-    let in_file_platform: *const c_char = in_file;
+    let in_file_platform: *const c_char = in_file.as_ptr();
     // SAFETY: `in_file_platform` is a valid NUL-terminated platform string (`W_CHAR*`), and
     // out-pointers reference valid stack/struct storage.
     if unsafe {
@@ -498,41 +505,20 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     }
 
     let has_alpha = res.config.input.has_alpha != 0;
+    let rgb_default = if has_alpha { WebpCspMode::MODE_RGBA } else { WebpCspMode::MODE_RGB };
+    let bgr_default = if has_alpha { WebpCspMode::MODE_BGRA } else { WebpCspMode::MODE_BGR };
     res.config.output.colorspace = match format {
         WebPOutputFileFormat::PNG => {
-            #[cfg(feature = "have_wincodec")]
-            {
-                if has_alpha {
-                    WebpCspMode::MODE_BGRA
-                } else {
-                    WebpCspMode::MODE_BGR
-                }
-            }
-            #[cfg(not(feature = "have_wincodec"))]
-            {
-                if has_alpha {
-                    WebpCspMode::MODE_RGBA
-                } else {
-                    WebpCspMode::MODE_RGB
-                }
+            if cfg!(feature = "have_wincodec") {
+                bgr_default
+            } else {
+                rgb_default
             }
         }
         WebPOutputFileFormat::PAM => WebpCspMode::MODE_RGBA,
         WebPOutputFileFormat::PPM => WebpCspMode::MODE_RGB, // drops alpha for PPM
-        WebPOutputFileFormat::BMP => {
-            if has_alpha {
-                WebpCspMode::MODE_BGRA
-            } else {
-                WebpCspMode::MODE_BGR
-            }
-        }
-        WebPOutputFileFormat::TIFF => {
-            if has_alpha {
-                WebpCspMode::MODE_RGBA
-            } else {
-                WebpCspMode::MODE_RGB
-            }
-        }
+        WebPOutputFileFormat::BMP => bgr_default,
+        WebPOutputFileFormat::TIFF => rgb_default,
         WebPOutputFileFormat::PGM | WebPOutputFileFormat::RAW_YUV => {
             if has_alpha {
                 WebpCspMode::MODE_YUVA
@@ -540,7 +526,9 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
                 WebpCspMode::MODE_YUV
             }
         }
-        WebPOutputFileFormat::ALPHA_PLANE_ONLY => WebpCspMode::MODE_YUVA,
+        WebPOutputFileFormat::ALPHA_PLANE_ONLY | WebPOutputFileFormat::YUVA => {
+            WebpCspMode::MODE_YUVA
+        }
         // forced modes:
         WebPOutputFileFormat::RGB => WebpCspMode::MODE_RGB,
         WebPOutputFileFormat::RGBA => WebpCspMode::MODE_RGBA,
@@ -554,7 +542,6 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         WebPOutputFileFormat::Argb => WebpCspMode::MODE_Argb,
         WebPOutputFileFormat::rgbA_4444 => WebpCspMode::MODE_rgbA_4444,
         WebPOutputFileFormat::YUV => WebpCspMode::MODE_YUV,
-        WebPOutputFileFormat::YUVA => WebpCspMode::MODE_YUVA,
     };
 
     if use_external_memory > 0 && (format as u32) >= (WebPOutputFileFormat::RGB as u32) {
@@ -583,61 +570,26 @@ pub unsafe fn dwebp_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         let _ = writeln!(io::stderr(), "Time to decode picture: {decode_time:.3}s");
     }
 
-    let mut ok = status == VP8StatusCode::Vp8StatusOk;
-    if !ok {
-        // SAFETY: `in_file` is a valid NUL-terminated C string.
+    if status != VP8StatusCode::Vp8StatusOk {
+        // SAFETY: `in_file.as_ptr()` is a valid NUL-terminated C string.
         unsafe {
-            PrintWebPError(in_file, status as c_int);
+            PrintWebPError(in_file.as_ptr(), status as c_int);
         }
         return EXIT_FAILURE;
     }
 
-    if !out_file.is_null() {
-        if !quiet {
-            // SAFETY: `in_file` is non-null and points to a valid NUL-terminated C string from
-            // `argv`.
-            let in_bytes = unsafe { CStr::from_ptr(in_file) }.to_bytes();
-            let alpha_suffix = if res.config.input.has_alpha != 0 { " (with alpha)" } else { "" };
-            let fmt_idx = res.config.input.format as usize;
-            debug_assert!(fmt_idx < FORMAT_TYPE.len());
-            let fmt_name = FORMAT_TYPE[fmt_idx];
-            let mut err = io::stderr().lock();
-            let _ = err.write_all(b"Decoded ");
-            let _ = err.write_all(in_bytes);
-            let _ = writeln!(
-                err,
-                ". Dimensions: {} x {} {alpha_suffix}. Format: {fmt_name}. Now saving...",
-                res.config.output.width, res.config.output.height,
-            );
-        }
-        // SAFETY: `out_file` is non-null and points to a valid NUL-terminated C string from `argv`.
-        let out_cstr = unsafe { CStr::from_ptr(out_file) };
+    if !quiet {
+        log_decode_summary(in_file, &res.config, out_file.is_some());
+    }
+    if let Some(out_cstr) = out_file {
         // SAFETY: `res.config.output` was populated by `DecodeWebP` / `DecodeWebPIncremental` and
-        // not modified since, and `out_cstr` is a valid NUL-terminated C string.
-        ok = unsafe { save_output(&res.config.output, format, out_cstr, verbose, quiet) };
-    } else if !quiet {
-        // SAFETY: `in_file` is non-null and points to a valid NUL-terminated C string from `argv`.
-        let in_bytes = unsafe { CStr::from_ptr(in_file) }.to_bytes();
-        let alpha_suffix = if res.config.input.has_alpha != 0 { " (with alpha)" } else { "" };
-        let fmt_idx = res.config.input.format as usize;
-        debug_assert!(fmt_idx < FORMAT_TYPE.len());
-        let fmt_name = FORMAT_TYPE[fmt_idx];
-        let mut err = io::stderr().lock();
-        let _ = err.write_all(b"File ");
-        let _ = err.write_all(in_bytes);
-        let _ = writeln!(
-            err,
-            " can be decoded (dimensions: {} x {} {alpha_suffix}. Format: {fmt_name}).",
-            res.config.output.width, res.config.output.height,
-        );
-        let _ = writeln!(err, "Nothing written; use -o flag to save the result as e.g. PNG.");
+        // not modified since.
+        if !unsafe { save_output(&res.config.output, format, out_cstr, verbose, quiet) } {
+            return EXIT_FAILURE;
+        }
     }
 
-    if ok {
-        EXIT_SUCCESS
-    } else {
-        EXIT_FAILURE
-    }
+    EXIT_SUCCESS
 }
 
 // Allowed because examples/dwebp.rs is compiled both as the :dwebp_rs_no_prefix library crate and
@@ -651,16 +603,15 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let ret = {
-        let cstrings: Vec<CString> =
-            std::env::args_os().map(|arg| os_str_to_cstring(&arg)).collect();
-        let mut argv: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
-        // SAFETY: `argv` contains `cstrings.len()` valid NUL-terminated C string pointers backed
-        // by `cstrings`, which outlives `dwebp_main`, and `main` invokes `dwebp_main` on a single
-        // thread.
-        unsafe { dwebp_main(argv.len() as c_int, argv.as_mut_ptr()) }
+        let cstrings = collect_os_args_cstrings()
+            .expect("command-line argument must not contain interior NUL");
+        let args: Vec<&CStr> = cstrings.iter().map(CString::as_c_str).collect();
+        // SAFETY: `main` invokes `dwebp_args` on a single thread before any worker threads are
+        // spawned, so `-noasm` cannot race with concurrent DSP initialization or `VP8GetCPUInfo`
+        // reads.
+        unsafe { dwebp_args(&args) }
     };
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
+    flush_stdio();
     std::process::exit(ret);
 }
 
@@ -676,14 +627,14 @@ struct DecodeResources {
 
 impl Drop for DecodeResources {
     fn drop(&mut self) {
-        // SAFETY: `self.config` was initialized by `webp_init_decoder_config`, and
-        // `self.external_buffer` / `self.data` are either null or allocated via `WebPMalloc` /
-        // `LoadWebP`.
+        // SAFETY: `self.config.output` was initialized by `webp_init_decoder_config` (and
+        // populated by `DecodeWebP` / `DecodeWebPIncremental` if decoding ran), with any internal
+        // `private_memory` owned exclusively by `self.config.output` and unused after drop.
         unsafe {
             WebPFreeDecBuffer(&raw mut self.config.output);
-            WebPFree(self.external_buffer.cast::<c_void>());
-            WebPFree(self.data.cast_mut().cast::<c_void>());
         }
+        WebPFree(self.external_buffer.cast::<c_void>());
+        WebPFree(self.data.cast_mut().cast::<c_void>());
     }
 }
 
@@ -707,28 +658,12 @@ fn write_stdout(args: std::fmt::Arguments<'_>) {
             return;
         }
     }
-    let _ = io::stdout().write_fmt(args);
-}
-
-/// Converts a NUL-terminated C string pointer to a NUL-terminated UTF-16 buffer (`W_CHAR*`)
-/// for Windows wide-character file APIs in `imageio_util` / `image_enc`.
-///
-/// # Safety
-///
-/// `ptr` must be non-null and point to a valid NUL-terminated C string.
-#[cfg(target_os = "windows")]
-unsafe fn cstr_to_wide_nul(ptr: *const c_char) -> Vec<u16> {
-    // SAFETY: Caller guarantees `ptr` points to a valid NUL-terminated C string.
-    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().encode_utf16().chain(Some(0)).collect()
+    write_stdout_fmt(args);
 }
 
 /// Converts a command-line [`OsStr`] argument into a NUL-terminated [`CString`].
 pub fn os_str_to_cstring(s: &OsStr) -> CString {
-    #[cfg(unix)]
-    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(s).to_vec();
-    #[cfg(not(unix))]
-    let bytes = s.to_string_lossy().into_owned().into_bytes();
-    CString::new(bytes).expect("command-line argument must not contain interior NUL")
+    try_os_str_to_cstring(s).expect("command-line argument must not contain interior NUL")
 }
 
 #[cfg(test)]
@@ -826,18 +761,18 @@ mod tests {
     }
 
     fn run_dwebp(args: &[&str]) -> c_int {
-        // `-noasm` makes `dwebp_main` overwrite the global `VP8GetCPUInfo`, which the DSP init of
+        // `-noasm` makes `dwebp_args` overwrite the global `VP8GetCPUInfo`, which the DSP init of
         // every other call reads. Tests run in parallel, so calls are serialized under
         // `DWEBP_MAIN_LOCK` and `RestoreVp8CpuInfo` restores the saved callback even on unwind.
         let lock = DWEBP_MAIN_LOCK.lock().expect("DWEBP_MAIN_LOCK poisoned");
         let _restore = RestoreVp8CpuInfo::new(&lock);
         let cstrings: Vec<CString> =
             args.iter().map(|s| CString::new(*s).expect("valid CString")).collect();
-        let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
-        // SAFETY: `ptrs` contains `cstrings.len()` valid NUL-terminated pointers backed by
-        // `cstrings`, which outlives `dwebp_main`, and `lock` holds `DWEBP_MAIN_LOCK` across the
-        // call so no other test thread accesses `VP8GetCPUInfo` or runs DSP init concurrently.
-        unsafe { dwebp_main(ptrs.len() as c_int, ptrs.as_mut_ptr()) }
+        let cstrs: Vec<&CStr> = cstrings.iter().map(CString::as_c_str).collect();
+        // SAFETY: `lock` holds `DWEBP_MAIN_LOCK` across the call so no other test thread accesses
+        // `VP8GetCPUInfo` or runs DSP init concurrently, and `_restore` restores `VP8GetCPUInfo` on
+        // return or unwind.
+        unsafe { dwebp_args(&cstrs) }
     }
 
     fn run_dwebp_stdout(args: &[&str]) -> (c_int, Vec<u8>) {

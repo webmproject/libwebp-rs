@@ -12,14 +12,13 @@ use crate::dec::vp8_dec::VP8Io;
 use crate::dec::vp8_dec_impl::decode_mb_with_wht;
 use crate::dec::vp8i_dec::{VP8Decoder, VP8MB};
 use crate::dec::{
-    vp8_delete, vp8_enter_critical, vp8_exit_critical, vp8_get_headers,
-    vp8_get_info, vp8_get_thread_method, vp8_init_dithering, vp8_init_frame, vp8_init_io,
-    vp8_init_scanline, vp8_new, vp8_parse_intra_mode_row, vp8_process_row, vp8l_decode_header,
-    vp8l_decode_image, webp_allocate_dec_buffer, webp_avoid_slow_memory,
-    webp_copy_dec_buffer_pixels, webp_flip_buffer, webp_init_custom_io, webp_parse_headers,
-    webp_reset_dec_params, VP8IoPutHook, VP8IoSetupHook, VP8IoTeardownHook, VP8LDecoder,
-    VP8LDelete, VP8LNew, WebPDecParams, WebPFreeDecBuffer, WebPGetFeaturesInternal,
-    WebPHeaderStructure,
+    vp8_delete, vp8_enter_critical, vp8_exit_critical, vp8_get_headers, vp8_get_info,
+    vp8_get_thread_method, vp8_init_dithering, vp8_init_frame, vp8_init_io, vp8_init_scanline,
+    vp8_new, vp8_parse_intra_mode_row, vp8_process_row, vp8l_decode_header, vp8l_decode_image,
+    webp_allocate_dec_buffer, webp_avoid_slow_memory, webp_copy_dec_buffer_pixels,
+    webp_flip_buffer, webp_init_custom_io, webp_parse_headers, webp_reset_dec_params, VP8IoPutHook,
+    VP8IoSetupHook, VP8IoTeardownHook, VP8LDecoder, VP8LDelete, VP8LNew, WebPDecParams,
+    WebPFreeDecBuffer, WebPGetFeaturesInternal, WebPHeaderStructure,
 };
 use crate::dsp::vp8_dec_dsp;
 use crate::utils::{
@@ -403,42 +402,70 @@ unsafe fn change_state(idec: *mut WebPIDecoder, new_state: DecState, consumed_by
 }
 
 /// Headers
+///
+/// # Safety
+///
+/// `idec` must be non-null, aligned, initialized, and exclusively accessible for
+/// the call. When `(*idec).mem.buf` is non-null, `mem.start..mem.end` must lie
+/// within a single live allocation of initialized bytes not concurrently mutated
+/// during this call.
 unsafe fn decode_web_pheaders(idec: *mut WebPIDecoder) -> VP8StatusCode {
     unsafe {
         let mem = &(*idec).mem;
-        let data = mem.buf.add(mem.start);
-        let curr_size = mem_data_size(mem);
-        let mut headers: WebPHeaderStructure = MaybeUninit::zeroed().assume_init();
-
-        headers.data = data;
-        headers.data_size = curr_size;
-        headers.have_all_data = 0;
-        let status = webp_parse_headers(&mut headers);
-        if status == VP8StatusCode::Vp8StatusNotEnoughData {
-            return VP8StatusCode::Vp8StatusSuspended; // We haven't found a VP8 chunk yet.
-        } else if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
-            return idec_error(idec, status);
+        if mem.buf.is_null() {
+            return VP8StatusCode::Vp8StatusSuspended;
         }
+        let curr_size = mem_data_size(mem);
+        if curr_size > isize::MAX as usize {
+            return idec_error(idec, VP8StatusCode::Vp8StatusInvalidParam);
+        }
+        let data = mem.buf.add(mem.start);
+        let (offset, alpha_range, compressed_size, is_lossless) = {
+            let input = if curr_size == 0 {
+                &[]
+            } else {
+                // SAFETY: `mem.buf` is non-null and `mem.start..mem.end` spans
+                // `curr_size <= isize::MAX` initialized readable bytes in one
+                // allocation with no concurrent mutation per `# Safety`.
+                std::slice::from_raw_parts(data, curr_size)
+            };
+            let mut headers = WebPHeaderStructure { data: input, ..Default::default() };
+            let status = webp_parse_headers(&mut headers);
+            if status == VP8StatusCode::Vp8StatusNotEnoughData {
+                return VP8StatusCode::Vp8StatusSuspended; // We haven't found a VP8 chunk yet.
+            } else if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
+                return idec_error(idec, status);
+            }
+            (headers.offset, headers.alpha_range, headers.compressed_size, headers.is_lossless)
+        };
 
-        (*idec).chunk_size = headers.compressed_size;
-        (*idec).is_lossless = headers.is_lossless != 0;
+        (*idec).chunk_size = compressed_size;
+        (*idec).is_lossless = is_lossless;
         if !(*idec).is_lossless {
             let dec = vp8_new();
             if dec.is_null() {
                 return VP8StatusCode::Vp8StatusOutOfMemory;
             }
+            let (alpha_data, alpha_data_size) = match alpha_range {
+                Some(range) => {
+                    // SAFETY: `webp_parse_headers` returned `Vp8StatusOk`, ensuring
+                    // `range.start <= range.end <= curr_size` within `data`.
+                    (data.add(range.start).cast_const(), range.len())
+                }
+                None => (ptr::null(), 0),
+            };
             (*dec).incremental = true;
-            (*dec).alpha_data = headers.alpha_data;
-            (*dec).alpha_data_size = headers.alpha_data_size;
+            (*dec).alpha_data = alpha_data;
+            (*dec).alpha_data_size = alpha_data_size;
             (*idec).dec = dec as *mut c_void;
-            change_state(idec, DecState::StateVp8Header, headers.offset);
+            change_state(idec, DecState::StateVp8Header, offset);
         } else {
             let dec = VP8LNew();
             if dec.is_null() {
                 return VP8StatusCode::Vp8StatusOutOfMemory;
             }
             (*idec).dec = dec as *mut c_void;
-            change_state(idec, DecState::StateVp8lHeader, headers.offset);
+            change_state(idec, DecState::StateVp8lHeader, offset);
         }
         VP8StatusCode::Vp8StatusOk
     }
@@ -574,7 +601,7 @@ unsafe fn decode_remaining(idec: *mut WebPIDecoder) -> VP8StatusCode {
     // the crop window: the rows below are never emitted.
     while unsafe { (*dec).mb_y < (*dec).br_mb_y } {
         if unsafe { (*idec).last_mb_y != (*dec).mb_y } {
-            if unsafe { vp8_parse_intra_mode_row(&mut (*dec).br, dec) } == 0 {
+            if unsafe { vp8_parse_intra_mode_row(&raw mut (*dec).br, dec) } == 0 {
                 // note: normally, error shouldn't occur since we already have the whole
                 // partition0 available here in DecodeRemaining(). Reaching EOF while
                 // reading intra modes really means a BITSTREAM_ERROR.
@@ -773,7 +800,8 @@ fn new_decoder(
 
         init_mem_buffer(&mut (*idec_ptr).mem);
         // SAFETY: `idec_ptr` is non-null and uniquely owned here, so
-        // `&mut (*idec_ptr).io` is valid for writes of `size_of::<VP8Io>()` bytes.
+        // `&mut (*idec_ptr).output` and `&mut (*idec_ptr).io` are valid, aligned,
+        // zero-initialized mutable references.
         if webp_init_dec_buffer(&mut (*idec_ptr).output) == 0
             || vp8_init_io(&mut (*idec_ptr).io) == 0
         {
@@ -781,7 +809,10 @@ fn new_decoder(
             return ptr::null_mut();
         }
 
-        webp_reset_dec_params(&mut (*idec_ptr).params);
+        // SAFETY: `idec_ptr` is uniquely owned and aligned; pass a raw field
+        // pointer so `ptr::write` inside `webp_reset_dec_params` initializes
+        // `params` directly without forming an intermediate reference.
+        webp_reset_dec_params(&raw mut (*idec_ptr).params);
         if output_buffer.is_null() || webp_avoid_slow_memory(output_buffer, features) != 0 {
             (*idec_ptr).params.output = &raw mut (*idec_ptr).output;
             (*idec_ptr).final_output = output_buffer;
@@ -1527,13 +1558,13 @@ mod tests {
         Ok(())
     }
 
-    unsafe fn dummy_put(_io: *const crate::dec::VP8Io) -> c_int {
+    unsafe extern "C" fn dummy_put(_io: *const crate::dec::VP8Io) -> c_int {
         42
     }
-    unsafe fn dummy_setup(_io: *mut crate::dec::VP8Io) -> c_int {
+    unsafe extern "C" fn dummy_setup(_io: *mut crate::dec::VP8Io) -> c_int {
         43
     }
-    unsafe fn dummy_teardown(io: *const crate::dec::VP8Io) {
+    unsafe extern "C" fn dummy_teardown(io: *const crate::dec::VP8Io) {
         if !io.is_null() && !unsafe { (*io).opaque.is_null() } {
             let p = unsafe { (*io).opaque as *mut c_int };
             unsafe { *p = 44 };

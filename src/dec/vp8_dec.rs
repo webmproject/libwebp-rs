@@ -9,9 +9,10 @@
 //
 // Author: Skal (pascal.massimino@gmail.com)
 
-use crate::dec::vp8_dec_impl::vp8_init_io_internal;
+#![deny(unsafe_code)]
+
 use crate::dec::{VP8Decoder, WebPIDecoder};
-use crate::webp::decode::{VP8StatusCode, WEBP_DECODER_ABI_VERSION};
+use crate::webp::decode::VP8StatusCode;
 use libc::{c_char, c_int, c_void, size_t};
 
 //------------------------------------------------------------------------------
@@ -33,9 +34,9 @@ use libc::{c_char, c_int, c_void, size_t};
 //   return ok;
 
 // Input / Output
-pub type VP8IoPutHook = Option<unsafe fn(io: *const VP8Io) -> c_int>;
-pub type VP8IoSetupHook = Option<unsafe fn(io: *mut VP8Io) -> c_int>;
-pub type VP8IoTeardownHook = Option<unsafe fn(io: *const VP8Io)>;
+pub type VP8IoPutHook = Option<unsafe extern "C" fn(io: *const VP8Io) -> c_int>;
+pub type VP8IoSetupHook = Option<unsafe extern "C" fn(io: *mut VP8Io) -> c_int>;
+pub type VP8IoTeardownHook = Option<unsafe extern "C" fn(io: *const VP8Io)>;
 
 #[repr(C)]
 #[derive(Clone, Default)]
@@ -132,17 +133,11 @@ pub struct VP8Io {
 /// Returns false in case of version mismatch. Upon such failure, no other
 /// decoding function should be called (vp8_decode, vp8_get_headers, ...)
 ///
-/// # Safety
-///
-/// `io` must be either null or valid for writes of `size_of::<VP8Io>()` bytes
-/// (it may point to uninitialized memory), properly aligned, and not aliased by
-/// any other live reference. On success, `*io` is fully zero-initialized.
+/// Note: the ABI version check lives only in `vp8_init_io_internal`; `1` is
+/// returned unconditionally here for parity with C `VP8InitIo`.
 #[must_use]
 #[inline(always)]
-pub unsafe fn vp8_init_io(io: *mut VP8Io) -> c_int {
-    // SAFETY: Caller guarantees that `io` is either null or valid for writes of
-    // `size_of::<VP8Io>()` bytes, properly aligned, and not aliased by any
-    // other live reference. `WEBP_DECODER_ABI_VERSION` is the expected decoder
-    // ABI version constant.
-    unsafe { vp8_init_io_internal(io, WEBP_DECODER_ABI_VERSION) }
+pub fn vp8_init_io(io: &mut VP8Io) -> c_int {
+    *io = VP8Io::default();
+    1
 }
