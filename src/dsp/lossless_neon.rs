@@ -22,22 +22,24 @@ use libc::c_int;
 use std::arch::aarch64::{
     int16x8_t, uint16x8_t, uint32x4_t, uint8x16_t, uint8x16x3_t, uint8x8_t, vabdq_u8, vadd_u8,
     vaddq_s16, vaddq_s8, vaddq_u8, vaddw_s8, vandq_u32, vbslq_u8, vcgt_u8, vcgtq_u8, vcleq_u32,
-    vcombine_u8, vdup_n_u32, vdupq_n_u32, vextq_u16, vextq_u8, vget_high_u8, vget_lane_u32,
-    vget_low_u8, vgetq_lane_u32, vhadd_u8, vhaddq_u8, vhsub_u8, vhsubq_u8, vld1_u32, vld1_u8,
+    vcombine_u8, vdup_n_u32, vdupq_laneq_u32, vdupq_n_u32, vextq_u16, vextq_u8, vget_high_u8,
+    vget_lane_u32, vget_low_u8, vgetq_lane_u32, vhadd_u8, vhaddq_u8, vhsub_u8, vhsubq_u8, vld1_u32,
     vld1q_s16, vld1q_u32, vld1q_u8, vld4q_u8, vmovl_u8, vorrq_u32, vpaddlq_u16, vpaddlq_u8,
-    vqdmulhq_s16, vqmovun_s16, vreinterpret_s8_u8, vreinterpret_u32_u8, vreinterpret_u8_u32,
-    vreinterpretq_s16_s8, vreinterpretq_s16_u16, vreinterpretq_s16_u8, vreinterpretq_s8_s16,
-    vreinterpretq_s8_u32, vreinterpretq_s8_u8, vreinterpretq_u16_s8, vreinterpretq_u32_s16,
-    vreinterpretq_u32_u16, vreinterpretq_u32_u8, vreinterpretq_u8_u32, vshlq_n_s16, vshrq_n_u16,
-    vshrq_n_u32, vst1_lane_u32, vst1q_lane_u32, vst1q_u32, vst1q_u8, vst3q_u8, vst4q_u8, vsubl_u8,
-    vtbl1_u8,
+    vqdmulhq_s16, vqmovun_s16, vqtbl1q_u8, vreinterpret_s8_u8, vreinterpret_u32_u8,
+    vreinterpret_u8_u32, vreinterpretq_s16_s8, vreinterpretq_s16_u16, vreinterpretq_s16_u8,
+    vreinterpretq_s8_s16, vreinterpretq_s8_u32, vreinterpretq_s8_u8, vreinterpretq_u16_s8,
+    vreinterpretq_u32_s16, vreinterpretq_u32_u16, vreinterpretq_u32_u8, vreinterpretq_u8_u32,
+    vshlq_n_s16, vshrq_n_u16, vshrq_n_u32, vst1_lane_u32, vst1q_lane_u32, vst1q_u32, vst1q_u8,
+    vst3q_u8, vsubl_u8,
 };
 
 //------------------------------------------------------------------------------
 // Colorspace conversion functions
 
-// gcc 4.6.0 had some trouble (NDK-r9) with this code. We only use it for
-// gcc-4.8.x at least.
+#[cfg(target_feature = "neon")]
+const BGRA_TO_RGBA_SHUFFLE_16: [u8; 16] =
+    [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+
 #[cfg(target_feature = "neon")]
 unsafe fn convert_bgra_to_rgba_neon(
     src: *const u32, // WEBP_RESTRICT
@@ -45,20 +47,28 @@ unsafe fn convert_bgra_to_rgba_neon(
     dst: *mut u8, // WEBP_RESTRICT
 ) {
     unsafe {
-        let safe_pixels = (num_pixels.max(0) & !15) as usize;
-        for i in (0..safe_pixels).step_by(16) {
-            let mut pixel = vld4q_u8(src.add(i) as *const u8);
-            // swap B and R. (VSWP d0,d2 has no intrinsics equivalent!)
-            let tmp = pixel.0;
-            pixel.0 = pixel.2;
-            pixel.2 = tmp;
-            vst4q_u8(dst.add(i * 4), pixel);
+        let shuffle = vld1q_u8(BGRA_TO_RGBA_SHUFFLE_16.as_ptr());
+        let n = num_pixels.max(0) as usize;
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let p0 = vld1q_u8(src.add(i) as *const u8);
+            let p1 = vld1q_u8(src.add(i + 4) as *const u8);
+            let p2 = vld1q_u8(src.add(i + 8) as *const u8);
+            let p3 = vld1q_u8(src.add(i + 12) as *const u8);
+            vst1q_u8(dst.add(i * 4), vqtbl1q_u8(p0, shuffle));
+            vst1q_u8(dst.add((i + 4) * 4), vqtbl1q_u8(p1, shuffle));
+            vst1q_u8(dst.add((i + 8) * 4), vqtbl1q_u8(p2, shuffle));
+            vst1q_u8(dst.add((i + 12) * 4), vqtbl1q_u8(p3, shuffle));
+            i += 16;
         }
-        vp8l_convert_bgra_to_rgba_rust(
-            src.add(safe_pixels),
-            num_pixels & 15,
-            dst.add(safe_pixels * 4),
-        ); // left-overs
+        while i + 4 <= n {
+            let p0 = vld1q_u8(src.add(i) as *const u8);
+            vst1q_u8(dst.add(i * 4), vqtbl1q_u8(p0, shuffle));
+            i += 4;
+        }
+        if i < n {
+            vp8l_convert_bgra_to_rgba_rust(src.add(i), (n - i) as c_int, dst.add(i * 4));
+        }
     }
 }
 
@@ -307,18 +317,28 @@ unsafe fn predictor_add0_neon(
 ) {
     unsafe {
         let black = vreinterpretq_u8_u32(vdupq_n_u32(ARGB_BLACK));
-        let safe_pixels = (num_pixels.max(0) & !3) as usize;
-        for i in (0..safe_pixels).step_by(4) {
-            let src = loadq_u32p_as_u8(in_.offset(i as isize));
-            let res = vaddq_u8(src, black);
-            storeq_u8_as_u32p(out.offset(i as isize), res);
+        let n = num_pixels.max(0) as usize;
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let s0 = loadq_u32p_as_u8(in_.add(i));
+            let s1 = loadq_u32p_as_u8(in_.add(i + 4));
+            storeq_u8_as_u32p(out.add(i), vaddq_u8(s0, black));
+            storeq_u8_as_u32p(out.add(i + 4), vaddq_u8(s1, black));
+            i += 8;
         }
-        VP8LPredictorsAdd_C[0].expect("VP8LPredictorsAdd_C[0] must be set")(
-            in_.offset(safe_pixels as isize),
-            upper.offset(safe_pixels as isize),
-            num_pixels - safe_pixels as c_int,
-            out.offset(safe_pixels as isize),
-        );
+        if i + 4 <= n {
+            let s0 = loadq_u32p_as_u8(in_.add(i));
+            storeq_u8_as_u32p(out.add(i), vaddq_u8(s0, black));
+            i += 4;
+        }
+        if i < n {
+            VP8LPredictorsAdd_C[0].expect("VP8LPredictorsAdd_C[0] must be set")(
+                in_.add(i),
+                if upper.is_null() { upper } else { upper.add(i) },
+                (n - i) as c_int,
+                out.add(i),
+            );
+        }
     }
 }
 
@@ -332,28 +352,36 @@ unsafe fn predictor_add1_neon(
 ) {
     unsafe {
         let zero = loadq_u32_as_u8(0);
-        let safe_pixels = (num_pixels.max(0) & !3) as usize;
-        for i in (0..safe_pixels).step_by(4) {
-            // a | b | c | d
-            let src = loadq_u32p_as_u8(in_.offset(i as isize));
-            // 0 | a | b | c
-            let shift0 = vextq_u8(zero, src, 12);
-            // a | a + b | b + c | c + d
-            let sum0 = vaddq_u8(src, shift0);
-            // 0 | 0 | a | a + b
-            let shift1 = vextq_u8(zero, sum0, 8);
-            // a | a + b | a + b + c | a + b + c + d
-            let sum1 = vaddq_u8(sum0, shift1);
-            let prev = loadq_u32_as_u8(*out.offset(i as isize - 1));
-            let res = vaddq_u8(sum1, prev);
-            storeq_u8_as_u32p(out.offset(i as isize), res);
+        let n = num_pixels.max(0) as usize;
+        let safe_pixels = n & !3;
+        if safe_pixels > 0 {
+            let mut prev = loadq_u32_as_u8(*out.offset(-1));
+            let mut i = 0usize;
+            while i < safe_pixels {
+                // a | b | c | d
+                let src = loadq_u32p_as_u8(in_.add(i));
+                // 0 | a | b | c
+                let shift0 = vextq_u8(zero, src, 12);
+                // a | a + b | b + c | c + d
+                let sum0 = vaddq_u8(src, shift0);
+                // 0 | 0 | a | a + b
+                let shift1 = vextq_u8(zero, sum0, 8);
+                // a | a + b | a + b + c | a + b + c + d
+                let sum1 = vaddq_u8(sum0, shift1);
+                let res = vaddq_u8(sum1, prev);
+                storeq_u8_as_u32p(out.add(i), res);
+                prev = vreinterpretq_u8_u32(vdupq_laneq_u32::<3>(vreinterpretq_u32_u8(res)));
+                i += 4;
+            }
         }
-        VP8LPredictorsAdd_C[1].expect("VP8LPredictorsAdd_C[1] must be set")(
-            in_.offset(safe_pixels as isize),
-            upper.offset(safe_pixels as isize),
-            num_pixels - safe_pixels as c_int,
-            out.offset(safe_pixels as isize),
-        );
+        if safe_pixels < n {
+            VP8LPredictorsAdd_C[1].expect("VP8LPredictorsAdd_C[1] must be set")(
+                in_.add(safe_pixels),
+                if upper.is_null() { upper } else { upper.add(safe_pixels) },
+                (n - safe_pixels) as c_int,
+                out.add(safe_pixels),
+            );
+        }
     }
 }
 
@@ -369,19 +397,31 @@ macro_rules! generate_predictor_1 {
             out: *mut u32, //WEBP_RESTRICT
         ) {
             unsafe {
-                let safe_pixels = (num_pixels.max(0) & !3) as usize;
-                for i in (0..safe_pixels).step_by(4) {
-                    let src = loadq_u32p_as_u8(in_.offset(i as isize));
-                    let other = loadq_u32p_as_u8(upper.offset(i as isize + $offset));
-                    let res = vaddq_u8(src, other);
-                    storeq_u8_as_u32p(out.offset(i as isize), res);
+                let n = num_pixels.max(0) as usize;
+                let mut i = 0usize;
+                while i + 8 <= n {
+                    let s0 = loadq_u32p_as_u8(in_.add(i));
+                    let o0 = loadq_u32p_as_u8(upper.offset(i as isize + $offset));
+                    let s1 = loadq_u32p_as_u8(in_.add(i + 4));
+                    let o1 = loadq_u32p_as_u8(upper.offset(i as isize + 4 + $offset));
+                    storeq_u8_as_u32p(out.add(i), vaddq_u8(s0, o0));
+                    storeq_u8_as_u32p(out.add(i + 4), vaddq_u8(s1, o1));
+                    i += 8;
                 }
-                VP8LPredictorsAdd_C[$x].expect("VP8LPredictorsAdd_C[$x] must be set")(
-                    in_.offset(safe_pixels as isize),
-                    upper.offset(safe_pixels as isize),
-                    num_pixels - safe_pixels as c_int,
-                    out.offset(safe_pixels as isize),
-                );
+                if i + 4 <= n {
+                    let s0 = loadq_u32p_as_u8(in_.add(i));
+                    let o0 = loadq_u32p_as_u8(upper.offset(i as isize + $offset));
+                    storeq_u8_as_u32p(out.add(i), vaddq_u8(s0, o0));
+                    i += 4;
+                }
+                if i < n {
+                    VP8LPredictorsAdd_C[$x].expect("VP8LPredictorsAdd_C[$x] must be set")(
+                        in_.add(i),
+                        upper.add(i),
+                        (n - i) as c_int,
+                        out.add(i),
+                    );
+                }
             }
         }
     };
@@ -799,63 +839,43 @@ unsafe fn predictor_add13_neon(
 //------------------------------------------------------------------------------
 // Subtract-Green Transform
 
-// TODO: b/425837989 - Consider porting or removing this. Rust doesn't support vtbl1q_u8
-// // vtbl?_u8 are marked unavailable for iOS arm64 with Xcode < 6.3, use
-// // non-standard versions there.
-// #if defined(__APPLE__) && WEBP_AARCH64 && \
-//     defined(__apple_build_version__) && (__apple_build_version__< 6020037)
-// #define USE_VTBLQ
-// #endif
-
-// #ifdef USE_VTBLQ
-// // 255 = byte will be zeroed
-// static const uint8_t kGreenShuffle[16] = {
-//   1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255
-// };
-
-// static WEBP_INLINE uint8x16_t DoGreenShuffle_NEON(const uint8x16_t argb,
-//                                                   const uint8x16_t shuffle) {
-//   return vcombine_u8(vtbl1q_u8(argb, vget_low_u8(shuffle)),
-//                      vtbl1q_u8(argb, vget_high_u8(shuffle)));
-// }
-// #else  // !USE_VTBLQ
 /// 255 = byte will be zeroed
-const GREEN_SHUFFLE: [u8; 8] = [1, 255, 1, 255, 5, 255, 5, 255];
-
-#[inline(always)]
 #[cfg(target_feature = "neon")]
-unsafe fn do_green_shuffle_neon(argb: uint8x16_t, shuffle: uint8x8_t) -> uint8x16_t {
-    unsafe {
-        vcombine_u8(vtbl1_u8(vget_low_u8(argb), shuffle), vtbl1_u8(vget_high_u8(argb), shuffle))
-    }
-}
-// #endif  // USE_VTBLQ
+const GREEN_SHUFFLE_16: [u8; 16] =
+    [1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255];
 
 #[cfg(target_feature = "neon")]
 unsafe fn add_green_to_blue_and_red_neon(src: *const u32, num_pixels: c_int, dst: *mut u32) {
     unsafe {
-        let safe_pixels = (num_pixels.max(0) & !3) as usize;
-        // #ifdef USE_VTBLQ
-        //   let shuffle = vld1q_u8(kGreenShuffle);
-        // #else
-        let shuffle = vld1_u8(GREEN_SHUFFLE.as_ptr());
-        // #endif
-        for i in (0..safe_pixels).step_by(4) {
-            let argb = vld1q_u8(src.add(i) as *const u8);
-            let greens = do_green_shuffle_neon(argb, shuffle);
-            vst1q_u8(dst.add(i) as *mut u8, vaddq_u8(argb, greens));
+        let shuffle = vld1q_u8(GREEN_SHUFFLE_16.as_ptr());
+        let n = num_pixels.max(0) as usize;
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let p0 = vld1q_u8(src.add(i) as *const u8);
+            let p1 = vld1q_u8(src.add(i + 4) as *const u8);
+            let g0 = vqtbl1q_u8(p0, shuffle);
+            let g1 = vqtbl1q_u8(p1, shuffle);
+            vst1q_u8(dst.add(i) as *mut u8, vaddq_u8(p0, g0));
+            vst1q_u8(dst.add(i + 4) as *mut u8, vaddq_u8(p1, g1));
+            i += 8;
         }
-        // fallthrough and finish off with plain-C
-        vp8l_add_green_to_blue_and_red_rust(
-            src.add(safe_pixels),
-            num_pixels & 3,
-            dst.add(safe_pixels),
-        );
+        if i + 4 <= n {
+            let p0 = vld1q_u8(src.add(i) as *const u8);
+            let g0 = vqtbl1q_u8(p0, shuffle);
+            vst1q_u8(dst.add(i) as *mut u8, vaddq_u8(p0, g0));
+            i += 4;
+        }
+        if i < n {
+            vp8l_add_green_to_blue_and_red_rust(src.add(i), (n - i) as c_int, dst.add(i));
+        }
     }
 }
 
 //------------------------------------------------------------------------------
 // Color Transform
+
+#[cfg(target_feature = "neon")]
+const K0G0G_16: [u8; 16] = [255, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13];
 
 #[cfg(target_feature = "neon")]
 unsafe fn transform_color_inverse_neon(
@@ -892,15 +912,7 @@ unsafe fn transform_color_inverse_neon(
             cst((*m).red_to_blue),
         ];
         let mults_b2 = vld1q_s16(b2.as_ptr());
-        // #ifdef USE_VTBLQ
-        //   static const uint8_t kg0g0[16] = {
-        //     255, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13
-        //   };
-        //   let shuffle = vld1q_u8(kg0g0);
-        // #else
-        const K0G0G: [u8; 8] = [255, 1, 255, 1, 255, 5, 255, 5];
-        let shuffle = vld1_u8(K0G0G.as_ptr());
-        // #endif
+        let shuffle = vld1q_u8(K0G0G_16.as_ptr());
         let mask_ag = vdupq_n_u32(0xff00ff00u32);
         let safe_pixels = (num_pixels.max(0) & !3) as usize;
         for chunk in (0..safe_pixels).step_by(4) {
@@ -908,7 +920,7 @@ unsafe fn transform_color_inverse_neon(
             let in_ = vld1q_u8(src.offset(i) as *const u8);
             let a0g0 = vandq_u32(vreinterpretq_u32_u8(in_), mask_ag);
             // 0 g 0 g
-            let greens = do_green_shuffle_neon(in_, shuffle);
+            let greens = vqtbl1q_u8(in_, shuffle);
             // x dr  x db1
             let a = vqdmulhq_s16(vreinterpretq_s16_u8(greens), mults_rb);
             // x r'  x   b'
@@ -927,12 +939,14 @@ unsafe fn transform_color_inverse_neon(
             vst1q_u32(dst.offset(i), out);
         }
         // Fall-back to C-version for left-overs.
-        vp8l_transform_color_inverse_rust(
-            m,
-            src.add(safe_pixels),
-            num_pixels - safe_pixels as c_int,
-            dst.add(safe_pixels),
-        );
+        if safe_pixels < num_pixels.max(0) as usize {
+            vp8l_transform_color_inverse_rust(
+                m,
+                src.add(safe_pixels),
+                num_pixels - safe_pixels as c_int,
+                dst.add(safe_pixels),
+            );
+        }
     }
 }
 

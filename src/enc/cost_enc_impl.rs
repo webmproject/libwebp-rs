@@ -395,7 +395,30 @@ unsafe fn residual_cost_block<const FIRST: usize>(
             }
             (31 - mask.leading_zeros()) as usize
         };
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let last = {
+            use std::arch::aarch64::{
+                vceqzq_s16, vcombine_u8, vget_lane_u64, vld1q_s16, vmovn_u16, vmvnq_u8,
+                vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+            };
+            let c0 = vld1q_s16(coeffs);
+            let c1 = vld1q_s16(coeffs.add(8));
+            let eq = vcombine_u8(vmovn_u16(vceqzq_s16(c0)), vmovn_u16(vceqzq_s16(c1)));
+            let nz = vmvnq_u8(eq);
+            let mut mask64 =
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz))));
+            if FIRST == 1 {
+                mask64 &= !0xfu64;
+            }
+            if mask64 == 0 {
+                return (vp8_bit_cost(0, p0), 0);
+            }
+            ((63 - mask64.leading_zeros()) >> 2) as usize
+        };
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
         let last = {
             let mut l: c_int = -1;
             let mut i = 15isize;

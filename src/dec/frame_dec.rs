@@ -129,6 +129,24 @@ unsafe fn do_transform_inline(bits: u32, src: *const i16, dst: *mut u8) {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+unsafe fn do_transform_inline_neon(bits: u32, src: *const i16, dst: *mut u8) {
+    if bits & 0xc000_0000 != 0 {
+        unsafe {
+            if bits & 0x8000_0000 != 0 {
+                if bits & 0x4000_0000 != 0 {
+                    crate::dsp::transform_one_inline_neon(src, dst);
+                } else {
+                    crate::dsp::transform_ac3_inline_neon(src, dst);
+                }
+            } else {
+                crate::dsp::transform_dc_inline_neon(src, dst);
+            }
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn do_uv_transform(dsp: &Vp8DecDsp, bits: u32, src: *const i16, dst: *mut u8) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -157,7 +175,38 @@ unsafe fn do_uv_transform(dsp: &Vp8DecDsp, bits: u32, src: *const i16, dst: *mut
         }
         return;
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        let _ = dsp;
+        if bits & 0xff != 0 {
+            unsafe {
+                if bits & 0xaa != 0 {
+                    crate::dsp::transform_one_inline_neon(src, dst);
+                    crate::dsp::transform_one_inline_neon(src.add(16), dst.add(4));
+                    crate::dsp::transform_one_inline_neon(src.add(2 * 16), dst.add(4 * (BPS as usize)));
+                    crate::dsp::transform_one_inline_neon(src.add(3 * 16), dst.add(4 * (BPS as usize) + 4));
+                } else {
+                    if *src != 0 {
+                        crate::dsp::transform_dc_inline_neon(src, dst);
+                    }
+                    if *src.add(16) != 0 {
+                        crate::dsp::transform_dc_inline_neon(src.add(16), dst.add(4));
+                    }
+                    if *src.add(2 * 16) != 0 {
+                        crate::dsp::transform_dc_inline_neon(src.add(2 * 16), dst.add(4 * (BPS as usize)));
+                    }
+                    if *src.add(3 * 16) != 0 {
+                        crate::dsp::transform_dc_inline_neon(src.add(3 * 16), dst.add(4 * (BPS as usize) + 4));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     // any non-zero coeff at all?
     if bits & 0xff != 0 {
         // any non-zero AC coefficient?
@@ -364,7 +413,12 @@ unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
                         }
                         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                         do_transform_inline(bits, coeffs.add(n * 16), dst);
-                        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+                        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                        do_transform_inline_neon(bits, coeffs.add(n * 16), dst);
+                        #[cfg(not(any(
+                            all(target_arch = "x86_64", target_feature = "sse2"),
+                            all(target_arch = "aarch64", target_feature = "neon")
+                        )))]
                         do_transform(dsp, bits, coeffs.add(n * 16), dst);
                     }
                     bits <<= 2;
@@ -401,7 +455,21 @@ unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
                             bits <<= 4;
                         }
                     }
-                    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    for n in 0..16 {
+                        unsafe {
+                            do_transform_inline_neon(
+                                bits,
+                                coeffs.add(n * 16),
+                                y_dst.add(*K_SCAN.get_unchecked(n)),
+                            );
+                        }
+                        bits <<= 2;
+                    }
+                    #[cfg(not(any(
+                        all(target_arch = "x86_64", target_feature = "sse2"),
+                        all(target_arch = "aarch64", target_feature = "neon")
+                    )))]
                     for n in 0..16 {
                         unsafe {
                             do_transform(dsp, bits, coeffs.add(n * 16), y_dst.add(K_SCAN[n]));

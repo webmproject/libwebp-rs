@@ -85,6 +85,25 @@ unsafe fn find_match_length<const CHECK_BEST: bool, const USE_AVX2: bool>(
         }
         let len = max_limit as usize;
         let mut match_len = 0usize;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::{
+                vdupq_n_u32, veorq_u32, vget_lane_u64, vld1q_u32, vmaxvq_u32,
+                vreinterpret_u64_u16, vshrn_n_u32, vtstq_u32,
+            };
+            let all_ones = vdupq_n_u32(u32::MAX);
+            while match_len + 4 <= len {
+                let a = vld1q_u32(array1.add(match_len));
+                let b = vld1q_u32(array2.add(match_len));
+                let diff = veorq_u32(a, b);
+                if vmaxvq_u32(diff) != 0 {
+                    let nz = vtstq_u32(diff, all_ones);
+                    let mask64 = vget_lane_u64::<0>(vreinterpret_u64_u16(vshrn_n_u32::<16>(nz)));
+                    return (match_len + (mask64.trailing_zeros() >> 4) as usize) as c_int;
+                }
+                match_len += 4;
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if USE_AVX2 {
             // Check 4 pixels first (most matches are short), then widen to 8-pixel AVX2 chunks.

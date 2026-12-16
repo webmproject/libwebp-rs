@@ -924,7 +924,14 @@ fn get_cat_value_local(
     br: &mut VP8BitReader,
     p: &VP8ProbaArray,
 ) -> (VP8LocalBitVal, u64) {
-    get_cat_value_local_body::<false>(value, range, bits, br, p)
+    #[cfg(target_arch = "aarch64")]
+    {
+        get_cat_value_local_body::<true>(value, range, bits, br, p)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        get_cat_value_local_body::<false>(value, range, bits, br, p)
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -950,6 +957,17 @@ unsafe fn zero_block_32<const USE_AVX2: bool>(out: *mut i16) {
         }
         return;
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{vdupq_n_s16, vst1q_s16};
+        unsafe {
+            let z = vdupq_n_s16(0);
+            vst1q_s16(out, z);
+            vst1q_s16(out.add(8), z);
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     unsafe {
         ptr::write_bytes(out, 0, 16);
     }
@@ -1688,7 +1706,9 @@ unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
             } else {
                 parse_mb_row_tokens::<false, true, false>(dec, part_idx, transform_wht)
             };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let row_eof = parse_mb_row_tokens::<true, true, false>(dec, part_idx, transform_wht);
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let row_eof = parse_mb_row_tokens::<false, true, false>(dec, part_idx, transform_wht);
             if row_eof {
                 // Not in C: idle the row worker first, since finish_row() may call

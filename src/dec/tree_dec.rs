@@ -659,7 +659,17 @@ pub unsafe fn vp8_parse_intra_mode_row(br: *mut VP8BitReader, dec: *mut VP8Decod
                 skip_proba,
             );
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        run_intra_mode_row::<true>(
+            br_ref,
+            intra_t,
+            mb_data,
+            &mut intra_l,
+            update_map,
+            &segment_probas,
+            skip_proba,
+        );
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         run_intra_mode_row::<false>(
             br_ref,
             intra_t,

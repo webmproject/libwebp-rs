@@ -647,6 +647,11 @@ pub(crate) mod webp_enable_token_buffer {
             // SAFETY: Runtime feature detection above confirmed AVX2+BMI1+BMI2+LZCNT support.
             return unsafe { vp8_emit_tokens_bmi2(b, bw, probas, final_pass) };
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            return unsafe { vp8_emit_tokens_impl::<true>(b, bw, probas, final_pass) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         unsafe { vp8_emit_tokens_impl::<false>(b, bw, probas, final_pass) }
     }
 
