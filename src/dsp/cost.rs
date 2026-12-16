@@ -202,7 +202,7 @@ fn level_cost_precomputed_safe(
     flevel: usize,
 ) -> c_int {
     let fixed_cost = VP8_LEVEL_FIXED_COSTS[flevel.min(MAX_LEVEL)] as c_int;
-    let variable_cost = table[level] as c_int;
+    let variable_cost = table[level.min(MAX_VARIABLE_LEVEL)] as c_int;
     fixed_cost + variable_cost
 }
 
@@ -227,26 +227,29 @@ fn get_residual_cost_precomputed_safe<'a>(
     precomputed: &ResidualLevels,
     mut get_table: impl FnMut(usize, usize) -> &'a [u16; MAX_VARIABLE_LEVEL + 1],
 ) -> c_int {
-    let mut t = get_table(first, ctx0);
+    if first > last || last >= 16 {
+        return 0;
+    }
+    let mut t = get_table(first, ctx0.min(NUM_CTX as usize - 1));
     // bit_cost(1, p0) is already incorporated in t[] tables, but only if ctx != 0
     // (as required by the syntax). For ctx0 == 0, we need to add it here or it'll
     // be missing during the loop.
     let mut cost = if ctx0 == 0 { bit_cost_safe(1, p0) } else { 0 };
     for n in first..last {
-        let ctx = usize::from(precomputed.ctxs[n]);
-        let level = usize::from(precomputed.levels[n]);
+        let ctx = usize::from(precomputed.ctxs[n]).min(NUM_CTX as usize - 1);
+        let level = usize::from(precomputed.levels[n]).min(MAX_VARIABLE_LEVEL);
         let flevel = usize::from(precomputed.abs_levels[n]);
         cost += level_cost_precomputed_safe(t, level, flevel);
         t = get_table(n + 1, ctx);
     }
     // Last coefficient is always non-zero
-    let level = usize::from(precomputed.levels[last]);
+    let level = usize::from(precomputed.levels[last]).min(MAX_VARIABLE_LEVEL);
     let flevel = usize::from(precomputed.abs_levels[last]);
     debug_assert!(flevel != 0);
     cost += level_cost_precomputed_safe(t, level, flevel);
     if last < 15 {
-        let b = usize::from(VP8_ENC_BANDS[last + 1]);
-        let ctx = usize::from(precomputed.ctxs[last]);
+        let b = usize::from(VP8_ENC_BANDS[last + 1]) & (NUM_BANDS as usize - 1);
+        let ctx = usize::from(precomputed.ctxs[last]).min(NUM_CTX as usize - 1);
         let last_p0 = prob[b][ctx][0];
         cost += bit_cost_safe(0, last_p0);
     }
