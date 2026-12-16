@@ -524,6 +524,8 @@ pub unsafe fn vp8l_bit_writer_num_bytes(bw: *const VP8LBitWriter) -> size_t {
 }
 
 /// Returns true on success.
+#[cold]
+#[inline(never)]
 #[must_use]
 fn vp8l_bit_writer_resize(bw: &mut VP8LBitWriter, extra_size: size_t) -> bool {
     let max_bytes = unsafe { bw.end.offset_from(bw.buf) } as size_t;
@@ -645,27 +647,39 @@ pub unsafe fn vp8l_bit_writer_swap(src: *mut VP8LBitWriter, dst: *mut VP8LBitWri
     }
 }
 
+#[cold]
+#[inline(never)]
+fn vp8l_bit_writer_grow(bw: &mut VP8LBitWriter) -> bool {
+    let extra_size = unsafe { bw.end.offset_from(bw.buf) } as u64 + MIN_EXTRA_SIZE;
+    if !check_size_overflow(extra_size) || !vp8l_bit_writer_resize(bw, extra_size as size_t) {
+        bw.cur = bw.buf;
+        bw.error = 1;
+        return false;
+    }
+    true
+}
+
 /// Internal function for VP8LPutBits flushing VP8L_WRITER_BITS bits from the
 /// written state.
+#[inline(always)]
 pub unsafe fn vp8l_put_bits_flush_bits(
     bw: *mut VP8LBitWriter,
     used: *mut c_int,
     bits: *mut Vp8lAtype,
 ) {
-    let mut bw = unsafe { &mut (*bw) };
-    // If needed, make some room by flushing some bits out.
-    if unsafe { bw.cur.add(VP8L_WRITER_BYTES) } > bw.end {
-        let extra_size = unsafe { bw.end.offset_from(bw.buf) } as u64 + MIN_EXTRA_SIZE;
-        if !check_size_overflow(extra_size) || !vp8l_bit_writer_resize(bw, extra_size as size_t) {
-            bw.cur = bw.buf;
-            bw.error = 1;
-            return;
+    unsafe {
+        let bw = &mut *bw;
+        // If needed, make some room by flushing some bits out.
+        if bw.cur.add(VP8L_WRITER_BYTES) > bw.end {
+            if !vp8l_bit_writer_grow(bw) {
+                return;
+            }
         }
+        *(bw.cur.cast::<Vp8lWtype>()) = ((*bits) as Vp8lWtype).to_le();
+        bw.cur = bw.cur.add(VP8L_WRITER_BYTES);
+        *bits >>= VP8L_WRITER_BITS;
+        *used -= VP8L_WRITER_BITS as c_int;
     }
-    unsafe { *(bw.cur.cast::<Vp8lWtype>()) = WSWAP((*bits) as Vp8lWtype) };
-    bw.cur = unsafe { bw.cur.add(VP8L_WRITER_BYTES) };
-    unsafe { *bits >>= VP8L_WRITER_BITS };
-    unsafe { *used -= VP8L_WRITER_BITS as c_int };
 }
 
 /// PutBits internal function used in the 16 bit Vp8lWtype case.
@@ -729,11 +743,22 @@ pub unsafe fn vp8l_put_bits(bw: *mut VP8LBitWriter, bits: u32, n_bits: c_int) {
         return;
     }
     unsafe {
-        if (*bw).used >= VP8L_WRITER_BITS as c_int {
-            vp8l_put_bits_flush_bits(bw, &mut (*bw).used, &mut (*bw).bits);
+        let bw = &mut *bw;
+        let mut used = bw.used;
+        let mut lbits = bw.bits;
+        if used >= VP8L_WRITER_BITS as c_int {
+            if bw.cur.add(VP8L_WRITER_BYTES) > bw.end {
+                if !vp8l_bit_writer_grow(bw) {
+                    return;
+                }
+            }
+            *(bw.cur.cast::<Vp8lWtype>()) = (lbits as Vp8lWtype).to_le();
+            bw.cur = bw.cur.add(VP8L_WRITER_BYTES);
+            lbits >>= VP8L_WRITER_BITS;
+            used -= VP8L_WRITER_BITS as c_int;
         }
-        (*bw).bits |= (bits as Vp8lAtype) << (*bw).used;
-        (*bw).used += n_bits;
+        bw.bits = lbits | ((bits as Vp8lAtype) << used);
+        bw.used = used + n_bits;
     }
 }
 

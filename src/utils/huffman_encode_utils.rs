@@ -8,20 +8,8 @@
 //! Entropy encoding (Huffman) for webp lossless.
 
 use crate::webp::format_constants::MAX_ALLOWED_CODE_LENGTH;
-use libc::{c_int, c_void, memmove, memset};
-
-#[cfg(not(target_os = "windows"))]
-use libc::qsort;
-// TODO: b/425837989 - Remove this once qsort is replaced with a Rust implementation.
-#[cfg(target_os = "windows")]
-unsafe extern "C" {
-    fn qsort(
-        data: *mut c_void,
-        size: usize,
-        elem_size: usize,
-        cmp: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
-    ) -> c_void;
-}
+use libc::c_int;
+use std::mem::MaybeUninit;
 // -----------------------------------------------------------------------------
 // Util function to optimize the symbol map for RLE coding
 
@@ -67,39 +55,32 @@ fn values_should_be_collapsed_to_stride_average(a: c_int, b: c_int) -> bool {
 
 /// Change the population counts in a way that the consequent
 /// Huffman tree compression, especially its RLE-part, give smaller output.
-fn optimize_huffman_for_rle(length: c_int, good_for_rle: *mut u8, counts: *mut u32) {
-    let mut length: usize = length.try_into().expect("length does not fit in usize");
+fn optimize_huffman_for_rle(good_for_rle: &mut [u8], counts: &mut [u32]) {
+    let mut length = counts.len();
     // 1) Let's make the Huffman code more compatible with rle encoding.
-    loop {
-        if length == 0 {
-            return; // All zeros.
-        }
-        if unsafe { *counts.add(length - 1) } != 0 {
-            // Now counts[0..length - 1] does not have trailing zeros.
-            break;
-        }
+    while length > 0 && counts[length - 1] == 0 {
         length -= 1;
     }
+    if length == 0 {
+        return; // All zeros.
+    }
+    good_for_rle[..length].fill(0);
     // 2) Let's mark all population counts that already can be encoded
     // with an rle code.
     {
         // Let's not spoil any of the existing good rle codes.
         // Mark any seq of 0's that is longer as 5 as a good_for_rle.
         // Mark any seq of non-0's that is longer as 7 as a good_for_rle.
-        let mut symbol = unsafe { *counts.add(0) };
-        let mut stride: u32 = 0;
-        for i in 0..(length + 1) {
-            if i == length || unsafe { *counts.add(i) } != symbol {
+        let mut symbol = counts[0];
+        let mut stride: usize = 0;
+        for i in 0..=length {
+            if i == length || counts[i] != symbol {
                 if (symbol == 0 && stride >= 5) || (symbol != 0 && stride >= 7) {
-                    for k in 0..stride.try_into().expect("stride does not fit in usize") {
-                        unsafe {
-                            *good_for_rle.add(i - k - 1) = 1;
-                        }
-                    }
+                    good_for_rle[i - stride..i].fill(1);
                 }
                 stride = 1;
                 if i != length {
-                    symbol = unsafe { *counts.add(i) };
+                    symbol = counts[i];
                 }
             } else {
                 stride += 1;
@@ -109,16 +90,13 @@ fn optimize_huffman_for_rle(length: c_int, good_for_rle: *mut u8, counts: *mut u
     // 3) Let's replace those population counts that lead to more rle codes.
     {
         let mut stride: u32 = 0;
-        let mut limit: u32 = unsafe { *counts.add(0) };
+        let mut limit: u32 = counts[0];
         let mut sum: u32 = 0;
-        for i in 0..length + 1 {
+        for i in 0..=length {
             if i == length
-                || unsafe { *good_for_rle.add(i) } != 0
-                || (i != 0 && unsafe { *good_for_rle.add(i - 1) } != 0)
-                || !values_should_be_collapsed_to_stride_average(
-                    unsafe { *counts.add(i) }.try_into().expect("counts[i] does not fit in c_int"),
-                    limit.try_into().expect("limit does not fit in c_int"),
-                )
+                || good_for_rle[i] != 0
+                || (i != 0 && good_for_rle[i - 1] != 0)
+                || !values_should_be_collapsed_to_stride_average(counts[i] as c_int, limit as c_int)
             {
                 if stride >= 4 || (stride >= 3 && sum == 0) {
                     // The stride must end, collapse what we have, if we have enough (4).
@@ -130,36 +108,23 @@ fn optimize_huffman_for_rle(length: c_int, good_for_rle: *mut u8, counts: *mut u
                         // Don't make an all zeros stride to be upgraded to ones.
                         count = 0;
                     }
-                    for k in 0..stride.try_into().expect("stride does not fit in usize") {
-                        // We don't want to change value at counts[i],
-                        // that is already belonging to the next stride. Thus - 1.
-                        unsafe {
-                            *counts.add(i - k - 1) = count;
-                        }
-                    }
+                    counts[i - stride as usize..i].fill(count);
                 }
                 stride = 0;
                 sum = 0;
                 if i + 3 < length {
                     // All interesting strides have a count of at least 4,
                     // at least when non-zeros.
-                    unsafe {
-                        limit = (*counts.add(i)
-                            + *counts.add(i + 1)
-                            + *counts.add(i + 2)
-                            + *counts.add(i + 3)
-                            + 2)
-                            / 4;
-                    }
+                    limit = (counts[i] + counts[i + 1] + counts[i + 2] + counts[i + 3] + 2) / 4;
                 } else if i < length {
-                    limit = unsafe { *counts.add(i) };
+                    limit = counts[i];
                 } else {
                     limit = 0;
                 }
             }
             stride += 1;
             if i != length {
-                sum += unsafe { *counts.add(i) };
+                sum += counts[i];
                 if stride >= 4 {
                     limit = (sum + stride / 2) / stride;
                 }
@@ -168,59 +133,21 @@ fn optimize_huffman_for_rle(length: c_int, good_for_rle: *mut u8, counts: *mut u
     }
 }
 
-/// A comparer function for two Huffman trees: sorts first by 'total count'
-/// (more comes first), and then by 'value' (more comes first).
-unsafe extern "C" fn compare_huffman_trees(ptr1: *const c_void, ptr2: *const c_void) -> c_int {
-    let t1 = ptr1.cast::<HuffmanTree>();
-    let t2 = ptr2.cast::<HuffmanTree>();
-    if unsafe { (*t1).total_count > (*t2).total_count } {
-        return -1;
-    } else if unsafe { (*t1).total_count < (*t2).total_count } {
-        return 1;
-    } else {
-        debug_assert!(unsafe { (*t1).value != (*t2).value });
-        return if unsafe { (*t1).value < (*t2).value } { -1 } else { 1 };
-    }
-}
-
 fn set_bit_depths(
-    tree: *const HuffmanTree,
-    pool: *const HuffmanTree,
-    bit_depths: *mut u8,
+    tree: &HuffmanTree,
+    pool: &[HuffmanTree],
+    bit_depths: &mut [u8],
     level: c_int,
-) {
-    if unsafe { (*tree).pool_index_left >= 0 } {
-        set_bit_depths(
-            unsafe {
-                pool.add(
-                    (*tree)
-                        .pool_index_left
-                        .try_into()
-                        .expect("tree.pool_index_left does not fit in usize"),
-                )
-            },
-            pool,
-            bit_depths,
-            level + 1,
-        );
-        set_bit_depths(
-            unsafe {
-                pool.add(
-                    (*tree)
-                        .pool_index_right
-                        .try_into()
-                        .expect("tree.pool_index_right does not fit in usize"),
-                )
-            },
-            pool,
-            bit_depths,
-            level + 1,
-        );
+) -> c_int {
+    if tree.pool_index_left >= 0 {
+        let left_depth =
+            set_bit_depths(&pool[tree.pool_index_left as usize], pool, bit_depths, level + 1);
+        let right_depth =
+            set_bit_depths(&pool[tree.pool_index_right as usize], pool, bit_depths, level + 1);
+        left_depth.max(right_depth)
     } else {
-        unsafe {
-            *bit_depths.add((*tree).value.try_into().expect("tree.value does not fit in usize")) =
-                level.try_into().expect("level does not fit in u8");
-        }
+        bit_depths[tree.value as usize] = level.try_into().expect("level does not fit in u8");
+        level
     }
 }
 
@@ -230,141 +157,131 @@ fn set_bit_depths(
 /// tree_limit: maximum bit depth (inclusive) of the codes.
 /// bit_depths[]: how many bits are used for the symbol.
 ///
-/// Returns 0 when an error has occurred.
-///
 /// The catch here is that the tree cannot be arbitrarily deep
 ///
 /// count_limit is the value that is to be faked as the minimum value
 /// and this minimum value is raised until the tree matches the
 /// maximum length requirement.
 ///
-/// This algorithm is not of excellent performance for very long data blocks,
-/// especially when population counts are longer than 2**tree_limit, but
-/// we are not planning to use this with extremely long blocks.
-///
 /// See https://en.wikipedia.org/wiki/Huffman_coding
 fn generate_optimal_tree(
-    histogram: *const u32,
-    histogram_size: c_int,
-    tree: *mut HuffmanTree,
-    tree_depth_limit: c_int,
-    bit_depths: *mut u8,
+    histogram: &[u32],
+    tree: &mut [MaybeUninit<HuffmanTree>],
+    tree_depth_limit: usize,
+    bit_depths: &mut [u8],
 ) {
-    let histogram_size: usize =
-        histogram_size.try_into().expect("histogram_size does not fit in usize");
-    let tree_depth_limit: usize =
-        tree_depth_limit.try_into().expect("tree_depth_limit does not fit in usize");
     debug_assert!(tree_depth_limit > 0);
 
-    let tree_size_orig: usize =
-        (0..histogram_size).filter(|&i| unsafe { *histogram.add(i) } != 0).count();
+    let mut tree_size_orig: usize = 0;
+    for (j, &histogram_j) in histogram.iter().enumerate() {
+        if histogram_j != 0 {
+            tree[tree_size_orig].write(HuffmanTree {
+                total_count: histogram_j,
+                value: j as c_int,
+                pool_index_left: -1,
+                pool_index_right: -1,
+            });
+            tree_size_orig += 1;
+        }
+    }
 
     if tree_size_orig == 0 {
         // pretty optimal already!
         return;
     }
-
-    let tree_pool = unsafe { tree.add(tree_size_orig) };
+    if tree_size_orig == 1 {
+        // Trivial case: only one element.
+        let leaf = unsafe { tree[0].assume_init() };
+        bit_depths[leaf.value as usize] = 1;
+        return;
+    }
 
     // For block sizes with less than 64k symbols we never need to do a
     // second iteration of this loop.
-    // If we actually start running inside this loop a lot, we would perhaps
-    // be better off with the Katajainen algorithm.
     debug_assert!(tree_size_orig <= (1 << (tree_depth_limit - 1)));
-    let mut count_min = 1;
+    let (work_uninit, pool_uninit) = tree.split_at_mut(tree_size_orig);
+    let work: &mut [HuffmanTree] = unsafe {
+        std::slice::from_raw_parts_mut(work_uninit.as_mut_ptr().cast(), tree_size_orig)
+    };
+
+    let mut count_min: u32 = 1;
     loop {
-        let mut tree_size = tree_size_orig;
-        // We need to pack the Huffman tree in tree_depth_limit bits.
-        // So, we try by faking histogram entries to be at least 'count_min'.
-        let mut idx: usize = 0;
-        for j in 0..histogram_size {
-            let histogram_j = unsafe { *histogram.add(j) };
-            let tree_idx = unsafe { tree.add(idx) };
-            if histogram_j != 0 {
-                let count = if histogram_j < count_min { count_min } else { histogram_j };
-                unsafe {
-                    (*tree_idx).total_count = count;
-                    (*tree_idx).value = j.try_into().expect("j does not fit in c_int");
-                    (*tree_idx).pool_index_left = -1;
-                    (*tree_idx).pool_index_right = -1;
+        if count_min > 1 {
+            let mut idx: usize = 0;
+            for (j, &histogram_j) in histogram.iter().enumerate() {
+                if histogram_j != 0 {
+                    work[idx] = HuffmanTree {
+                        total_count: histogram_j.max(count_min),
+                        value: j as c_int,
+                        pool_index_left: -1,
+                        pool_index_right: -1,
+                    };
+                    idx += 1;
                 }
-                idx += 1;
             }
         }
 
-        // Build the Huffman tree.
-        unsafe {
-            qsort(
-                tree.cast::<c_void>(),
-                tree_size,
-                std::mem::size_of_val(&*tree),
-                Some(compare_huffman_trees),
-            );
+        // Sort leaves descending by total_count, then ascending by value.
+        work.sort_unstable_by(|a, b| {
+            b.total_count.cmp(&a.total_count).then_with(|| a.value.cmp(&b.value))
+        });
+
+        // Build the Huffman tree via O(N) two-queue merge.
+        // Unpopped leaves live in work[0..leaf_end], popped from the back.
+        // Internal nodes are written from work[tree_size_orig - 1] downward
+        // as leaves are popped (never overlapping unpopped leaves).
+        let mut leaf_end: usize = tree_size_orig;
+        let mut internal_head: usize = 0;
+        let mut internal_tail: usize = 0;
+        let mut tree_pool_size: usize = 0;
+
+        for _ in 0..(tree_size_orig - 1) {
+            let node1 = if internal_head < internal_tail
+                && (leaf_end == 0
+                    || work[tree_size_orig - 1 - internal_head].total_count
+                        < work[leaf_end - 1].total_count)
+            {
+                let node = work[tree_size_orig - 1 - internal_head];
+                internal_head += 1;
+                node
+            } else {
+                leaf_end -= 1;
+                work[leaf_end]
+            };
+            pool_uninit[tree_pool_size].write(node1);
+            tree_pool_size += 1;
+
+            let node2 = if internal_head < internal_tail
+                && (leaf_end == 0
+                    || work[tree_size_orig - 1 - internal_head].total_count
+                        < work[leaf_end - 1].total_count)
+            {
+                let node = work[tree_size_orig - 1 - internal_head];
+                internal_head += 1;
+                node
+            } else {
+                leaf_end -= 1;
+                work[leaf_end]
+            };
+            pool_uninit[tree_pool_size].write(node2);
+            tree_pool_size += 1;
+
+            let count = node1.total_count + node2.total_count;
+            work[tree_size_orig - 1 - internal_tail] = HuffmanTree {
+                total_count: count,
+                value: -1,
+                pool_index_left: (tree_pool_size - 1) as c_int,
+                pool_index_right: (tree_pool_size - 2) as c_int,
+            };
+            internal_tail += 1;
         }
 
-        if tree_size > 1 {
-            // Normal case.
-            let mut tree_pool_size: usize = 0;
-            while tree_size > 1 {
-                // Finish when we have only one root.
-                unsafe {
-                    *tree_pool.add(tree_pool_size) = *tree.add(tree_size - 1);
-                }
-                tree_pool_size += 1;
-                unsafe {
-                    *tree_pool.add(tree_pool_size) = *tree.add(tree_size - 2);
-                }
-                tree_pool_size += 1;
-                let count = unsafe {
-                    (*tree_pool.add(tree_pool_size - 1)).total_count
-                        + (*tree_pool.add(tree_pool_size - 2)).total_count
-                };
-                tree_size -= 2;
-                {
-                    // Search for the insertion point.
-                    let k = (0..tree_size)
-                        .find(|&i| unsafe { (*tree.add(i)).total_count } <= count)
-                        .unwrap_or(tree_size);
-                    unsafe {
-                        memmove(
-                            tree.add(k + 1).cast::<c_void>(),
-                            tree.add(k).cast::<c_void>(),
-                            (tree_size - k) * std::mem::size_of_val(&*tree),
-                        );
-                        let tree_k = tree.add(k);
-                        (*tree_k).total_count = count;
-                        (*tree_k).value = -1;
-
-                        (*tree_k).pool_index_left = (tree_pool_size - 1)
-                            .try_into()
-                            .expect("tree_pool_size - 1 does not fit in c_int");
-                        (*tree_k).pool_index_right = (tree_pool_size - 2)
-                            .try_into()
-                            .expect("tree_pool_size - 2 does not fit in c_int");
-                    }
-                    tree_size = tree_size + 1;
-                }
-            }
-            set_bit_depths(unsafe { tree.add(0) }, tree_pool, bit_depths, 0);
-        } else if tree_size == 1 {
-            // Trivial case: only one element.
-            unsafe {
-                *bit_depths
-                    .add((*tree.add(0)).value.try_into().expect("value does not fit in usize")) = 1;
-            }
-        }
-
-        {
-            // Test if this Huffman tree satisfies our 'tree_depth_limit' criteria.
-            let mut max_depth = unsafe { *bit_depths.add(0) };
-            for j in 1..histogram_size {
-                if max_depth < unsafe { *bit_depths.add(j) } {
-                    max_depth = unsafe { *bit_depths.add(j) };
-                }
-            }
-            if usize::from(max_depth) <= tree_depth_limit {
-                break;
-            }
+        let pool: &[HuffmanTree] =
+            unsafe { std::slice::from_raw_parts(pool_uninit.as_ptr().cast(), tree_pool_size) };
+        let root = &work[tree_size_orig - 1 - internal_head];
+        let max_depth = set_bit_depths(root, pool, bit_depths, 0);
+        if max_depth as usize <= tree_depth_limit {
+            break;
         }
 
         count_min *= 2;
@@ -509,66 +426,32 @@ pub fn vp8l_create_compressed_huffman_tree(
 
 // -----------------------------------------------------------------------------
 
-/// Pre-reversed 4-bit values.
-const REVERSED_BITS: [u8; 16] =
-    [0x0, 0x8, 0x4, 0xc, 0x2, 0xa, 0x6, 0xe, 0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf];
-
-fn reverse_bits(num_bits: c_int, mut bits: u32) -> u32 {
-    let num_bits: usize = num_bits.try_into().expect("num_bits does not fit in usize");
-
-    let mut retval = 0;
-    for step in (0..num_bits).step_by(4) {
-        let i = step + 4;
-        let reversed_bits =
-            REVERSED_BITS[usize::try_from(bits & 0xf).expect("bits & 0xf does not fit in usize")];
-        retval |= u32::from(reversed_bits) << (MAX_ALLOWED_CODE_LENGTH + 1 - i);
-        bits >>= 4;
-    }
-    retval >>= MAX_ALLOWED_CODE_LENGTH + 1 - num_bits;
-    return retval;
-}
-
 /// Get the actual bit values for a tree of bit depths.
-fn convert_bit_depths_to_symbols(tree: *const HuffmanTreeCode) {
+fn convert_bit_depths_to_symbols(code_lengths: &[u8], codes: &mut [u16]) {
     // 0 bit-depth means that the symbol does not exist.
     let mut next_code = [0u32; MAX_ALLOWED_CODE_LENGTH + 1];
-    let mut depth_count = [0 as c_int; MAX_ALLOWED_CODE_LENGTH + 1];
+    let mut depth_count = [0u32; MAX_ALLOWED_CODE_LENGTH + 1];
 
-    debug_assert!(!tree.is_null());
-    let len: usize =
-        unsafe { (*tree).num_symbols }.try_into().expect("num_symbols does not fit in usize");
-    for i in 0..len {
-        let code_length: usize = unsafe { *(*tree).code_lengths.add(i) }
-            .try_into()
-            .expect("code_lengths does not fit in usize");
-        debug_assert!(code_length <= MAX_ALLOWED_CODE_LENGTH);
-        depth_count[code_length] += 1;
+    for &code_length in code_lengths {
+        let cl = code_length as usize;
+        debug_assert!(cl <= MAX_ALLOWED_CODE_LENGTH);
+        depth_count[cl] += 1;
     }
     depth_count[0] = 0; // ignore unused symbol
     next_code[0] = 0;
-    {
-        let mut code: u32 = 0;
-        for i in 1..=MAX_ALLOWED_CODE_LENGTH {
-            let depth_count_i_1: u32 =
-                depth_count[i - 1].try_into().expect("depth_count[i-1] does not fit in c_int");
-            code = (code + depth_count_i_1) << 1;
-            next_code[i] = code;
-        }
+    let mut code: u32 = 0;
+    for i in 1..=MAX_ALLOWED_CODE_LENGTH {
+        code = (code + depth_count[i - 1]) << 1;
+        next_code[i] = code;
     }
-    for i in 0..len {
-        let code_length: usize = unsafe { *(*tree).code_lengths.add(i) }
-            .try_into()
-            .expect("code_lengths does not fit in usize");
-
-        // The following code relies on the fact that converting a u32 to a u16 only copies the
-        // lower 2 bytes of the u32.
-        unsafe {
-            *(*tree).codes.add(i) = reverse_bits(
-                code_length.try_into().expect("code_length does not fit in c_int"),
-                next_code[code_length],
-            ) as u16;
+    for (&code_length, code_out) in code_lengths.iter().zip(codes.iter_mut()) {
+        let cl = code_length as usize;
+        if cl == 0 {
+            *code_out = 0;
+        } else {
+            *code_out = (next_code[cl] as u16).reverse_bits() >> (16 - cl);
+            next_code[cl] += 1;
         }
-        next_code[code_length] += 1;
     }
 }
 
@@ -586,16 +469,26 @@ pub fn vp8l_create_huffman_tree(
     huff_tree: *mut HuffmanTree,
     huff_code: *mut HuffmanTreeCode,
 ) {
-    let num_symbols = unsafe { (*huff_code).num_symbols };
-    let size = usize::try_from(num_symbols).expect("num_symbols does not fit in usize")
-        * unsafe { std::mem::size_of_val(&*buf_rle) };
-    unsafe {
-        memset(buf_rle.cast::<c_void>(), 0, size);
+    let (num_symbols, code_lengths_ptr, codes_ptr) = unsafe {
+        ((*huff_code).num_symbols, (*huff_code).code_lengths, (*huff_code).codes)
+    };
+    let num_symbols: usize = num_symbols.try_into().expect("num_symbols does not fit in usize");
+    if num_symbols == 0 {
+        return;
     }
-    optimize_huffman_for_rle(num_symbols, buf_rle, histogram);
-    generate_optimal_tree(histogram, num_symbols, huff_tree, tree_depth_limit, unsafe {
-        (*huff_code).code_lengths
-    });
+    let tree_depth_limit: usize =
+        tree_depth_limit.try_into().expect("tree_depth_limit does not fit in usize");
+    let (hist_slice, rle_slice, tree_slice, code_lengths, codes) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(histogram, num_symbols),
+            std::slice::from_raw_parts_mut(buf_rle, num_symbols),
+            std::slice::from_raw_parts_mut(huff_tree.cast::<MaybeUninit<HuffmanTree>>(), 3 * num_symbols),
+            std::slice::from_raw_parts_mut(code_lengths_ptr, num_symbols),
+            std::slice::from_raw_parts_mut(codes_ptr, num_symbols),
+        )
+    };
+    optimize_huffman_for_rle(rle_slice, hist_slice);
+    generate_optimal_tree(hist_slice, tree_slice, tree_depth_limit, code_lengths);
     // Create the actual bit codes for the bit lengths.
-    convert_bit_depths_to_symbols(huff_code);
+    convert_bit_depths_to_symbols(code_lengths, codes);
 }
