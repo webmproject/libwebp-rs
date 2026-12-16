@@ -120,8 +120,10 @@ pub struct VP8LBitWriter {
 ///
 /// On returning `true`, `bw.max_pos >= bw.pos + extra_size` and any previous
 /// `bw.buf` may have been freed via `webp_safe_free` and replaced.
+#[cold]
+#[inline(never)]
 #[must_use]
-unsafe fn bit_writer_resize(bw: &mut VP8BitWriter, extra_size: size_t) -> bool {
+pub unsafe fn bit_writer_resize(bw: &mut VP8BitWriter, extra_size: size_t) -> bool {
     let needed_size_64b = (bw.pos as u64).wrapping_add(extra_size as u64);
     let needed_size = needed_size_64b as size_t;
     if needed_size_64b != needed_size as u64 {
@@ -172,61 +174,41 @@ unsafe fn bit_writer_resize(bw: &mut VP8BitWriter, extra_size: size_t) -> bool {
 /// `webp_safe_malloc` with at least `bw.pos` readable bytes and at least
 /// `bw.max_pos` allocated bytes, and `(bw.pos as u64) + (bw.run as u64 + 1)`
 /// must not overflow `u64`.
+#[cold]
+#[inline(never)]
 unsafe fn flush(bw: *mut VP8BitWriter) {
-    let s: c_int = 8 + unsafe { (*bw).nb_bits };
-    let bits: i32 = unsafe { (*bw).value } >> s;
-    debug_assert!(unsafe { (*bw).nb_bits } >= 0);
     unsafe {
+        let s: c_int = 8 + (*bw).nb_bits;
+        let bits: i32 = (*bw).value >> s;
+        debug_assert!((*bw).nb_bits >= 0);
         (*bw).value -= bits << s;
         (*bw).nb_bits -= 8;
-    }
-    if (bits & 0xff) != 0xff {
-        let mut pos: size_t = unsafe { (*bw).pos };
-        // SAFETY: By `flush`'s `# Safety` contract, `bw` is non-null, aligned, and points to an
-        // initialized `VP8BitWriter` within a single live allocation.
-        let extra_size: size_t = (unsafe { (*bw).run } + 1)
-            .try_into()
-            .expect("number of outstanding bits + 1 should be representable as a usize");
-        // SAFETY: By `flush`'s `# Safety` contract, `bw` is non-null, properly aligned,
-        // dereferenceable for `size_of::<VP8BitWriter>()` bytes within a single live allocation,
-        // initialized, and exclusively accessed for this call; `bw.buf` is either null with
-        // `bw.pos == 0` and `bw.max_pos == 0` or an unaliased live `webp_safe_malloc` buffer with
-        // at least `bw.pos` readable bytes and `bw.max_pos` allocated bytes; and
-        // `bw.pos as u64 + extra_size as u64` does not overflow `u64`.
-        if !unsafe { bit_writer_resize(&mut *bw, extra_size) } {
-            return;
-        }
-        if (bits & 0x100) != 0 {
-            // overflow -> propagate carry over pending 0xff's
-            if pos > 0 {
-                unsafe {
-                    *(*bw).buf.add(pos - 1) += 1;
+        if (bits & 0xff) != 0xff {
+            let mut pos: size_t = (*bw).pos;
+            let mut run: c_int = (*bw).run;
+            let extra_size: size_t = (run + 1) as size_t;
+            if (*bw).max_pos - pos < extra_size {
+                if !bit_writer_resize(&mut *bw, extra_size) {
+                    return;
                 }
             }
-        }
-        if unsafe { (*bw).run } > 0 {
-            let value: c_int = if (bits & 0x100) != 0 { 0x00 } else { 0xff };
-            while unsafe { (*bw).run } > 0 {
-                unsafe {
-                    *(*bw).buf.add(pos) = value.try_into().expect(
-                        "value is always 0x00 or 0xff, hence downcast to u8 should always succeed",
-                    );
-                }
-                pos += 1;
-                unsafe {
-                    (*bw).run -= 1;
-                }
+            let buf = (*bw).buf;
+            if (bits & 0x100) != 0 && pos > 0 {
+                // overflow -> propagate carry over pending 0xff's
+                *buf.add(pos - 1) += 1;
             }
-        }
-        unsafe {
-            *(*bw).buf.add(pos) = (bits & 0xff) as u8;
-        }
-        pos += 1;
-        unsafe {
-            (*bw).pos = pos;
-        }
-    } else {
-        unsafe {
+            if run > 0 {
+                let value: u8 = if (bits & 0x100) != 0 { 0x00 } else { 0xff };
+                while run > 0 {
+                    *buf.add(pos) = value;
+                    pos += 1;
+                    run -= 1;
+                }
+                (*bw).run = 0;
+            }
+            *buf.add(pos) = (bits & 0xff) as u8;
+            (*bw).pos = pos + 1;
+        } else {
             (*bw).run += 1; // delay writing of bytes 0xff, pending eventual carry.
         }
     }
@@ -254,6 +236,32 @@ const K_NEW_RANGE: [u8; 128] = [
     229, 231, 233, 235, 237, 239, 241, 243, 245, 247, 249, 251, 253, 127,
 ];
 
+/// 256-entry branchless renormalization shift table (0 for range >= 127).
+pub const K_NORM_256: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = K_NORM[i];
+        i += 1;
+    }
+    t
+};
+
+/// 256-entry branchless renormalized range table (identity for range >= 127).
+pub const K_NEW_RANGE_256: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = K_NEW_RANGE[i];
+        i += 1;
+    }
+    while i < 256 {
+        t[i] = i as u8;
+        i += 1;
+    }
+    t
+};
+
 /// # Safety
 ///
 /// The caller must ensure that `bw` is non-null, properly aligned for
@@ -265,28 +273,24 @@ const K_NEW_RANGE: [u8; 128] = [
 /// at least `bw.max_pos` allocated bytes, and `(bw.pos as u64) + (bw.run as u64 + 1)`
 /// must not overflow `u64`.
 pub unsafe fn vp8_put_bit(bw: *mut VP8BitWriter, bit: c_int, prob: c_int) -> c_int {
-    let split: c_int = unsafe { ((*bw).range * prob) >> 8 };
-    if bit != 0 {
-        unsafe {
-            (*bw).value += split + 1;
-            (*bw).range -= split + 1;
-        }
-    } else {
-        unsafe {
-            (*bw).range = split;
-        }
-    }
-    if unsafe { (*bw).range } < 127 {
-        // emit 'shift' bits out and renormalize
-        let shift = K_NORM[unsafe { (*bw).range } as usize];
-        unsafe {
-            (*bw).range = K_NEW_RANGE[(*bw).range as usize] as i32;
-            (*bw).value <<= shift;
-            (*bw).nb_bits += shift as c_int;
-        }
-        if unsafe { (*bw).nb_bits } > 0 {
+    unsafe {
+        let range = (*bw).range;
+        let value = (*bw).value;
+        let r_minus_1 = range - 1;
+        let split: c_int = (range * prob) >> 8;
+        let r_if_1 = r_minus_1 - split;
+        let bit_nz = bit != 0;
+        let new_r = if bit_nz { r_if_1 } else { split };
+        let new_val = value + if bit_nz { split + 1 } else { 0 };
+        let r = (new_r as usize) & 0xff;
+        let shift = *K_NORM_256.get_unchecked(r);
+        (*bw).range = *K_NEW_RANGE_256.get_unchecked(r) as i32;
+        (*bw).value = new_val << shift;
+        let nb_bits = (*bw).nb_bits + shift as c_int;
+        (*bw).nb_bits = nb_bits;
+        if nb_bits > 0 {
             // SAFETY: Upheld by `vp8_put_bit`'s `# Safety` contract.
-            unsafe { flush(bw) };
+            flush(bw);
         }
     }
     bit
@@ -303,26 +307,30 @@ pub unsafe fn vp8_put_bit(bw: *mut VP8BitWriter, bit: c_int, prob: c_int) -> c_i
 /// at least `bw.max_pos` allocated bytes, and `(bw.pos as u64) + (bw.run as u64 + 1)`
 /// must not overflow `u64`.
 pub unsafe fn vp8_put_bit_uniform(bw: *mut VP8BitWriter, bit: c_int) -> c_int {
-    let split: i32 = unsafe { (*bw).range >> 1 };
-    if bit != 0 {
-        unsafe {
-            (*bw).value += split + 1;
-            (*bw).range -= split + 1;
+    unsafe {
+        let mut range = (*bw).range;
+        let mut value = (*bw).value;
+        let split: i32 = range >> 1;
+        let s1 = split + 1;
+        if bit != 0 {
+            value += s1;
+            range -= s1;
+        } else {
+            range = split;
         }
-    } else {
-        unsafe {
-            (*bw).range = split;
-        }
-    }
-    if unsafe { (*bw).range } < 127 {
-        unsafe {
-            (*bw).range = K_NEW_RANGE[(*bw).range as usize] as i32;
-            (*bw).value <<= 1;
-            (*bw).nb_bits += 1;
-        }
-        if unsafe { (*bw).nb_bits } > 0 {
-            // SAFETY: Upheld by `vp8_put_bit_uniform`'s `# Safety` contract.
-            unsafe { flush(bw) };
+        let r = range as u32;
+        if r < 127 {
+            (*bw).range = K_NEW_RANGE[r as usize] as i32;
+            (*bw).value = value << 1;
+            let nb_bits = (*bw).nb_bits + 1;
+            (*bw).nb_bits = nb_bits;
+            if nb_bits > 0 {
+                // SAFETY: Upheld by `vp8_put_bit_uniform`'s `# Safety` contract.
+                flush(bw);
+            }
+        } else {
+            (*bw).range = range;
+            (*bw).value = value;
         }
     }
     bit

@@ -79,19 +79,19 @@ pub static VP8DspScan: [c_int; 16 + 4 + 4] = [
 ];
 
 /// general-purpose util function
+#[inline(always)]
 pub(crate) fn vp8_set_histogram_data(
     distribution: &[c_int; MAX_COEFF_THRESH as usize + 1],
     histo: &mut VP8Histogram,
 ) {
     let mut max_value = 0;
     let mut last_non_zero = 1;
-    for k in 0..=MAX_COEFF_THRESH {
-        let value = distribution[k as usize];
+    for (k, &value) in distribution.iter().enumerate() {
+        if value > max_value {
+            max_value = value;
+        }
         if value > 0 {
-            if value > max_value {
-                max_value = value;
-            }
-            last_non_zero = k;
+            last_non_zero = k as c_int;
         }
     }
     histo.max_value = max_value;
