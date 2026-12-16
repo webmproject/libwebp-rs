@@ -616,10 +616,42 @@ pub(crate) mod webp_enable_token_buffer {
         emit_byte_inner(bw, buf, pos, max_pos, run, (bits32 & 0xff) as i32);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    #[inline(never)]
+    unsafe fn vp8_emit_tokens_bmi2(
+        b: *mut VP8TBuffer,
+        bw: *mut VP8BitWriter,
+        probas: *const u8,
+        final_pass: c_int,
+    ) -> c_int {
+        // SAFETY: Caller upholds all `vp8_emit_tokens` preconditions and confirmed AVX2+BMI1+BMI2+LZCNT.
+        unsafe { vp8_emit_tokens_impl::<true>(b, bw, probas, final_pass) }
+    }
+
     /// Finalizes bitstream when probabilities are known.
     /// Deletes the allocated token memory if final_pass is true.
     #[must_use]
     pub unsafe fn vp8_emit_tokens(
+        b: *mut VP8TBuffer,
+        bw: *mut VP8BitWriter,
+        probas: *const u8,
+        final_pass: c_int,
+    ) -> c_int {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: Runtime feature detection above confirmed AVX2+BMI1+BMI2+LZCNT support.
+            return unsafe { vp8_emit_tokens_bmi2(b, bw, probas, final_pass) };
+        }
+        unsafe { vp8_emit_tokens_impl::<false>(b, bw, probas, final_pass) }
+    }
+
+    #[inline(always)]
+    unsafe fn vp8_emit_tokens_impl<const USE_LZCNT: bool>(
         b: *mut VP8TBuffer,
         bw: *mut VP8BitWriter,
         probas: *const u8,
@@ -653,17 +685,25 @@ pub(crate) mod webp_enable_token_buffer {
                         if (token & (FIXED_PROBA_BIT as u16)) != 0 { fixed_ptr } else { dyn_ptr };
                     let prob = *p_ptr as i32;
 
-                    let r_minus_1 = range - 1;
                     let split = (range * prob) >> 8;
-                    let r_if_1 = r_minus_1 - split;
+                    let split_plus_1 = split + 1;
                     let bit_is_1 = (token as i16) < 0;
                     let mask = ((token as i16) >> 15) as i64 as u64;
-                    range = if bit_is_1 { r_if_1 } else { split };
-                    value += ((split + 1) as u64) & mask;
+                    value += (split_plus_1 as u64) & mask;
 
-                    let r = (range as usize) & 0xff;
-                    let shift = *K_NORM_256.get_unchecked(r);
-                    range = *K_NEW_RANGE_256.get_unchecked(r) as i32;
+                    let shift: u32;
+                    if USE_LZCNT {
+                        // `range` is in 127..=254 and `prob <= 255`, so both `range - split`
+                        // and `split + 1` lie in 1..=255.
+                        let new_r_plus_1 = (if bit_is_1 { range - split } else { split_plus_1 }) as u32;
+                        shift = new_r_plus_1.leading_zeros() ^ 24;
+                        range = (new_r_plus_1.wrapping_shl(shift).wrapping_sub(1)) as i32;
+                    } else {
+                        let r_if_1 = (range - 1) - split;
+                        let r = ((if bit_is_1 { r_if_1 } else { split }) as usize) & 0xff;
+                        shift = *K_NORM_256.get_unchecked(r) as u32;
+                        range = *K_NEW_RANGE_256.get_unchecked(r) as i32;
+                    }
                     value <<= shift;
                     nb_bits += shift as c_int;
                     if nb_bits > 24 {

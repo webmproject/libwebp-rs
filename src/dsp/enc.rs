@@ -12,10 +12,11 @@
 
 use crate::dsp::{
     get_vp8_cpu_info, webp_transform_ac3_mul1, webp_transform_ac3_mul2, CPUFeature, VP8BlockCopy,
-    VP8CHisto, VP8DspInit, VP8EncDspInitNEON, VP8EncDspInitSSE2, VP8EncDspInitSSE41, VP8Fdct,
-    VP8Histogram, VP8Idct, VP8Intra4Preds, VP8IntraPreds, VP8MeanMetric, VP8Metric,
-    VP8Quantize2Blocks, VP8QuantizeBlock, VP8QuantizeBlockWHT, VP8WMetric, BPS, MAX_COEFF_THRESH,
-    VP8WHT, WEBP_AARCH64, WEBP_NEON_OMIT_C_CODE, WEBP_USE_NEON,
+    VP8CHisto, VP8DspInit, VP8EncDspInitAVX2, VP8EncDspInitNEON, VP8EncDspInitSSE2,
+    VP8EncDspInitSSE41, VP8Fdct, VP8Histogram, VP8Idct, VP8Intra4Preds, VP8IntraPreds,
+    VP8MeanMetric, VP8Metric, VP8Quantize2Blocks, VP8QuantizeBlock, VP8QuantizeBlockWHT,
+    VP8WMetric, BPS, MAX_COEFF_THRESH, VP8WHT, WEBP_AARCH64, WEBP_NEON_OMIT_C_CODE, WEBP_USE_AVX2,
+    WEBP_USE_NEON, WEBP_USE_SSE41,
 };
 use crate::enc::{
     quantdiv, VP8Matrix, C8DC8, C8HE8, C8TM8, C8VE8, I16DC16, I16HE16, I16TM16, I16VE16, I4DC4,
@@ -1119,9 +1120,11 @@ webp_dsp_init_func!(vp8_enc_dsp_init, {
             #[cfg(target_feature = "sse2")]
             if get_cpu_info(CPUFeature::Sse2) != 0 {
                 VP8EncDspInitSSE2();
-                #[cfg(target_feature = "sse4.1")]
-                if get_cpu_info(CPUFeature::Sse4_1) != 0 {
+                if WEBP_USE_SSE41 && get_cpu_info(CPUFeature::Sse4_1) != 0 {
                     VP8EncDspInitSSE41();
+                }
+                if WEBP_USE_AVX2 && get_cpu_info(CPUFeature::Avx2) != 0 {
+                    VP8EncDspInitAVX2();
                 }
             }
         }

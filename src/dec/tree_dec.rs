@@ -574,24 +574,101 @@ pub unsafe fn vp8_parse_intra_mode_row(br: *mut VP8BitReader, dec: *mut VP8Decod
         } else {
             None
         };
+        #[inline(always)]
+        fn run_intra_mode_row<const USE_LZCNT: bool>(
+            br: &mut VP8BitReader,
+            intra_t: &mut [u8],
+            mb_data: &mut [MaybeUninit<VP8MBData>],
+            intra_l: &mut [u8; 4],
+            update_map: bool,
+            segment_probas: &[u8; MB_FEATURE_TREE_PROBS as usize],
+            skip_proba: Option<u8>,
+        ) {
+            // SAFETY: Caller guarantees `br` points to a valid `VP8BitReader` with valid buffer
+            // state and no concurrent accesses.
+            #[allow(unsafe_code)]
+            let mut local_br = unsafe { VP8LocalBitReader::from_br(br) };
+            let mut read_bit = |prob: u8, _label: &'static CStr| {
+                c_int::from(local_br.get_bit_branch::<USE_LZCNT>(prob))
+            };
+            let (top_chunks, _) = intra_t.as_chunks_mut::<4>();
+            for (top, slot) in top_chunks.iter_mut().zip(mb_data.iter_mut()) {
+                let parsed = parse_intra_mode(
+                    &mut read_bit,
+                    top,
+                    intra_l,
+                    update_map,
+                    segment_probas,
+                    skip_proba,
+                );
+                write_mb_intra_mode(slot, &parsed);
+            }
+            local_br.write_back();
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        #[inline(never)]
+        fn run_intra_mode_row_bmi2(
+            br: &mut VP8BitReader,
+            intra_t: &mut [u8],
+            mb_data: &mut [MaybeUninit<VP8MBData>],
+            intra_l: &mut [u8; 4],
+            update_map: bool,
+            segment_probas: &[u8; MB_FEATURE_TREE_PROBS as usize],
+            skip_proba: Option<u8>,
+        ) {
+            run_intra_mode_row::<true>(
+                br,
+                intra_t,
+                mb_data,
+                intra_l,
+                update_map,
+                segment_probas,
+                skip_proba,
+            );
+        }
         // SAFETY: `br` is non-null (checked above), aligned, and points to a valid
         // `VP8BitReader` with valid buffer state and no concurrent accesses per `# Safety`.
-        let mut local_br = unsafe { VP8LocalBitReader::from_br(&mut *br) };
-        let mut read_bit =
-            |prob: u8, _label: &'static CStr| c_int::from(local_br.get_bit_branch(prob));
-        let (top_chunks, _) = intra_t.as_chunks_mut::<4>();
-        for (top, slot) in top_chunks.iter_mut().zip(mb_data.iter_mut()) {
-            let parsed = parse_intra_mode(
-                &mut read_bit,
-                top,
+        let br_ref = unsafe { &mut *br };
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: Runtime CPU feature check above confirmed AVX2+BMI1+BMI2+LZCNT support.
+            unsafe {
+                run_intra_mode_row_bmi2(
+                    br_ref,
+                    intra_t,
+                    mb_data,
+                    &mut intra_l,
+                    update_map,
+                    &segment_probas,
+                    skip_proba,
+                );
+            }
+        } else {
+            run_intra_mode_row::<false>(
+                br_ref,
+                intra_t,
+                mb_data,
                 &mut intra_l,
                 update_map,
                 &segment_probas,
                 skip_proba,
             );
-            write_mb_intra_mode(slot, &parsed);
         }
-        local_br.write_back();
+        #[cfg(not(target_arch = "x86_64"))]
+        run_intra_mode_row::<false>(
+            br_ref,
+            intra_t,
+            mb_data,
+            &mut intra_l,
+            update_map,
+            &segment_probas,
+            skip_proba,
+        );
         // SAFETY: `(*dec).intra_l` is valid, aligned, writable, and disjoint from
         // `intra_t`, `mb_data`, and `br` per `# Safety`.
         unsafe {

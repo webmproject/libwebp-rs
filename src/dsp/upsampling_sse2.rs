@@ -729,27 +729,6 @@ avx2_upsample_func!(
 #[cfg(all(target_feature = "sse2", feature = "fancy_upsampling"))]
 pub unsafe fn WebPInitUpsamplersSSE2() {
     unsafe {
-        #[cfg(target_arch = "x86_64")]
-        if WEBP_USE_AVX2 && cpu_has_feature(CPUFeature::Avx2) {
-            WebPUpsamplers[WebpCspMode::MODE_RGBA as usize] = Some(UpsampleRgbaLinePair_AVX2);
-            WebPUpsamplers[WebpCspMode::MODE_BGRA as usize] = Some(UpsampleBgraLinePair_AVX2);
-            WebPUpsamplers[WebpCspMode::MODE_rgbA as usize] = Some(UpsampleRgbaLinePair_AVX2);
-            WebPUpsamplers[WebpCspMode::MODE_bgrA as usize] = Some(UpsampleBgraLinePair_AVX2);
-            #[cfg(not(feature = "webp_reduce_csp"))]
-            {
-                WebPUpsamplers[WebpCspMode::MODE_RGB as usize] = Some(UpsampleRgbLinePair_AVX2);
-                WebPUpsamplers[WebpCspMode::MODE_BGR as usize] = Some(UpsampleBgrLinePair_AVX2);
-                WebPUpsamplers[WebpCspMode::MODE_ARGB as usize] = Some(UpsampleArgbLinePair_AVX2);
-                WebPUpsamplers[WebpCspMode::MODE_Argb as usize] = Some(UpsampleArgbLinePair_AVX2);
-                WebPUpsamplers[WebpCspMode::MODE_RGB_565 as usize] =
-                    Some(UpsampleRgb565LinePair_SSE2);
-                WebPUpsamplers[WebpCspMode::MODE_RGBA_4444 as usize] =
-                    Some(UpsampleRgba4444LinePair_SSE2);
-                WebPUpsamplers[WebpCspMode::MODE_rgbA_4444 as usize] =
-                    Some(UpsampleRgba4444LinePair_SSE2);
-            }
-            return;
-        }
         WebPUpsamplers[WebpCspMode::MODE_RGBA as usize] = Some(UpsampleRgbaLinePair_SSE2);
         WebPUpsamplers[WebpCspMode::MODE_BGRA as usize] = Some(UpsampleBgraLinePair_SSE2);
         WebPUpsamplers[WebpCspMode::MODE_rgbA as usize] = Some(UpsampleRgbaLinePair_SSE2);
@@ -768,6 +747,28 @@ pub unsafe fn WebPInitUpsamplersSSE2() {
         }
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "fancy_upsampling"))]
+pub unsafe fn WebPInitUpsamplersAVX2() {
+    unsafe {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            WebPUpsamplers[WebpCspMode::MODE_RGBA as usize] = Some(UpsampleRgbaLinePair_AVX2);
+            WebPUpsamplers[WebpCspMode::MODE_BGRA as usize] = Some(UpsampleBgraLinePair_AVX2);
+            WebPUpsamplers[WebpCspMode::MODE_rgbA as usize] = Some(UpsampleRgbaLinePair_AVX2);
+            WebPUpsamplers[WebpCspMode::MODE_bgrA as usize] = Some(UpsampleBgraLinePair_AVX2);
+            #[cfg(not(feature = "webp_reduce_csp"))]
+            {
+                WebPUpsamplers[WebpCspMode::MODE_RGB as usize] = Some(UpsampleRgbLinePair_AVX2);
+                WebPUpsamplers[WebpCspMode::MODE_BGR as usize] = Some(UpsampleBgrLinePair_AVX2);
+                WebPUpsamplers[WebpCspMode::MODE_ARGB as usize] = Some(UpsampleArgbLinePair_AVX2);
+                WebPUpsamplers[WebpCspMode::MODE_Argb as usize] = Some(UpsampleArgbLinePair_AVX2);
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2", feature = "fancy_upsampling")))]
+pub unsafe fn WebPInitUpsamplersAVX2() {}
 
 //------------------------------------------------------------------------------
 

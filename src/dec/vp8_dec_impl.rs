@@ -883,43 +883,89 @@ unsafe fn read_coeff_bit<const USE_ALT: bool>(br: &mut VP8BitReader, prob: u8) -
     }
 }
 
-/// Out-of-line path for coefficients with magnitude >= 5 (CAT1..CAT6, RFC 6386 Section 13.2).
-/// Passes and returns bit-reader state in registers to avoid spilling `VP8LocalBitReader` to the
-/// stack on the hot path.
-#[inline(never)]
-fn get_cat_value_local(
+#[inline(always)]
+fn get_cat_value_local_body<const USE_LZCNT: bool>(
     value: VP8LocalBitVal,
-    range: u8,
+    range: u32,
     bits: c_int,
     br: &mut VP8BitReader,
     p: &VP8ProbaArray,
 ) -> (VP8LocalBitVal, u64) {
     let mut local_br = VP8LocalBitReader::from_parts(value, range, bits, br);
-    let v = if !local_br.get_bit_branch(p[6]) {
-        if !local_br.get_bit_branch(p[7]) {
-            5 + local_br.get_bit(159)
+    let v = if !local_br.get_bit_branch::<USE_LZCNT>(p[6]) {
+        if !local_br.get_bit_branch::<USE_LZCNT>(p[7]) {
+            5 + local_br.get_bit::<USE_LZCNT>(159)
         } else {
-            let hi = local_br.get_bit(165);
-            let lo = local_br.get_bit(145);
+            let hi = local_br.get_bit::<USE_LZCNT>(165);
+            let lo = local_br.get_bit::<USE_LZCNT>(145);
             7 + 2 * hi + lo
         }
     } else {
-        let bit1 = local_br.get_bit(p[8]);
-        let bit0 = local_br.get_bit(p[9 + bit1 as usize]);
+        let bit1 = local_br.get_bit::<USE_LZCNT>(p[8]);
+        let bit0 = local_br.get_bit::<USE_LZCNT>(p[9 + bit1 as usize]);
         let cat = (2 * bit1 + bit0) as usize;
         let mut v = 0;
         for &tab in CAT3456[cat] {
-            v += v + local_br.get_bit(tab);
+            v += v + local_br.get_bit::<USE_LZCNT>(tab);
         }
         v + 3 + (8 << cat)
     };
     local_br.into_packed(v)
 }
 
+/// Out-of-line path for coefficients with magnitude >= 5 (CAT1..CAT6, RFC 6386 Section 13.2).
+/// Passes and returns bit-reader state in registers to avoid spilling `VP8LocalBitReader` to the
+/// stack on the hot path.
+#[inline(never)]
+fn get_cat_value_local(
+    value: VP8LocalBitVal,
+    range: u32,
+    bits: c_int,
+    br: &mut VP8BitReader,
+    p: &VP8ProbaArray,
+) -> (VP8LocalBitVal, u64) {
+    get_cat_value_local_body::<false>(value, range, bits, br, p)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+#[inline(never)]
+unsafe fn get_cat_value_local_bmi2(
+    value: VP8LocalBitVal,
+    range: u32,
+    bits: c_int,
+    br: &mut VP8BitReader,
+    p: &VP8ProbaArray,
+) -> (VP8LocalBitVal, u64) {
+    get_cat_value_local_body::<true>(value, range, bits, br, p)
+}
+
+#[inline(always)]
+unsafe fn zero_block_32<const USE_AVX2: bool>(out: *mut i16) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if USE_AVX2 {
+        use std::arch::x86_64::{__m256i, _mm256_setzero_si256, _mm256_storeu_si256};
+        unsafe {
+            _mm256_storeu_si256(out.cast::<__m256i>(), _mm256_setzero_si256());
+        }
+        return;
+    }
+    unsafe {
+        ptr::write_bytes(out, 0, 16);
+    }
+}
+
 /// Register-cached coefficient decoder matching `get_coeffs` bit-for-bit.
 /// When `SKIP_DC` is true, `n` starts at 1 and all decoded coefficients use `dq[1]`.
+/// When `LAZY_ZERO` is true, `out` is only zeroed if at least one coefficient is decoded
+/// (preserving `out[0]` when `SKIP_DC` is true).
 #[inline(always)]
-fn get_coeffs_local<const SKIP_DC: bool>(
+fn get_coeffs_local<
+    const SKIP_DC: bool,
+    const USE_LZCNT: bool,
+    const LAZY_ZERO: bool,
+    const USE_AVX2: bool,
+>(
     br: &mut VP8LocalBitReader<'_>,
     prob: &[&VP8BandProbas; 17],
     ctx: usize,
@@ -930,47 +976,85 @@ fn get_coeffs_local<const SKIP_DC: bool>(
     if n >= 16 {
         return 16;
     }
-    let mut p: &VP8ProbaArray = &prob[n].probas[ctx];
-    let dq1 = dq[1];
-    while n < 16 {
-        if !br.get_bit_branch(p[0]) {
-            return n as c_int; // previous coeff was last non-zero coeff
+    // SAFETY: `n < 16` and `ctx < 3`.
+    let mut p: &VP8ProbaArray = unsafe { prob.get_unchecked(n).probas.get_unchecked(ctx) };
+    if LAZY_ZERO {
+        if !br.get_bit_branch::<USE_LZCNT>(p[0]) {
+            return n as c_int;
         }
-        while !br.get_bit_branch(p[1]) {
+        if SKIP_DC {
+            let dc0 = out[0];
+            unsafe { zero_block_32::<USE_AVX2>(out.as_mut_ptr()) };
+            out[0] = dc0;
+        } else {
+            unsafe { zero_block_32::<USE_AVX2>(out.as_mut_ptr()) };
+        }
+    }
+    let dq1 = dq[1];
+    let mut first_checked = LAZY_ZERO;
+    while n < 16 {
+        if !first_checked {
+            if !br.get_bit_branch::<USE_LZCNT>(p[0]) {
+                return n as c_int; // previous coeff was last non-zero coeff
+            }
+        }
+        first_checked = false;
+        while !br.get_bit_branch::<USE_LZCNT>(p[1]) {
             // sequence of zero coeffs
             n += 1;
             if n == 16 {
                 return 16;
             }
-            p = &prob[n].probas[0];
+            // SAFETY: `n < 16`.
+            p = unsafe { prob.get_unchecked(n).probas.get_unchecked(0) };
         }
         // non-zero coeff
-        let p_ctx = &prob[n + 1].probas;
+        // SAFETY: `n < 16` so `n + 1 <= 16 < 17`.
+        let p_ctx = unsafe { &prob.get_unchecked(n + 1).probas };
         let dq_val = if SKIP_DC || n > 0 { dq1 } else { dq[0] };
-        let coeff = if !br.get_bit_branch(p[2]) {
+        let coeff = if !br.get_bit_branch::<USE_LZCNT>(p[2]) {
             p = &p_ctx[1];
             br.get_signed(dq_val)
         } else {
-            let v = if !br.get_bit_branch(p[3]) {
-                if !br.get_bit_branch(p[4]) {
+            let v = if !br.get_bit_branch::<USE_LZCNT>(p[3]) {
+                if !br.get_bit_branch::<USE_LZCNT>(p[4]) {
                     2
                 } else {
-                    3 + br.get_bit(p[5])
+                    3 + br.get_bit::<USE_LZCNT>(p[5])
                 }
             } else {
-                br.call_out_of_line(p, get_cat_value_local)
+                #[cfg(target_arch = "x86_64")]
+                if USE_AVX2 {
+                    br.call_out_of_line(p, |v, r, b, br, p| unsafe {
+                        get_cat_value_local_bmi2(v, r, b, br, p)
+                    })
+                } else {
+                    br.call_out_of_line(p, get_cat_value_local)
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    br.call_out_of_line(p, get_cat_value_local)
+                }
             };
             p = &p_ctx[2];
             br.get_signed(v.wrapping_mul(dq_val))
         };
-        out[usize::from(ZIGZAG[n]) & 15] = coeff as i16;
+        // SAFETY: `n < 16` and `ZIGZAG[n] < 16`.
+        unsafe {
+            *out.get_unchecked_mut(usize::from(*ZIGZAG.get_unchecked(n))) = coeff as i16;
+        }
         n += 1;
     }
     16
 }
 
 #[inline(always)]
-fn parse_y1_blocks<const SKIP_DC: bool>(
+fn parse_y1_blocks<
+    const SKIP_DC: bool,
+    const USE_LZCNT: bool,
+    const LAZY_ZERO: bool,
+    const USE_AVX2: bool,
+>(
     local_br: &mut VP8LocalBitReader<'_>,
     ac_proba: &[&VP8BandProbas; 17],
     y1_mat: &QuantT,
@@ -986,13 +1070,25 @@ fn parse_y1_blocks<const SKIP_DC: bool>(
         let mut nz_coeffs = 0u32;
         for _x in 0..4 {
             let ctx = (l + (tnz & 1) as c_int) as usize;
-            let block_coeffs = &mut coeff_blocks[block_idx];
+            // SAFETY: `coeff_blocks` has 24 entries and `block_idx < 16`.
+            let block_coeffs = unsafe { coeff_blocks.get_unchecked_mut(block_idx) };
             block_idx += 1;
-            let nz =
-                get_coeffs_local::<SKIP_DC>(local_br, ac_proba, ctx, y1_mat, first, block_coeffs);
+            let nz = get_coeffs_local::<SKIP_DC, USE_LZCNT, LAZY_ZERO, USE_AVX2>(
+                local_br,
+                ac_proba,
+                ctx,
+                y1_mat,
+                first,
+                block_coeffs,
+            );
             l = c_int::from(nz > first as c_int);
             tnz = (tnz >> 1) | ((l as u8) << 7);
-            nz_coeffs = nz_code_bits(nz_coeffs, nz, c_int::from(block_coeffs[0] != 0));
+            let dc_nz = if !LAZY_ZERO || SKIP_DC || nz > 0 {
+                c_int::from(block_coeffs[0] != 0)
+            } else {
+                0
+            };
+            nz_coeffs = nz_code_bits(nz_coeffs, nz, dc_nz);
         }
         tnz >>= 4;
         lnz = (lnz >> 1) | ((l as u8) << 7);
@@ -1059,9 +1155,9 @@ unsafe fn get_coeffs<const USE_ALT: bool>(
         // SAFETY: `br` satisfies `read_header_bit`'s buffer-validity precondition per `# Safety`.
         let mut local_br = unsafe { VP8LocalBitReader::from_br(br) };
         let nz = if n == 1 {
-            get_coeffs_local::<true>(&mut local_br, prob, ctx, dq, 1, out)
+            get_coeffs_local::<true, false, false, false>(&mut local_br, prob, ctx, dq, 1, out)
         } else {
-            get_coeffs_local::<false>(&mut local_br, prob, ctx, dq, n, out)
+            get_coeffs_local::<false, false, false, false>(&mut local_br, prob, ctx, dq, n, out)
         };
         local_br.write_back();
         return nz;
@@ -1082,10 +1178,10 @@ unsafe fn get_coeffs<const USE_ALT: bool>(
             if n == 16 {
                 return 16;
             }
-            p = &prob[n].probas[0];
+            p = &prob[n & 15].probas[0];
         }
         // non-zero coeff
-        let p_ctx = &prob[n + 1].probas;
+        let p_ctx = &prob[(n & 15) + 1].probas;
         // SAFETY: `br` remains valid across sequential coefficient bit reads.
         let v = if unsafe { read_coeff_bit::<USE_ALT>(br, p[2]) } == 0 {
             p = &p_ctx[1];
@@ -1185,7 +1281,7 @@ fn nz_code_bits(mut nz_coeffs: u32, nz: c_int, dc_nz: c_int) -> u32 {
 /// `transform_wht` validity/disjointness preconditions as `parse_residuals`.
 #[must_use]
 #[inline(always)]
-unsafe fn parse_residuals_local(
+unsafe fn parse_residuals_local<const USE_LZCNT: bool, const LAZY_ZERO: bool, const USE_AVX2: bool>(
     local_br: &mut VP8LocalBitReader<'_>,
     y2_proba: &[&VP8BandProbas; 17],
     y1_ac_proba: &[&VP8BandProbas; 17],
@@ -1197,18 +1293,19 @@ unsafe fn parse_residuals_local(
     block: *mut VP8MBData,
     transform_wht: VP8WHT,
 ) -> bool {
-    // SAFETY: `block`, `mb`, and `left_mb` are valid, aligned, disjoint pointers per `# Safety`;
-    // zeroing `(*block).coeffs` initializes all 384 `i16` elements before creating `&mut [i16; 384]`.
+    // SAFETY: `block`, `mb`, and `left_mb` are valid, aligned, disjoint pointers per `# Safety`.
     let (segment, is_i4x4, mb_nz, left_nz, coeffs) = unsafe {
         let segment = (&raw const (*block).segment).read();
         let is_i4x4 = (&raw const (*block).is_i4x4).read();
         let mb_nz = (&raw const (*mb).nz).read();
         let left_nz = (&raw const (*left_mb).nz).read();
         let coeffs_ptr = &raw mut (*block).coeffs;
-        ptr::write_bytes(coeffs_ptr, 0, 1);
+        if !LAZY_ZERO {
+            ptr::write_bytes(coeffs_ptr, 0, 1);
+        }
         (segment, is_i4x4, mb_nz, left_nz, &mut *coeffs_ptr)
     };
-    let q = &dqm[usize::from(segment)];
+    let q = unsafe { dqm.get_unchecked(usize::from(segment)) };
     let (non_zero_y, tnz, lnz) = if is_i4x4 == 0 {
         // parse DC
         let mut dc = [0i16; 16];
@@ -1217,7 +1314,9 @@ unsafe fn parse_residuals_local(
             usize::from((&raw const (*mb).nz_dc).read())
                 + usize::from((&raw const (*left_mb).nz_dc).read())
         };
-        let nz = get_coeffs_local::<false>(local_br, y2_proba, ctx, &q.y2_mat, 0, &mut dc);
+        let nz = get_coeffs_local::<false, USE_LZCNT, false, USE_AVX2>(
+            local_br, y2_proba, ctx, &q.y2_mat, 0, &mut dc,
+        );
         let nz_dc = u8::from(nz > 0);
         // SAFETY: `(*left_mb).nz_dc` and `(*mb).nz_dc` are valid, aligned, writable, and disjoint.
         unsafe {
@@ -1227,9 +1326,6 @@ unsafe fn parse_residuals_local(
         if nz > 1 {
             // more than just the DC -> perform the full transform
             let wht = transform_wht.expect("VP8TransformWHT is not available");
-            // SAFETY: `dc` holds 16 initialized readable `i16` values, `coeffs` is an exclusive,
-            // aligned buffer of 384 initialized writable `i16` values disjoint from local stack
-            // array `dc`, and `# Safety` guarantees `wht` accesses no other borrowed state.
             unsafe { wht(dc.as_ptr(), coeffs.as_mut_ptr()) };
         } else {
             // only DC is non-zero -> inlined simplified transform
@@ -1239,7 +1335,7 @@ unsafe fn parse_residuals_local(
             }
         }
         let (coeff_blocks, _) = coeffs.as_chunks_mut::<16>();
-        parse_y1_blocks::<true>(
+        parse_y1_blocks::<true, USE_LZCNT, LAZY_ZERO, USE_AVX2>(
             local_br,
             y1_ac_proba,
             &q.y1_mat,
@@ -1249,7 +1345,7 @@ unsafe fn parse_residuals_local(
         )
     } else {
         let (coeff_blocks, _) = coeffs.as_chunks_mut::<16>();
-        parse_y1_blocks::<false>(
+        parse_y1_blocks::<false, USE_LZCNT, LAZY_ZERO, USE_AVX2>(
             local_br,
             y1_i4_proba,
             &q.y1_mat,
@@ -1259,6 +1355,13 @@ unsafe fn parse_residuals_local(
         )
     };
     let (coeff_blocks, _) = coeffs.as_chunks_mut::<16>();
+    if LAZY_ZERO {
+        // Inline zeroing of the 8 UV blocks (256 bytes = 8 AVX2 stores, no memset/vzeroupper)
+        // so `do_uv_transform(do_two = 1)` always sees zeroed sibling blocks.
+        for bi in 16..24 {
+            unsafe { zero_block_32::<USE_AVX2>(coeff_blocks.get_unchecked_mut(bi).as_mut_ptr()) };
+        }
+    }
     let mut block_idx = 16usize;
     let mut non_zero_uv = 0u32;
     let mut out_t_nz = tnz as u32;
@@ -1272,9 +1375,9 @@ unsafe fn parse_residuals_local(
             let mut l = (lnz & 1) as c_int;
             for _x in 0..2 {
                 let ctx = (l + (tnz & 1) as c_int) as usize;
-                let block_coeffs = &mut coeff_blocks[block_idx];
+                let block_coeffs = unsafe { coeff_blocks.get_unchecked_mut(block_idx) };
                 block_idx += 1;
-                let nz = get_coeffs_local::<false>(
+                let nz = get_coeffs_local::<false, USE_LZCNT, false, USE_AVX2>(
                     local_br,
                     uv_proba,
                     ctx,
@@ -1332,7 +1435,7 @@ unsafe fn parse_residuals(
         let mb_x = (&raw const (*dec).mb_x).read();
         let block = (&raw const (*dec).mb_data).read().add(mb_x as usize);
         let left_mb = (&raw const (*dec).mb_info).read().offset(-1);
-        let res = parse_residuals_local(
+        let res = parse_residuals_local::<false, false, false>(
             &mut local_br,
             y2_proba,
             y1_ac_proba,
@@ -1451,9 +1554,101 @@ pub unsafe fn vp8_init_scanline(dec: *mut VP8Decoder) {
     }
 }
 
+#[inline(always)]
+unsafe fn parse_mb_row_tokens<const USE_LZCNT: bool, const LAZY_ZERO: bool, const USE_AVX2: bool>(
+    dec: *mut VP8Decoder,
+    part_idx: usize,
+    transform_wht: VP8WHT,
+) -> bool {
+    unsafe {
+        let mb_w = (*dec).mb_w;
+        let mut mb_x = (*dec).mb_x;
+        let mut row_eof = false;
+        if mb_x < mb_w {
+            let token_br = &mut *(&raw mut (*dec).parts[part_idx]);
+            let mut local_br = VP8LocalBitReader::from_br(token_br);
+            let bands = &*(&raw const (*dec).proba.bands_ptr);
+            let y2_proba = band_probas_refs(&bands[1]);
+            let y1_ac_proba = band_probas_refs(&bands[0]);
+            let y1_i4_proba = band_probas_refs(&bands[3]);
+            let uv_proba = band_probas_refs(&bands[2]);
+            let dqm = &*(&raw const (*dec).dqm);
+            let fstrengths = &*(&raw const (*dec).fstrengths);
+            let mb_info = (&raw const (*dec).mb_info).read();
+            let left = mb_info.offset(-1);
+            let mb_data = (&raw const (*dec).mb_data).read();
+            let f_info = (&raw const (*dec).f_info).read();
+            let use_skip_proba = (&raw const (*dec).use_skip_proba).read();
+            let filter_type = (&raw const (*dec).filter_type).read();
+            while mb_x < mb_w {
+                let idx = mb_x as usize;
+                let mb = mb_info.add(idx);
+                let block = mb_data.add(idx);
+                let mut skip = use_skip_proba && ((*block).skip != 0);
+                if !skip {
+                    skip = parse_residuals_local::<USE_LZCNT, LAZY_ZERO, USE_AVX2>(
+                        &mut local_br,
+                        y2_proba,
+                        y1_ac_proba,
+                        y1_i4_proba,
+                        uv_proba,
+                        dqm,
+                        mb,
+                        left,
+                        block,
+                        transform_wht,
+                    );
+                } else {
+                    (*mb).nz = 0;
+                    (*left).nz = 0;
+                    if (*block).is_i4x4 == 0 {
+                        (*mb).nz_dc = 0;
+                        (*left).nz_dc = 0;
+                    }
+                    (*block).non_zero_y = 0;
+                    (*block).non_zero_uv = 0;
+                    (*block).dither = 0;
+                }
+                if filter_type > 0 {
+                    let finfo = f_info.add(idx);
+                    *finfo =
+                        fstrengths[(*block).segment as usize][(*block).is_i4x4 as usize].clone();
+                    (*finfo).f_inner |= u8::from(!skip);
+                }
+                if local_br.eof() != 0 {
+                    row_eof = true;
+                    break;
+                }
+                mb_x += 1;
+            }
+            local_br.write_back();
+            (*dec).mb_x = mb_x;
+        }
+        row_eof
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+#[inline(never)]
+unsafe fn parse_mb_row_tokens_bmi2(
+    dec: *mut VP8Decoder,
+    part_idx: usize,
+    transform_wht: VP8WHT,
+) -> bool {
+    // SAFETY: Caller guarantees `dec`, `part_idx`, and `transform_wht` satisfy `parse_mb_row_tokens`
+    // preconditions, and this function is only invoked after runtime BMI2+LZCNT+AVX2 detection.
+    unsafe { parse_mb_row_tokens::<true, true, true>(dec, part_idx, transform_wht) }
+}
+
 #[must_use]
 unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
     let transform_wht = vp8_dec_dsp().transform_wht;
+    #[cfg(target_arch = "x86_64")]
+    let use_bmi2 = std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("lzcnt");
     unsafe {
         (*dec).mb_y = 0;
         while (*dec).mb_y < (*dec).br_mb_y {
@@ -1487,69 +1682,14 @@ unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
                     c"Premature end-of-partition0 encountered.".as_ptr(),
                 );
             }
-            let mb_w = (*dec).mb_w;
-            let mut mb_x = (*dec).mb_x;
-            let mut row_eof = false;
-            if mb_x < mb_w {
-                let token_br = &mut *(&raw mut (*dec).parts[part_idx]);
-                let mut local_br = VP8LocalBitReader::from_br(token_br);
-                let bands = &*(&raw const (*dec).proba.bands_ptr);
-                let y2_proba = band_probas_refs(&bands[1]);
-                let y1_ac_proba = band_probas_refs(&bands[0]);
-                let y1_i4_proba = band_probas_refs(&bands[3]);
-                let uv_proba = band_probas_refs(&bands[2]);
-                let dqm = &*(&raw const (*dec).dqm);
-                let fstrengths = &*(&raw const (*dec).fstrengths);
-                let mb_info = (&raw const (*dec).mb_info).read();
-                let left = mb_info.offset(-1);
-                let mb_data = (&raw const (*dec).mb_data).read();
-                let f_info = (&raw const (*dec).f_info).read();
-                let use_skip_proba = (&raw const (*dec).use_skip_proba).read();
-                let filter_type = (&raw const (*dec).filter_type).read();
-                while mb_x < mb_w {
-                    let idx = mb_x as usize;
-                    let mb = mb_info.add(idx);
-                    let block = mb_data.add(idx);
-                    let mut skip = use_skip_proba && ((*block).skip != 0);
-                    if !skip {
-                        skip = parse_residuals_local(
-                            &mut local_br,
-                            y2_proba,
-                            y1_ac_proba,
-                            y1_i4_proba,
-                            uv_proba,
-                            dqm,
-                            mb,
-                            left,
-                            block,
-                            transform_wht,
-                        );
-                    } else {
-                        (*mb).nz = 0;
-                        (*left).nz = 0;
-                        if (*block).is_i4x4 == 0 {
-                            (*mb).nz_dc = 0;
-                            (*left).nz_dc = 0;
-                        }
-                        (*block).non_zero_y = 0;
-                        (*block).non_zero_uv = 0;
-                        (*block).dither = 0;
-                    }
-                    if filter_type > 0 {
-                        let finfo = f_info.add(idx);
-                        *finfo =
-                            fstrengths[(*block).segment as usize][(*block).is_i4x4 as usize].clone();
-                        (*finfo).f_inner |= u8::from(!skip);
-                    }
-                    if local_br.eof() != 0 {
-                        row_eof = true;
-                        break;
-                    }
-                    mb_x += 1;
-                }
-                local_br.write_back();
-                (*dec).mb_x = mb_x;
-            }
+            #[cfg(target_arch = "x86_64")]
+            let row_eof = if use_bmi2 {
+                parse_mb_row_tokens_bmi2(dec, part_idx, transform_wht)
+            } else {
+                parse_mb_row_tokens::<false, true, false>(dec, part_idx, transform_wht)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let row_eof = parse_mb_row_tokens::<false, true, false>(dec, part_idx, transform_wht);
             if row_eof {
                 // Not in C: idle the row worker first, since finish_row() may call
                 // vp8_set_error() concurrently (b/577089369).

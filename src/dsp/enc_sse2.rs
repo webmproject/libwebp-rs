@@ -42,16 +42,17 @@ use std::arch::x86_64::{
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use std::arch::x86_64::{
     __m256i, _mm256_abs_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_castsi128_si256,
-    _mm256_castsi256_si128, _mm256_cmpeq_epi16, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
-    _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_min_epi16,
-    _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_packs_epi32,
-    _mm256_packus_epi16, _mm256_permute2x128_si256, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_set_epi16, _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi32,
-    _mm256_shuffle_epi8, _mm256_shufflehi_epi16, _mm256_sign_epi16, _mm256_srai_epi16,
-    _mm256_srai_epi32, _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi32,
-    _mm256_testz_si256, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64,
-    _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm_abs_epi16,
-    _mm_cvtepu8_epi16, _mm_cvtsi128_si64, _mm_extract_epi32, _mm_testz_si128,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi16, _mm256_cmpeq_epi8, _mm256_cvtepu8_epi16,
+    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
+    _mm256_min_epi16, _mm256_movemask_epi8, _mm256_mulhi_epu16, _mm256_mullo_epi16,
+    _mm256_or_si256, _mm256_packs_epi32, _mm256_packus_epi16, _mm256_permute2x128_si256,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set_epi16, _mm256_setr_epi8,
+    _mm256_setzero_si256, _mm256_shuffle_epi32, _mm256_shuffle_epi8, _mm256_shufflehi_epi16,
+    _mm256_sign_epi16, _mm256_srai_epi16, _mm256_srai_epi32, _mm256_storeu_si256,
+    _mm256_sub_epi16, _mm256_sub_epi32, _mm256_testz_si256, _mm256_unpackhi_epi16,
+    _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+    _mm256_unpacklo_epi64, _mm_abs_epi16, _mm_cvtepu8_epi16, _mm_cvtsi128_si64,
+    _mm_extract_epi32, _mm_extract_epi64, _mm_testz_si128,
 };
 #[cfg(target_feature = "sse2")]
 use std::ptr;
@@ -422,7 +423,7 @@ unsafe fn ftransform_pass1_sse2(
 
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
-unsafe fn ftransform_pass2_sse2(v01: &__m128i, v32: &__m128i, out: *mut i16) {
+unsafe fn ftransform_pass2_regs_sse2(v01: &__m128i, v32: &__m128i) -> (__m128i, __m128i) {
     unsafe {
         let zero = _mm_setzero_si128();
         let seven = _mm_set1_epi16(7);
@@ -431,9 +432,6 @@ unsafe fn ftransform_pass2_sse2(v01: &__m128i, v32: &__m128i, out: *mut i16) {
         let k12000_plus_one = _mm_set1_epi32(12000 + (1 << 16));
         let k51000 = _mm_set1_epi32(51000);
 
-        // Same operations are done on the (0,3) and (1,2) pairs.
-        // a3 = v0 - v3
-        // a2 = v1 - v2
         let a32 = _mm_sub_epi16(*v01, *v32);
         let a22 = _mm_unpackhi_epi64(a32, a32);
 
@@ -444,30 +442,27 @@ unsafe fn ftransform_pass2_sse2(v01: &__m128i, v32: &__m128i, out: *mut i16) {
         let d3 = _mm_add_epi32(c3, k51000);
         let e1 = _mm_srai_epi32(d1, 16);
         let e3 = _mm_srai_epi32(d3, 16);
-        // f1 = ((b3 * 5352 + b2 * 2217 + 12000) >> 16)
-        // f3 = ((b3 * 2217 - b2 * 5352 + 51000) >> 16)
         let f1 = _mm_packs_epi32(e1, e1);
         let f3 = _mm_packs_epi32(e3, e3);
-        // g1 = f1 + (a3 != 0);
-        // The compare will return (0xffff, 0) for (==0, !=0). To turn that into the
-        // desired (0, 1), we add one earlier through k12000_plus_one.
-        // -> g1 = f1 + 1 - (a3 == 0)
         let g1 = _mm_add_epi16(f1, _mm_cmpeq_epi16(a32, zero));
 
-        // a0 = v0 + v3
-        // a1 = v1 + v2
         let a01 = _mm_add_epi16(*v01, *v32);
         let a01_plus_7 = _mm_add_epi16(a01, seven);
         let a11 = _mm_unpackhi_epi64(a01, a01);
         let c0 = _mm_add_epi16(a01_plus_7, a11);
         let c2 = _mm_sub_epi16(a01_plus_7, a11);
-        // d0 = (a0 + a1 + 7) >> 4;
-        // d2 = (a0 - a1 + 7) >> 4;
         let d0 = _mm_srai_epi16(c0, 4);
         let d2 = _mm_srai_epi16(c2, 4);
 
-        let d0_g1 = _mm_unpacklo_epi64(d0, g1);
-        let d2_f3 = _mm_unpacklo_epi64(d2, f3);
+        (_mm_unpacklo_epi64(d0, g1), _mm_unpacklo_epi64(d2, f3))
+    }
+}
+
+#[inline(always)]
+#[cfg(target_feature = "sse2")]
+unsafe fn ftransform_pass2_sse2(v01: &__m128i, v32: &__m128i, out: *mut i16) {
+    unsafe {
+        let (d0_g1, d2_f3) = ftransform_pass2_regs_sse2(v01, v32);
         _mm_storeu_si128(out.add(0) as *mut __m128i, d0_g1);
         _mm_storeu_si128(out.add(8) as *mut __m128i, d2_f3);
     }
@@ -1764,8 +1759,7 @@ unsafe fn quantize_2blocks_sse2(
 
 #[inline(always)]
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx2")]
-unsafe fn ftransform_dual_regs_avx2(src: *const u8, ref_: *const u8) -> (__m256i, __m256i) {
+pub(crate) unsafe fn ftransform_dual_regs_avx2(src: *const u8, ref_: *const u8) -> (__m256i, __m256i) {
     unsafe {
         let src0 = _mm_loadl_epi64(src.add(0 * BPS as usize) as *const __m128i);
         let src1 = _mm_loadl_epi64(src.add(1 * BPS as usize) as *const __m128i);
@@ -1899,6 +1893,557 @@ unsafe fn ftransform_avx2(src: *const u8, ref_: *const u8, out: *mut i16) {
 
         ftransform_pass1_sse2(&row01, &row23, &mut v01, &mut v32);
         ftransform_pass2_sse2(&v01, &v32, out);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,popcnt,bmi1,bmi2,lzcnt")]
+unsafe fn collect_histogram_avx2_bmi2(
+    ref_: *const u8,
+    pred: *const u8,
+    start_block: c_int,
+    end_block: c_int,
+    histo: &mut VP8Histogram,
+) {
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let max_coeff_thresh = _mm256_set1_epi16(MAX_COEFF_THRESH as i16);
+        let mut distribution = [0i32; MAX_COEFF_THRESH as usize + 1];
+        let mut zero_count: u32 = 0;
+
+        #[inline(always)]
+        unsafe fn accum_nz_lane(w: u64, mut m: u32, dist: &mut [i32; MAX_COEFF_THRESH as usize + 1]) {
+            while m != 0 {
+                let k = m.trailing_zeros();
+                let bin = ((w >> (k << 3)) & 31) as usize;
+                unsafe { *dist.get_unchecked_mut(bin) += 1 };
+                m &= m - 1;
+            }
+        }
+
+        let mut j = start_block;
+        while j + 1 < end_block {
+            let off0 = VP8DspScan[j as usize] as usize;
+            let off1 = VP8DspScan[(j + 1) as usize] as usize;
+            if off1 == off0 + 4 {
+                let (d0_g1, d2_f3) = ftransform_dual_regs_avx2(ref_.add(off0), pred.add(off0));
+                let bin0 =
+                    _mm256_min_epi16(_mm256_srai_epi16(_mm256_abs_epi16(d0_g1), 3), max_coeff_thresh);
+                let bin1 =
+                    _mm256_min_epi16(_mm256_srai_epi16(_mm256_abs_epi16(d2_f3), 3), max_coeff_thresh);
+                let packed = _mm256_packus_epi16(bin0, bin1);
+                let nz = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(packed, zero)) as u32);
+                zero_count += 32 - nz.count_ones();
+                if nz != 0 {
+                    let lo = _mm256_castsi256_si128(packed);
+                    let hi = _mm256_extracti128_si256(packed, 1);
+                    let m0 = nz & 0xff;
+                    if m0 != 0 {
+                        accum_nz_lane(_mm_cvtsi128_si64(lo) as u64, m0, &mut distribution);
+                    }
+                    let m1 = (nz >> 8) & 0xff;
+                    if m1 != 0 {
+                        accum_nz_lane(_mm_extract_epi64(lo, 1) as u64, m1, &mut distribution);
+                    }
+                    let m2 = (nz >> 16) & 0xff;
+                    if m2 != 0 {
+                        accum_nz_lane(_mm_cvtsi128_si64(hi) as u64, m2, &mut distribution);
+                    }
+                    let m3 = nz >> 24;
+                    if m3 != 0 {
+                        accum_nz_lane(_mm_extract_epi64(hi, 1) as u64, m3, &mut distribution);
+                    }
+                }
+                j += 2;
+            } else {
+                break;
+            }
+        }
+
+        let max_coeff_128 = _mm_set1_epi16(MAX_COEFF_THRESH as i16);
+        let zero_128 = _mm_setzero_si128();
+        while j < end_block {
+            let mut out = [0i16; 16];
+            let off = VP8DspScan[j as usize] as usize;
+            ftransform_avx2(ref_.add(off), pred.add(off), out.as_mut_ptr());
+            let out0 = _mm_loadu_si128(out.as_ptr().add(0) as *const __m128i);
+            let out1 = _mm_loadu_si128(out.as_ptr().add(8) as *const __m128i);
+            let bin0 = _mm_min_epi16(_mm_srai_epi16(_mm_abs_epi16(out0), 3), max_coeff_128);
+            let bin1 = _mm_min_epi16(_mm_srai_epi16(_mm_abs_epi16(out1), 3), max_coeff_128);
+            let packed = _mm_packus_epi16(bin0, bin1);
+            let nz = (!_mm_movemask_epi8(_mm_cmpeq_epi8(packed, zero_128)) as u32) & 0xffff;
+            zero_count += 16 - nz.count_ones();
+            if nz != 0 {
+                let m0 = nz & 0xff;
+                if m0 != 0 {
+                    accum_nz_lane(_mm_cvtsi128_si64(packed) as u64, m0, &mut distribution);
+                }
+                let m1 = nz >> 8;
+                if m1 != 0 {
+                    accum_nz_lane(_mm_extract_epi64(packed, 1) as u64, m1, &mut distribution);
+                }
+            }
+            j += 1;
+        }
+        distribution[0] = zero_count as i32;
+        vp8_set_histogram_data(&distribution, histo);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn load_4x4_u8_avx2(p: *const u8) -> __m128i {
+    unsafe {
+        let r0 = _mm_cvtsi32_si128(webp_mem_to_i32(p.add(0 * BPS as usize)));
+        let r1 = _mm_cvtsi32_si128(webp_mem_to_i32(p.add(1 * BPS as usize)));
+        let r2 = _mm_cvtsi32_si128(webp_mem_to_i32(p.add(2 * BPS as usize)));
+        let r3 = _mm_cvtsi32_si128(webp_mem_to_i32(p.add(3 * BPS as usize)));
+        _mm_unpacklo_epi64(_mm_unpacklo_epi32(r0, r1), _mm_unpacklo_epi32(r2, r3))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn store_4x4_u8_avx2(dst: *mut u8, v: __m128i) {
+    unsafe {
+        webp_int32_to_mem(dst.add(0 * BPS as usize), _mm_cvtsi128_si32(v));
+        webp_int32_to_mem(dst.add(1 * BPS as usize), _mm_extract_epi32(v, 1));
+        webp_int32_to_mem(dst.add(2 * BPS as usize), _mm_extract_epi32(v, 2));
+        webp_int32_to_mem(dst.add(3 * BPS as usize), _mm_extract_epi32(v, 3));
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn prep_ftransform_src_avx2(src_u8: __m128i) -> (__m128i, __m128i) {
+    unsafe {
+        let s01 = _mm_unpacklo_epi16(src_u8, _mm_srli_si128(src_u8, 4));
+        let s23 = _mm_unpacklo_epi16(_mm_srli_si128(src_u8, 8), _mm_srli_si128(src_u8, 12));
+        (_mm_cvtepu8_epi16(s01), _mm_cvtepu8_epi16(s23))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn ftransform_regs_avx2(
+    src_ft_01: __m128i,
+    src_ft_23: __m128i,
+    ref_u8: __m128i,
+) -> __m256i {
+    unsafe {
+        let r01 = _mm_unpacklo_epi16(ref_u8, _mm_srli_si128(ref_u8, 4));
+        let r23 = _mm_unpacklo_epi16(_mm_srli_si128(ref_u8, 8), _mm_srli_si128(ref_u8, 12));
+        let row01 = _mm_sub_epi16(src_ft_01, _mm_cvtepu8_epi16(r01));
+        let row23 = _mm_sub_epi16(src_ft_23, _mm_cvtepu8_epi16(r23));
+        let mut v01 = _mm_setzero_si128();
+        let mut v32 = _mm_setzero_si128();
+        ftransform_pass1_sse2(&row01, &row23, &mut v01, &mut v32);
+        let (d0_g1, d2_f3) = ftransform_pass2_regs_sse2(&v01, &v32);
+        _mm256_inserti128_si256(_mm256_castsi128_si256(d0_g1), d2_f3, 1)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn do_quantize_block_regs_avx2(
+    in_v: __m256i,
+    sharpen: *const u16,
+    mtx: *const VP8Matrix,
+) -> (__m256i, __m256i, bool) {
+    unsafe {
+        let max_coeff_2047 = _mm256_set1_epi16(MAX_LEVEL as i16);
+        let iq_v = _mm256_loadu_si256((*mtx).iq.as_ptr() as *const __m256i);
+        let q_v = _mm256_loadu_si256((*mtx).q.as_ptr() as *const __m256i);
+
+        let mut coeff = _mm256_abs_epi16(in_v);
+        if !sharpen.is_null() {
+            let sharpen_v = _mm256_loadu_si256(sharpen as *const __m256i);
+            coeff = _mm256_add_epi16(coeff, sharpen_v);
+        }
+
+        let coeff_iq_h = _mm256_mulhi_epu16(coeff, iq_v);
+        let coeff_iq_l = _mm256_mullo_epi16(coeff, iq_v);
+        let out_lo = _mm256_unpacklo_epi16(coeff_iq_l, coeff_iq_h);
+        let out_hi = _mm256_unpackhi_epi16(coeff_iq_l, coeff_iq_h);
+
+        let bias0 = _mm256_loadu_si256((*mtx).bias.as_ptr().add(0) as *const __m256i);
+        let bias8 = _mm256_loadu_si256((*mtx).bias.as_ptr().add(8) as *const __m256i);
+        let bias_lo = _mm256_permute2x128_si256(bias0, bias8, 0x20);
+        let bias_hi = _mm256_permute2x128_si256(bias0, bias8, 0x31);
+
+        let out_lo = _mm256_srai_epi32(_mm256_add_epi32(out_lo, bias_lo), QFIX as i32);
+        let out_hi = _mm256_srai_epi32(_mm256_add_epi32(out_hi, bias_hi), QFIX as i32);
+
+        let out_v = _mm256_min_epi16(_mm256_packs_epi32(out_lo, out_hi), max_coeff_2047);
+        let out_v = _mm256_sign_epi16(out_v, in_v);
+
+        let is_nz = _mm256_testz_si256(out_v, out_v) == 0;
+        if !is_nz {
+            let z = _mm256_setzero_si256();
+            return (z, z, false);
+        }
+
+        let dequant_v = _mm256_mullo_epi16(out_v, q_v);
+        let swapped = _mm256_permute2x128_si256(out_v, out_v, 0x01);
+        let k_same = _mm256_setr_epi8(
+            0, 1, 2, 3, 8, 9, -1, -1, 10, 11, 4, 5, 6, 7, 12, 13, 2, 3, 8, 9, 10, 11, 4, 5, -1, -1,
+            6, 7, 12, 13, 14, 15,
+        );
+        let k_cross = _mm256_setr_epi8(
+            -1, -1, -1, -1, -1, -1, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, 14, 15, -1, -1, -1, -1, -1, -1,
+        );
+        let out_z = _mm256_or_si256(
+            _mm256_shuffle_epi8(out_v, k_same),
+            _mm256_shuffle_epi8(swapped, k_cross),
+        );
+        (dequant_v, out_z, true)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn itransform_one_regs_avx2(ref_u8: __m128i, in_v: __m256i) -> __m128i {
+    unsafe {
+        let in01 = _mm256_castsi256_si128(in_v);
+        let in23 = _mm256_extracti128_si256(in_v, 1);
+        let ac = _mm_or_si128(_mm_srli_si128(in01, 2), in23);
+        let (t01, t23) = if _mm_testz_si128(ac, ac) != 0 {
+            let dc = _mm_set1_epi16((_mm_cvtsi128_si32(in01) as i16).wrapping_add(4) >> 3);
+            (dc, dc)
+        } else {
+            let k1k2 = _mm_set_epi16(-30068, -30068, -30068, -30068, 20091, 20091, 20091, 20091);
+            let k2k1 = _mm_set_epi16(20091, 20091, 20091, 20091, -30068, -30068, -30068, -30068);
+            let zero_four = _mm_set_epi16(0, 0, 0, 0, 4, 4, 4, 4);
+
+            let (t01, t23) = {
+                let in1 = _mm_unpackhi_epi64(in01, in01);
+                let in3 = _mm_unpackhi_epi64(in23, in23);
+                let a_d3 = _mm_add_epi16(in01, in23);
+                let b_c3 = _mm_sub_epi16(in01, in23);
+                let c1d1 = _mm_mulhi_epi16(in1, k2k1);
+                let c2d2 = _mm_mulhi_epi16(in3, k1k2);
+                let c = _mm_add_epi16(_mm_unpackhi_epi64(b_c3, b_c3), _mm_sub_epi16(c1d1, c2d2));
+                let du = _mm_add_epi16(a_d3, _mm_add_epi16(c1d1, c2d2));
+                let d = _mm_unpackhi_epi64(du, du);
+                let comb_ab = _mm_unpacklo_epi64(a_d3, b_c3);
+                let comb_dc = _mm_unpacklo_epi64(d, c);
+                let tmp01 = _mm_add_epi16(comb_ab, comb_dc);
+                let tmp23 =
+                    _mm_shuffle_epi32(_mm_sub_epi16(comb_ab, comb_dc), _MM_SHUFFLE(1, 0, 3, 2));
+                let tr0 = _mm_unpacklo_epi16(tmp01, tmp23);
+                let tr1 = _mm_unpackhi_epi16(tmp01, tmp23);
+                (_mm_unpacklo_epi16(tr0, tr1), _mm_unpackhi_epi16(tr0, tr1))
+            };
+
+            let t1 = _mm_unpackhi_epi64(t01, t01);
+            let t3 = _mm_unpackhi_epi64(t23, t23);
+            let dc = _mm_add_epi16(t01, zero_four);
+            let a_d3 = _mm_add_epi16(dc, t23);
+            let b_c3 = _mm_sub_epi16(dc, t23);
+            let c1d1 = _mm_mulhi_epi16(t1, k2k1);
+            let c2d2 = _mm_mulhi_epi16(t3, k1k2);
+            let c = _mm_add_epi16(_mm_unpackhi_epi64(b_c3, b_c3), _mm_sub_epi16(c1d1, c2d2));
+            let du = _mm_add_epi16(a_d3, _mm_add_epi16(c1d1, c2d2));
+            let d = _mm_unpackhi_epi64(du, du);
+            let comb_ab = _mm_unpacklo_epi64(a_d3, b_c3);
+            let comb_dc = _mm_unpacklo_epi64(d, c);
+            let shifted01 = _mm_srai_epi16(_mm_add_epi16(comb_ab, comb_dc), 3);
+            let shifted23 = _mm_srai_epi16(
+                _mm_shuffle_epi32(_mm_sub_epi16(comb_ab, comb_dc), _MM_SHUFFLE(1, 0, 3, 2)),
+                3,
+            );
+            let tr0 = _mm_unpacklo_epi16(shifted01, shifted23);
+            let tr1 = _mm_unpackhi_epi16(shifted01, shifted23);
+            (_mm_unpacklo_epi16(tr0, tr1), _mm_unpackhi_epi16(tr0, tr1))
+        };
+
+        let ref01_16 = _mm_add_epi16(_mm_cvtepu8_epi16(ref_u8), t01);
+        let ref23_16 = _mm_add_epi16(_mm_cvtepu8_epi16(_mm_srli_si128(ref_u8, 8)), t23);
+        _mm_packus_epi16(ref01_16, ref23_16)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn sse4x4_regs_avx2(src_16: __m256i, b_u8: __m128i) -> c_int {
+    unsafe {
+        let d = _mm256_sub_epi16(src_16, _mm256_cvtepu8_epi16(b_u8));
+        let sq = _mm256_madd_epi16(d, d);
+        let sum128 = _mm_add_epi32(_mm256_castsi256_si128(sq), _mm256_extracti128_si256(sq, 1));
+        let sum64 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
+        let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
+        _mm_cvtsi128_si32(sum32)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn ftransform_wht_dense_regs_avx2(dc_in: *const i16) -> __m256i {
+    unsafe {
+        // Compute 4x4 forward WHT on contiguous 16 x i16 DC inputs (exact match to ftransform_wht_sse2).
+        let k_mult = _mm_set_epi16(-1, 1, -1, 1, 1, 1, 1, 1);
+        let r01 = _mm_loadu_si128(dc_in.add(0) as *const __m128i);
+        let r23 = _mm_loadu_si128(dc_in.add(8) as *const __m128i);
+        let rows = [r01, _mm_srli_si128(r01, 8), r23, _mm_srli_si128(r23, 8)];
+        let mut wrow = [_mm_setzero_si128(); 4];
+        for i in 0..4 {
+            let r = rows[i];
+            let s01 = r; // [d0, d1, d2, d3, ...]
+            let s23 = _mm_srli_si128(r, 4); // [d2, d3, ...]
+            let b0 = _mm_adds_epi16(s01, s23); // [a0, a1, ...]
+            let b1 = _mm_subs_epi16(s01, s23); // [a3, a2, ...]
+            let c0 = _mm_unpacklo_epi32(b0, b1); // [a0, a1, a3, a2, ...]
+            let c1 = _mm_unpacklo_epi32(b1, b0); // [a3, a2, a0, a1, ...]
+            let d = _mm_unpacklo_epi64(c0, c1);
+            wrow[i] = _mm_madd_epi16(d, k_mult);
+        }
+        let a0 = _mm_add_epi32(wrow[0], wrow[2]);
+        let a1 = _mm_add_epi32(wrow[1], wrow[3]);
+        let a2 = _mm_sub_epi32(wrow[1], wrow[3]);
+        let a3 = _mm_sub_epi32(wrow[0], wrow[2]);
+        let a0a3 = _mm_packs_epi32(a0, a3);
+        let a1a2 = _mm_packs_epi32(a1, a2);
+        let b0b1 = _mm_srai_epi16(_mm_add_epi16(a0a3, a1a2), 1);
+        let b3b2 = _mm_sub_epi16(a0a3, a1a2);
+        let b2b3 = _mm_srai_epi16(_mm_unpacklo_epi64(_mm_unpackhi_epi64(b3b2, b3b2), b3b2), 1);
+        _mm256_inserti128_si256(_mm256_castsi128_si256(b0b1), b2b3, 1)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn transform_wht_dense_regs_avx2(in_v: __m256i) -> [i16; 16] {
+    unsafe {
+        // Exact 32-bit match to transform_wht_rust, returning dense [i16; 16].
+        let lo = _mm256_castsi256_si128(in_v);
+        let hi = _mm256_extracti128_si256(in_v, 1);
+        let r0 = std::arch::x86_64::_mm_cvtepi16_epi32(lo);
+        let r1 = std::arch::x86_64::_mm_cvtepi16_epi32(_mm_srli_si128(lo, 8));
+        let r2 = std::arch::x86_64::_mm_cvtepi16_epi32(hi);
+        let r3 = std::arch::x86_64::_mm_cvtepi16_epi32(_mm_srli_si128(hi, 8));
+
+        let a0 = _mm_add_epi32(r0, r3);
+        let a1 = _mm_add_epi32(r1, r2);
+        let a2 = _mm_sub_epi32(r1, r2);
+        let a3 = _mm_sub_epi32(r0, r3);
+        let t0 = _mm_add_epi32(a0, a1);
+        let t1 = _mm_add_epi32(a3, a2);
+        let t2 = _mm_sub_epi32(a0, a1);
+        let t3 = _mm_sub_epi32(a3, a2);
+
+        // 4x4 i32 transpose (t0..t3 -> c0..c3).
+        let u0 = _mm_unpacklo_epi32(t0, t1);
+        let u1 = _mm_unpackhi_epi32(t0, t1);
+        let u2 = _mm_unpacklo_epi32(t2, t3);
+        let u3 = _mm_unpackhi_epi32(t2, t3);
+        let c0 = _mm_unpacklo_epi64(u0, u2);
+        let c1 = _mm_unpackhi_epi64(u0, u2);
+        let c2 = _mm_unpacklo_epi64(u1, u3);
+        let c3 = _mm_unpackhi_epi64(u1, u3);
+
+        let dc = _mm_add_epi32(c0, _mm_set1_epi32(3));
+        let b0 = _mm_add_epi32(dc, c3);
+        let b1 = _mm_add_epi32(c1, c2);
+        let b2 = _mm_sub_epi32(c1, c2);
+        let b3 = _mm_sub_epi32(dc, c3);
+        let o0 = _mm_srai_epi32(_mm_add_epi32(b0, b1), 3);
+        let o1 = _mm_srai_epi32(_mm_add_epi32(b3, b2), 3);
+        let o2 = _mm_srai_epi32(_mm_sub_epi32(b0, b1), 3);
+        let o3 = _mm_srai_epi32(_mm_sub_epi32(b3, b2), 3);
+
+        // Transpose back so out[i*4 + 0..4] holds row i.
+        let v0 = _mm_unpacklo_epi32(o0, o1);
+        let v1 = _mm_unpackhi_epi32(o0, o1);
+        let v2 = _mm_unpacklo_epi32(o2, o3);
+        let v3 = _mm_unpackhi_epi32(o2, o3);
+        let row0 = _mm_unpacklo_epi64(v0, v2);
+        let row1 = _mm_unpackhi_epi64(v0, v2);
+        let row2 = _mm_unpacklo_epi64(v1, v3);
+        let row3 = _mm_unpackhi_epi64(v1, v3);
+
+        let mut out = [0i16; 16];
+        _mm_storeu_si128(out.as_mut_ptr().add(0) as *mut __m128i, _mm_packs_epi32(row0, row1));
+        _mm_storeu_si128(out.as_mut_ptr().add(8) as *mut __m128i, _mm_packs_epi32(row2, row3));
+        out
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn itransform_two_and_sse_avx2(
+    src: *const u8,
+    ref_: *const u8,
+    in0_v: __m256i,
+    in1_v: __m256i,
+    override_dc: bool,
+    dc0_val: i16,
+    dc1_val: i16,
+    dst: *mut u8,
+) -> c_int {
+    unsafe {
+        let mut tmp0 = _mm256_castsi256_si128(in0_v);
+        let tmp1 = _mm256_extracti128_si256(in0_v, 1);
+        let mut tmp2 = _mm256_castsi256_si128(in1_v);
+        let tmp3 = _mm256_extracti128_si256(in1_v, 1);
+        if override_dc {
+            tmp0 = _mm_insert_epi16(tmp0, dc0_val as i32, 0);
+            tmp2 = _mm_insert_epi16(tmp2, dc1_val as i32, 0);
+        }
+
+        let ac = _mm_or_si128(
+            _mm_or_si128(_mm_srli_si128(tmp0, 2), tmp1),
+            _mm_or_si128(_mm_srli_si128(tmp2, 2), tmp3),
+        );
+        let [t0, t1, t2, t3] = if _mm_testz_si128(ac, ac) != 0 {
+            let d0 = (_mm_cvtsi128_si32(tmp0) as i16).wrapping_add(4) >> 3;
+            let d1 = (_mm_cvtsi128_si32(tmp2) as i16).wrapping_add(4) >> 3;
+            let t = _mm_unpacklo_epi64(_mm_set1_epi16(d0), _mm_set1_epi16(d1));
+            [t, t, t, t]
+        } else {
+            let k1 = _mm_set1_epi16(20091);
+            let k2 = _mm_set1_epi16(-30068);
+            let in0 = _mm_unpacklo_epi64(tmp0, tmp2);
+            let in1 = _mm_unpackhi_epi64(tmp0, tmp2);
+            let in2 = _mm_unpacklo_epi64(tmp1, tmp3);
+            let in3 = _mm_unpackhi_epi64(tmp1, tmp3);
+
+            let [t0, t1, t2, t3] = {
+                let a = _mm_add_epi16(in0, in2);
+                let b = _mm_sub_epi16(in0, in2);
+                let c = _mm_add_epi16(
+                    _mm_sub_epi16(in1, in3),
+                    _mm_sub_epi16(_mm_mulhi_epi16(in1, k2), _mm_mulhi_epi16(in3, k1)),
+                );
+                let d = _mm_add_epi16(
+                    _mm_add_epi16(in1, in3),
+                    _mm_add_epi16(_mm_mulhi_epi16(in1, k1), _mm_mulhi_epi16(in3, k2)),
+                );
+                vp8_transpose_2_4x4_16b([
+                    _mm_add_epi16(a, d),
+                    _mm_add_epi16(b, c),
+                    _mm_sub_epi16(b, c),
+                    _mm_sub_epi16(a, d),
+                ])
+            };
+
+            let dc = _mm_add_epi16(t0, _mm_set1_epi16(4));
+            let a = _mm_add_epi16(dc, t2);
+            let b = _mm_sub_epi16(dc, t2);
+            let c = _mm_add_epi16(
+                _mm_sub_epi16(t1, t3),
+                _mm_sub_epi16(_mm_mulhi_epi16(t1, k2), _mm_mulhi_epi16(t3, k1)),
+            );
+            let d = _mm_add_epi16(
+                _mm_add_epi16(t1, t3),
+                _mm_add_epi16(_mm_mulhi_epi16(t1, k1), _mm_mulhi_epi16(t3, k2)),
+            );
+            vp8_transpose_2_4x4_16b([
+                _mm_srai_epi16(_mm_add_epi16(a, d), 3),
+                _mm_srai_epi16(_mm_add_epi16(b, c), 3),
+                _mm_srai_epi16(_mm_sub_epi16(b, c), 3),
+                _mm_srai_epi16(_mm_sub_epi16(a, d), 3),
+            ])
+        };
+
+        let r0 = _mm_packus_epi16(
+            _mm_add_epi16(
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(ref_.add(0 * BPS as usize) as *const __m128i)),
+                t0,
+            ),
+            _mm_setzero_si128(),
+        );
+        let r1 = _mm_packus_epi16(
+            _mm_add_epi16(
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(ref_.add(1 * BPS as usize) as *const __m128i)),
+                t1,
+            ),
+            _mm_setzero_si128(),
+        );
+        let r2 = _mm_packus_epi16(
+            _mm_add_epi16(
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(ref_.add(2 * BPS as usize) as *const __m128i)),
+                t2,
+            ),
+            _mm_setzero_si128(),
+        );
+        let r3 = _mm_packus_epi16(
+            _mm_add_epi16(
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(ref_.add(3 * BPS as usize) as *const __m128i)),
+                t3,
+            ),
+            _mm_setzero_si128(),
+        );
+
+        _mm_storel_epi64(dst.add(0 * BPS as usize) as *mut __m128i, r0);
+        _mm_storel_epi64(dst.add(1 * BPS as usize) as *mut __m128i, r1);
+        _mm_storel_epi64(dst.add(2 * BPS as usize) as *mut __m128i, r2);
+        _mm_storel_epi64(dst.add(3 * BPS as usize) as *mut __m128i, r3);
+
+        let d0 = _mm_sub_epi16(
+            _mm_cvtepu8_epi16(_mm_loadl_epi64(src.add(0 * BPS as usize) as *const __m128i)),
+            _mm_cvtepu8_epi16(r0),
+        );
+        let d1 = _mm_sub_epi16(
+            _mm_cvtepu8_epi16(_mm_loadl_epi64(src.add(1 * BPS as usize) as *const __m128i)),
+            _mm_cvtepu8_epi16(r1),
+        );
+        let d2 = _mm_sub_epi16(
+            _mm_cvtepu8_epi16(_mm_loadl_epi64(src.add(2 * BPS as usize) as *const __m128i)),
+            _mm_cvtepu8_epi16(r2),
+        );
+        let d3 = _mm_sub_epi16(
+            _mm_cvtepu8_epi16(_mm_loadl_epi64(src.add(3 * BPS as usize) as *const __m128i)),
+            _mm_cvtepu8_epi16(r3),
+        );
+        let s01 = _mm_add_epi32(_mm_madd_epi16(d0, d0), _mm_madd_epi16(d1, d1));
+        let s23 = _mm_add_epi32(_mm_madd_epi16(d2, d2), _mm_madd_epi16(d3, d3));
+        let sum = _mm_add_epi32(s01, s23);
+        let sum64 = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+        let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
+        _mm_cvtsi128_si32(sum32)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) unsafe fn wht_score_4x4_regs_avx2(x_u8: __m128i, w_all: __m256i) -> i32 {
+    unsafe {
+        let tmp_0 = _mm_cvtepu8_epi16(x_u8);
+        let tmp_1 = _mm_cvtepu8_epi16(_mm_srli_si128(x_u8, 4));
+        let tmp_2 = _mm_cvtepu8_epi16(_mm_srli_si128(x_u8, 8));
+        let tmp_3 = _mm_cvtepu8_epi16(_mm_srli_si128(x_u8, 12));
+
+        let a0 = _mm_add_epi16(tmp_0, tmp_2);
+        let a1 = _mm_add_epi16(tmp_1, tmp_3);
+        let a2 = _mm_sub_epi16(tmp_1, tmp_3);
+        let a3 = _mm_sub_epi16(tmp_0, tmp_2);
+        let [tmp_0, tmp_1, tmp_2, tmp_3] = vp8_transpose_2_4x4_16b([
+            _mm_add_epi16(a0, a1),
+            _mm_add_epi16(a3, a2),
+            _mm_sub_epi16(a3, a2),
+            _mm_sub_epi16(a0, a1),
+        ]);
+
+        let a0 = _mm_add_epi16(tmp_0, tmp_2);
+        let a1 = _mm_add_epi16(tmp_1, tmp_3);
+        let a2 = _mm_sub_epi16(tmp_1, tmp_3);
+        let a3 = _mm_sub_epi16(tmp_0, tmp_2);
+        let b0 = _mm_add_epi16(a0, a1);
+        let b1 = _mm_add_epi16(a3, a2);
+        let b2 = _mm_sub_epi16(a3, a2);
+        let b3 = _mm_sub_epi16(a0, a1);
+
+        let x_all = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_unpacklo_epi64(b0, b1)),
+            _mm_unpacklo_epi64(b2, b3),
+            1,
+        );
+        let prod = _mm256_madd_epi16(_mm256_abs_epi16(x_all), w_all);
+        let sum128 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1));
+        let sum64 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
+        let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
+        _mm_cvtsi128_si32(sum32)
     }
 }
 
@@ -2303,22 +2848,35 @@ pub unsafe fn VP8EncDspInitSSE2() {
         VP8TDisto4x4 = Some(disto4x4_sse2);
         VP8TDisto16x16 = Some(disto16x16_sse2);
         VP8Mean16x4 = Some(mean16x4_sse2);
-
-        #[cfg(target_arch = "x86_64")]
-        if let Some(get_cpu_info) = get_vp8_cpu_info() {
-            if get_cpu_info(CPUFeature::Avx2) != 0 && std::arch::is_x86_feature_detected!("avx2") {
-                VP8CollectHistogram = Some(collect_histogram_avx2);
-                VP8EncQuantizeBlock = Some(quantize_block_avx2);
-                VP8EncQuantize2Blocks = Some(quantize_2blocks_avx2);
-                VP8ITransform = Some(itransform_avx2);
-                VP8FTransform = Some(ftransform_avx2);
-                VP8FTransform2 = Some(ftransform2_avx2);
-                VP8SSE4x4 = Some(sse4x4_avx2);
-                VP8TDisto4x4 = Some(disto4x4_avx2);
-            }
-        }
     }
 }
 
 #[cfg(not(target_feature = "sse2"))]
 pub unsafe fn VP8EncDspInitSSE2() {}
+
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn VP8EncDspInitAVX2() {
+    unsafe {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            if std::arch::is_x86_feature_detected!("popcnt")
+                && std::arch::is_x86_feature_detected!("bmi1")
+                && std::arch::is_x86_feature_detected!("bmi2")
+                && std::arch::is_x86_feature_detected!("lzcnt")
+            {
+                VP8CollectHistogram = Some(collect_histogram_avx2_bmi2);
+            } else {
+                VP8CollectHistogram = Some(collect_histogram_avx2);
+            }
+            VP8EncQuantizeBlock = Some(quantize_block_avx2);
+            VP8EncQuantize2Blocks = Some(quantize_2blocks_avx2);
+            VP8ITransform = Some(itransform_avx2);
+            VP8FTransform = Some(ftransform_avx2);
+            VP8FTransform2 = Some(ftransform2_avx2);
+            VP8SSE4x4 = Some(sse4x4_avx2);
+            VP8TDisto4x4 = Some(disto4x4_avx2);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn VP8EncDspInitAVX2() {}

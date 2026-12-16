@@ -12,7 +12,7 @@
 #[cfg(target_arch = "x86_64")]
 use crate::dsp::{
     kSLog2Table, VP8LBitEntropy, VP8LGetCombinedEntropyUnrefined, VP8LGetEntropyUnrefined,
-    VP8LStreaks,
+    VP8LStreaks, LOG2_TABLE, LOG_2_PRECISION_BITS, LOG_2_RECIPROCAL_FIXED,
 };
 use crate::dsp::{
     vp8l_fast_s_log2, VP8LAddVector, VP8LAddVectorEq, VP8LBundleColorMap, VP8LBundleColorMap_SSE,
@@ -123,6 +123,29 @@ unsafe fn transform_color_avx2(
 
 //------------------------------------------------------------------------------
 const _SPAN: usize = 16;
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn merge_histo_256_avx2(dst: *mut u32, src: *const u32) {
+    unsafe {
+        let mut i = 0usize;
+        while i < 256 {
+            let a0 = _mm256_loadu_si256(dst.add(i) as *const __m256i);
+            let b0 = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            let a1 = _mm256_loadu_si256(dst.add(i + 8) as *const __m256i);
+            let b1 = _mm256_loadu_si256(src.add(i + 8) as *const __m256i);
+            let a2 = _mm256_loadu_si256(dst.add(i + 16) as *const __m256i);
+            let b2 = _mm256_loadu_si256(src.add(i + 16) as *const __m256i);
+            let a3 = _mm256_loadu_si256(dst.add(i + 24) as *const __m256i);
+            let b3 = _mm256_loadu_si256(src.add(i + 24) as *const __m256i);
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_add_epi32(a0, b0));
+            _mm256_storeu_si256(dst.add(i + 8) as *mut __m256i, _mm256_add_epi32(a1, b1));
+            _mm256_storeu_si256(dst.add(i + 16) as *mut __m256i, _mm256_add_epi32(a2, b2));
+            _mm256_storeu_si256(dst.add(i + 24) as *mut __m256i, _mm256_add_epi32(a3, b3));
+            i += 32;
+        }
+    }
+}
+
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 unsafe fn collect_color_blue_transforms_avx2(
@@ -140,6 +163,81 @@ unsafe fn collect_color_blue_transforms_avx2(
             -1, 1, -1, 2, -1, 5, -1, 6, -1, 9, -1, 10, -1, 13, -1, 14, -1, 17, -1, 18, -1, 21, -1,
             22, -1, 25, -1, 26, -1, 29, -1, 30,
         );
+        #[cfg(target_arch = "x86_64")]
+        if tile_width >= 8 {
+            let pack_lo = _mm256_setr_epi8(
+                0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 4, 8, 12, -1, -1,
+                -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            );
+            let pack_hi = _mm256_setr_epi8(
+                -1, -1, -1, -1, 0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 4,
+                8, 12, -1, -1, -1, -1, -1, -1, -1, -1,
+            );
+            let use_2bank = (tile_width as usize * tile_height as usize) >= 256;
+            let mut h1 = [0u32; 256];
+            let h1_ptr = if use_2bank { h1.as_mut_ptr() } else { histo };
+            for y in 0..tile_height {
+                let src = argb.offset(y as isize * stride as isize);
+                let mut x = 0;
+                while x + 16 <= tile_width {
+                    let a0 = _mm256_loadu_si256(src.add(x as usize) as *const __m256i);
+                    let a1 = _mm256_loadu_si256(src.add(x as usize + 8) as *const __m256i);
+                    let b0 = _mm256_shuffle_epi8(a0, perm);
+                    let b1 = _mm256_shuffle_epi8(a1, perm);
+                    let c0 = _mm256_mulhi_epi16(b0, mult);
+                    let c1 = _mm256_mulhi_epi16(b1, mult);
+                    let d0 = _mm256_sub_epi16(a0, c0);
+                    let d1 = _mm256_sub_epi16(a1, c1);
+                    let e0 = _mm256_add_epi16(_mm256_srli_epi32(d0, 16), d0);
+                    let e1 = _mm256_add_epi16(_mm256_srli_epi32(d1, 16), d1);
+                    let p01 = _mm256_or_si256(
+                        _mm256_shuffle_epi8(e0, pack_lo),
+                        _mm256_shuffle_epi8(e1, pack_hi),
+                    );
+                    let w0 = _mm_cvtsi128_si64(_mm256_castsi256_si128(p01)) as u64;
+                    let w1 = _mm_cvtsi128_si64(_mm256_extracti128_si256(p01, 1)) as u64;
+                    *histo.add((w0 & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w0 >> 8) & 0xff) as usize) += 1;
+                    *histo.add(((w0 >> 16) & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w0 >> 24) & 0xff) as usize) += 1;
+                    *histo.add(((w0 >> 32) & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w0 >> 40) & 0xff) as usize) += 1;
+                    *histo.add(((w0 >> 48) & 0xff) as usize) += 1;
+                    *h1_ptr.add((w0 >> 56) as usize) += 1;
+                    *histo.add((w1 & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w1 >> 8) & 0xff) as usize) += 1;
+                    *histo.add(((w1 >> 16) & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w1 >> 24) & 0xff) as usize) += 1;
+                    *histo.add(((w1 >> 32) & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w1 >> 40) & 0xff) as usize) += 1;
+                    *histo.add(((w1 >> 48) & 0xff) as usize) += 1;
+                    *h1_ptr.add((w1 >> 56) as usize) += 1;
+                    x += 16;
+                }
+                if x + 8 <= tile_width {
+                    let a0 = _mm256_loadu_si256(src.add(x as usize) as *const __m256i);
+                    let b0 = _mm256_shuffle_epi8(a0, perm);
+                    let c0 = _mm256_mulhi_epi16(b0, mult);
+                    let d0 = _mm256_sub_epi16(a0, c0);
+                    let e0 = _mm256_add_epi16(_mm256_srli_epi32(d0, 16), d0);
+                    let p0 = _mm256_shuffle_epi8(e0, pack_lo);
+                    let w0 = _mm_cvtsi128_si32(_mm256_castsi256_si128(p0)) as u32;
+                    let w1 = _mm_cvtsi128_si32(_mm256_extracti128_si256(p0, 1)) as u32;
+                    *histo.add((w0 & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w0 >> 8) & 0xff) as usize) += 1;
+                    *histo.add(((w0 >> 16) & 0xff) as usize) += 1;
+                    *h1_ptr.add((w0 >> 24) as usize) += 1;
+                    *histo.add((w1 & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w1 >> 8) & 0xff) as usize) += 1;
+                    *histo.add(((w1 >> 16) & 0xff) as usize) += 1;
+                    *h1_ptr.add((w1 >> 24) as usize) += 1;
+                }
+            }
+            if use_2bank {
+                merge_histo_256_avx2(histo, h1.as_ptr());
+            }
+        }
+        #[cfg(target_arch = "x86")]
         if tile_width >= 8 {
             for y in 0..tile_height {
                 let mut values = [0u8; 32];
@@ -197,6 +295,78 @@ unsafe fn collect_color_red_transforms_avx2(
     unsafe {
         let mult = mk_cst_16(0, cst_5b(green_to_red as u8));
         let mask_g = _mm256_set1_epi32(0x0000ff00);
+        #[cfg(target_arch = "x86_64")]
+        if tile_width >= 8 {
+            let pack_lo = _mm256_setr_epi8(
+                2, 6, 10, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 6, 10, 14, -1, -1,
+                -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            );
+            let pack_hi = _mm256_setr_epi8(
+                -1, -1, -1, -1, 2, 6, 10, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 6,
+                10, 14, -1, -1, -1, -1, -1, -1, -1, -1,
+            );
+            let use_2bank = (tile_width as usize * tile_height as usize) >= 256;
+            let mut h1 = [0u32; 256];
+            let h1_ptr = if use_2bank { h1.as_mut_ptr() } else { histo };
+            for y in 0..tile_height {
+                let src = argb.offset(y as isize * stride as isize);
+                let mut x = 0;
+                while x + 16 <= tile_width {
+                    let a0 = _mm256_loadu_si256(src.add(x as usize) as *const __m256i);
+                    let a1 = _mm256_loadu_si256(src.add(x as usize + 8) as *const __m256i);
+                    let b0 = _mm256_and_si256(a0, mask_g);
+                    let b1 = _mm256_and_si256(a1, mask_g);
+                    let c0 = _mm256_madd_epi16(b0, mult);
+                    let c1 = _mm256_madd_epi16(b1, mult);
+                    let d0 = _mm256_sub_epi16(a0, c0);
+                    let d1 = _mm256_sub_epi16(a1, c1);
+                    let p01 = _mm256_or_si256(
+                        _mm256_shuffle_epi8(d0, pack_lo),
+                        _mm256_shuffle_epi8(d1, pack_hi),
+                    );
+                    let w0 = _mm_cvtsi128_si64(_mm256_castsi256_si128(p01)) as u64;
+                    let w1 = _mm_cvtsi128_si64(_mm256_extracti128_si256(p01, 1)) as u64;
+                    *histo.add((w0 & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w0 >> 8) & 0xff) as usize) += 1;
+                    *histo.add(((w0 >> 16) & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w0 >> 24) & 0xff) as usize) += 1;
+                    *histo.add(((w0 >> 32) & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w0 >> 40) & 0xff) as usize) += 1;
+                    *histo.add(((w0 >> 48) & 0xff) as usize) += 1;
+                    *h1_ptr.add((w0 >> 56) as usize) += 1;
+                    *histo.add((w1 & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w1 >> 8) & 0xff) as usize) += 1;
+                    *histo.add(((w1 >> 16) & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w1 >> 24) & 0xff) as usize) += 1;
+                    *histo.add(((w1 >> 32) & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w1 >> 40) & 0xff) as usize) += 1;
+                    *histo.add(((w1 >> 48) & 0xff) as usize) += 1;
+                    *h1_ptr.add((w1 >> 56) as usize) += 1;
+                    x += 16;
+                }
+                if x + 8 <= tile_width {
+                    let a0 = _mm256_loadu_si256(src.add(x as usize) as *const __m256i);
+                    let b0 = _mm256_and_si256(a0, mask_g);
+                    let c0 = _mm256_madd_epi16(b0, mult);
+                    let d0 = _mm256_sub_epi16(a0, c0);
+                    let p0 = _mm256_shuffle_epi8(d0, pack_lo);
+                    let w0 = _mm_cvtsi128_si32(_mm256_castsi256_si128(p0)) as u32;
+                    let w1 = _mm_cvtsi128_si32(_mm256_extracti128_si256(p0, 1)) as u32;
+                    *histo.add((w0 & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w0 >> 8) & 0xff) as usize) += 1;
+                    *histo.add(((w0 >> 16) & 0xff) as usize) += 1;
+                    *h1_ptr.add((w0 >> 24) as usize) += 1;
+                    *histo.add((w1 & 0xff) as usize) += 1;
+                    *h1_ptr.add(((w1 >> 8) & 0xff) as usize) += 1;
+                    *histo.add(((w1 >> 16) & 0xff) as usize) += 1;
+                    *h1_ptr.add((w1 >> 24) as usize) += 1;
+                }
+            }
+            if use_2bank {
+                merge_histo_256_avx2(histo, h1.as_ptr());
+            }
+        }
+        #[cfg(target_arch = "x86")]
         if tile_width >= 8 {
             for y in 0..tile_height {
                 let mut values = [0u8; 32];
@@ -371,8 +541,8 @@ unsafe fn add_vector_eq_avx2(
     any(target_arch = "x86", target_arch = "x86_64"),
     not(feature = "webp_have_slow_clz_ctz")
 ))]
-#[target_feature(enable = "avx2")]
-unsafe fn combined_shannon_entropy_avx2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
+#[inline(always)]
+unsafe fn combined_shannon_entropy_avx2_impl(x: &[u32; 256], y: &[u32; 256]) -> u64 {
     unsafe {
         let mut acc_x: u64 = 0;
         let mut acc_xy: u64 = 0;
@@ -413,7 +583,7 @@ unsafe fn combined_shannon_entropy_avx2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
             let mut my = _mm256_movemask_epi8(_mm256_cmpgt_epi8(p5, zero)) as u32;
 
             while my != 0 {
-                let j = BitsCtz(my) as usize;
+                let j = my.trailing_zeros() as usize;
                 let idx = i + j;
                 let x_val = *xp.add(idx);
                 let y_val = *yp.add(idx);
@@ -445,6 +615,21 @@ unsafe fn combined_shannon_entropy_avx2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
     }
 }
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(feature = "webp_have_slow_clz_ctz")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn combined_shannon_entropy_avx2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
+    unsafe { combined_shannon_entropy_avx2_impl(x, y) }
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "webp_have_slow_clz_ctz")))]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+unsafe fn combined_shannon_entropy_avx2_bmi2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
+    unsafe { combined_shannon_entropy_avx2_impl(x, y) }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn push_streak_avx2(
@@ -472,8 +657,134 @@ fn push_streak_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn get_entropy_unrefined_avx2_core<const COMBINED: bool>(
+#[inline(always)]
+unsafe fn slog2_vec8_ge256_avx2(vz: __m256i, ge256_mask_vec: __m256i) -> __m256i {
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let v_masked = _mm256_and_si256(vz, ge256_mask_vec);
+        let f = _mm256_cvtepi32_ps(v_masked);
+        let exp = _mm256_srli_epi32(_mm256_castps_si256(f), 23);
+        let log_cnt = _mm256_max_epi32(_mm256_sub_epi32(exp, _mm256_set1_epi32(134)), zero);
+        let idx = _mm256_srlv_epi32(v_masked, log_cnt);
+        let tbl = _mm256_i32gather_epi32::<4>(LOG2_TABLE.as_ptr() as *const i32, idx);
+        let log2_full = _mm256_add_epi32(tbl, _mm256_slli_epi32(log_cnt, LOG_2_PRECISION_BITS as i32));
+        let ones = _mm256_set1_epi32(1);
+        let rem_mask = _mm256_sub_epi32(_mm256_sllv_epi32(ones, log_cnt), ones);
+        let rem = _mm256_and_si256(v_masked, rem_mask);
+        let rec = _mm256_set1_epi32(LOG_2_RECIPROCAL_FIXED as i32);
+
+        let p_even = _mm256_add_epi64(
+            _mm256_mul_epu32(v_masked, log2_full),
+            _mm256_mul_epu32(rem, rec),
+        );
+        let v_odd = _mm256_srli_epi64(v_masked, 32);
+        let l_odd = _mm256_srli_epi64(log2_full, 32);
+        let r_odd = _mm256_srli_epi64(rem, 32);
+        let p_odd = _mm256_add_epi64(
+            _mm256_mul_epu32(v_odd, l_odd),
+            _mm256_mul_epu32(r_odd, rec),
+        );
+        _mm256_add_epi64(p_even, p_odd)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn slog2_chunk8_avx2<const COMBINED: bool>(
+    vz: __m256i,
+    nz8: u32,
+    xp: *const u32,
+    yp: *const u32,
+    base: usize,
+    v255: __m256i,
+    mask_ge_65536: __m256i,
+    slog2_ptr: *const u64,
+    v_ent: &mut __m256i,
+    e0: &mut u64,
+    e1: &mut u64,
+) {
+    unsafe {
+        if nz8 == 0 {
+            return;
+        }
+        let ge256_vec = _mm256_cmpgt_epi32(vz, v255);
+        let ge256_m = _mm256_movemask_ps(_mm256_castsi256_ps(ge256_vec)) as u32;
+        if ge256_m == 0 {
+            if nz8.count_ones() <= 4 {
+                let mut m = nz8;
+                while m != 0 {
+                    let idx = base + m.trailing_zeros() as usize;
+                    let v = if COMBINED {
+                        (*xp.add(idx)).wrapping_add(*yp.add(idx))
+                    } else {
+                        *xp.add(idx)
+                    };
+                    *e0 = (*e0).wrapping_add(*slog2_ptr.add(v as usize));
+                    m &= m - 1;
+                }
+            } else {
+                let lo = _mm256_castsi256_si128(vz);
+                let hi = _mm256_extracti128_si256(vz, 1);
+                let p01 = _mm_cvtsi128_si64(lo) as u64;
+                let p23 = _mm_extract_epi64(lo, 1) as u64;
+                let p45 = _mm_cvtsi128_si64(hi) as u64;
+                let p67 = _mm_extract_epi64(hi, 1) as u64;
+                *e0 = (*e0)
+                    .wrapping_add(*slog2_ptr.add((p01 & 0xff) as usize))
+                    .wrapping_add(*slog2_ptr.add(((p01 >> 32) & 0xff) as usize))
+                    .wrapping_add(*slog2_ptr.add((p23 & 0xff) as usize))
+                    .wrapping_add(*slog2_ptr.add(((p23 >> 32) & 0xff) as usize));
+                *e1 = (*e1)
+                    .wrapping_add(*slog2_ptr.add((p45 & 0xff) as usize))
+                    .wrapping_add(*slog2_ptr.add(((p45 >> 32) & 0xff) as usize))
+                    .wrapping_add(*slog2_ptr.add((p67 & 0xff) as usize))
+                    .wrapping_add(*slog2_ptr.add(((p67 >> 32) & 0xff) as usize));
+            }
+            return;
+        }
+        if ge256_m.count_ones() >= 3 && _mm256_testz_si256(vz, mask_ge_65536) != 0 {
+            *v_ent = _mm256_add_epi64(*v_ent, slog2_vec8_ge256_avx2(vz, ge256_vec));
+            let mut small_m = nz8 & !ge256_m;
+            while small_m != 0 {
+                let idx = base + small_m.trailing_zeros() as usize;
+                let v = if COMBINED {
+                    (*xp.add(idx)).wrapping_add(*yp.add(idx))
+                } else {
+                    *xp.add(idx)
+                };
+                *e0 = (*e0).wrapping_add(*slog2_ptr.add(v as usize));
+                small_m &= small_m - 1;
+            }
+        } else {
+            let mut small_m = nz8 & !ge256_m;
+            while small_m != 0 {
+                let idx = base + small_m.trailing_zeros() as usize;
+                let v = if COMBINED {
+                    (*xp.add(idx)).wrapping_add(*yp.add(idx))
+                } else {
+                    *xp.add(idx)
+                };
+                *e0 = (*e0).wrapping_add(*slog2_ptr.add(v as usize));
+                small_m &= small_m - 1;
+            }
+            let mut big_m = ge256_m;
+            while big_m != 0 {
+                let idx = base + big_m.trailing_zeros() as usize;
+                let v = if COMBINED {
+                    (*xp.add(idx)).wrapping_add(*yp.add(idx))
+                } else {
+                    *xp.add(idx)
+                };
+                *e1 = (*e1).wrapping_add(vp8l_fast_s_log2(v));
+                big_m &= big_m - 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn get_entropy_unrefined_avx2_core<const COMBINED: bool>(
     x: &[u32],
     y: &[u32],
     bit_entropy: &mut VP8LBitEntropy,
@@ -492,6 +803,7 @@ fn get_entropy_unrefined_avx2_core<const COMBINED: bool>(
 
     let xp = x.as_ptr();
     let yp = y.as_ptr();
+    let slog2_ptr = kSLog2Table.as_ptr();
     let mut counts0: c_int = 0;
     let mut counts1: c_int = 0;
     let mut streaks0_short: c_int = 0;
@@ -517,9 +829,195 @@ fn get_entropy_unrefined_avx2_core<const COMBINED: bool>(
         unsafe {
             let zero = _mm256_setzero_si256();
             let mask_ge_256 = _mm256_set1_epi32(!0xffi32);
+            let mask_ge_65536 = _mm256_set1_epi32(!0xffffi32);
+            let v255 = _mm256_set1_epi32(255);
             let mut vsum = zero;
             let mut vmax = zero;
+            let mut v_ent = zero;
             let mut prev_vec = _mm256_set1_epi32(first as i32);
+
+            while i + 32 <= len {
+                let vz0 = {
+                    let vx = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                    if COMBINED {
+                        _mm256_add_epi32(vx, _mm256_loadu_si256(yp.add(i) as *const __m256i))
+                    } else {
+                        vx
+                    }
+                };
+                let vz1 = {
+                    let vx = _mm256_loadu_si256(xp.add(i + 8) as *const __m256i);
+                    if COMBINED {
+                        _mm256_add_epi32(vx, _mm256_loadu_si256(yp.add(i + 8) as *const __m256i))
+                    } else {
+                        vx
+                    }
+                };
+                let vz2 = {
+                    let vx = _mm256_loadu_si256(xp.add(i + 16) as *const __m256i);
+                    if COMBINED {
+                        _mm256_add_epi32(vx, _mm256_loadu_si256(yp.add(i + 16) as *const __m256i))
+                    } else {
+                        vx
+                    }
+                };
+                let vz3 = {
+                    let vx = _mm256_loadu_si256(xp.add(i + 24) as *const __m256i);
+                    if COMBINED {
+                        _mm256_add_epi32(vx, _mm256_loadu_si256(yp.add(i + 24) as *const __m256i))
+                    } else {
+                        vx
+                    }
+                };
+
+                let any01 = _mm256_or_si256(vz0, vz1);
+                let any23 = _mm256_or_si256(vz2, vz3);
+                let any = _mm256_or_si256(any01, any23);
+                if _mm256_testz_si256(any, any) != 0 {
+                    if prev_is_nonzero {
+                        push_streak_avx2(
+                            true,
+                            (i - i_prev) as c_int,
+                            &mut counts0,
+                            &mut counts1,
+                            &mut streaks0_short,
+                            &mut streaks0_long,
+                            &mut streaks1_short,
+                            &mut streaks1_long,
+                        );
+                        i_prev = i;
+                        prev_is_nonzero = false;
+                        prev_vec = zero;
+                    }
+                    i += 32;
+                    continue;
+                }
+
+                vsum = _mm256_add_epi32(
+                    vsum,
+                    _mm256_add_epi32(_mm256_add_epi32(vz0, vz1), _mm256_add_epi32(vz2, vz3)),
+                );
+                vmax = _mm256_max_epu32(
+                    vmax,
+                    _mm256_max_epu32(_mm256_max_epu32(vz0, vz1), _mm256_max_epu32(vz2, vz3)),
+                );
+
+                let nz0 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vz0, zero))) as u32) & 0xff;
+                let nz1 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vz1, zero))) as u32) & 0xff;
+                let nz2 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vz2, zero))) as u32) & 0xff;
+                let nz3 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vz3, zero))) as u32) & 0xff;
+                let nz32 = nz0 | (nz1 << 8) | (nz2 << 16) | (nz3 << 24);
+                nonzeros += nz32.count_ones() as c_int;
+
+                let s0 = _mm256_alignr_epi8(vz0, _mm256_permute2x128_si256(prev_vec, vz0, 0x21), 12);
+                let s1 = _mm256_alignr_epi8(vz1, _mm256_permute2x128_si256(vz0, vz1, 0x21), 12);
+                let s2 = _mm256_alignr_epi8(vz2, _mm256_permute2x128_si256(vz1, vz2, 0x21), 12);
+                let s3 = _mm256_alignr_epi8(vz3, _mm256_permute2x128_si256(vz2, vz3, 0x21), 12);
+
+                let d0 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vz0, s0))) as u32) & 0xff;
+                let d1 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vz1, s1))) as u32) & 0xff;
+                let d2 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vz2, s2))) as u32) & 0xff;
+                let d3 = (!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vz3, s3))) as u32) & 0xff;
+                let diff32 = d0 | (d1 << 8) | (d2 << 16) | (d3 << 24);
+
+                if diff32 != 0 {
+                    let nz_starts = diff32 & nz32;
+                    if nz_starts != 0 {
+                        nonzero_code = (i + (31 - nz_starts.leading_zeros()) as usize) as u32;
+                    }
+                    let k_first = diff32.trailing_zeros() as usize;
+                    push_streak_avx2(
+                        prev_is_nonzero,
+                        (i + k_first - i_prev) as c_int,
+                        &mut counts0,
+                        &mut counts1,
+                        &mut streaks0_short,
+                        &mut streaks0_long,
+                        &mut streaks1_short,
+                        &mut streaks1_long,
+                    );
+                    let k_last = 31 - diff32.leading_zeros() as usize;
+                    let d_int = diff32 ^ (1u32 << k_last);
+                    if d_int != 0 {
+                        let sh1 = diff32 >> 1;
+                        let sh2 = diff32 >> 2;
+                        let sh3 = diff32 >> 3;
+                        let n1 = !sh1;
+                        let m1 = d_int & sh1;
+                        let m2 = d_int & n1 & sh2;
+                        let m3 = d_int & n1 & !sh2 & sh3;
+                        let mut m_long = d_int & n1 & !sh2 & !sh3;
+
+                        streaks1_short += ((m1 & nz32).count_ones()
+                            + 2 * (m2 & nz32).count_ones()
+                            + 3 * (m3 & nz32).count_ones()) as c_int;
+                        let z32 = !nz32;
+                        streaks0_short += ((m1 & z32).count_ones()
+                            + 2 * (m2 & z32).count_ones()
+                            + 3 * (m3 & z32).count_ones()) as c_int;
+
+                        while m_long != 0 {
+                            let k = m_long.trailing_zeros();
+                            let streak = ((diff32 >> (k + 1)).trailing_zeros() + 1) as c_int;
+                            if ((nz32 >> k) & 1) != 0 {
+                                counts1 += 1;
+                                streaks1_long += streak;
+                            } else {
+                                counts0 += 1;
+                                streaks0_long += streak;
+                            }
+                            m_long &= m_long - 1;
+                        }
+                    }
+                    i_prev = i + k_last;
+                    prev_is_nonzero = ((nz32 >> k_last) & 1) != 0;
+                }
+
+                if _mm256_testz_si256(any, mask_ge_256) != 0 {
+                    if nz32.count_ones() <= 14 {
+                        let mut m = nz32;
+                        while m != 0 {
+                            let idx = i + m.trailing_zeros() as usize;
+                            let v = if COMBINED {
+                                (*xp.add(idx)).wrapping_add(*yp.add(idx))
+                            } else {
+                                *xp.add(idx)
+                            };
+                            e0 = e0.wrapping_add(*slog2_ptr.add(v as usize));
+                            m &= m - 1;
+                        }
+                    } else {
+                        for vz in [vz0, vz1, vz2, vz3] {
+                            let lo = _mm256_castsi256_si128(vz);
+                            let hi = _mm256_extracti128_si256(vz, 1);
+                            let p01 = _mm_cvtsi128_si64(lo) as u64;
+                            let p23 = _mm_extract_epi64(lo, 1) as u64;
+                            let p45 = _mm_cvtsi128_si64(hi) as u64;
+                            let p67 = _mm_extract_epi64(hi, 1) as u64;
+                            e0 = e0
+                                .wrapping_add(*slog2_ptr.add((p01 & 0xff) as usize))
+                                .wrapping_add(*slog2_ptr.add(((p01 >> 32) & 0xff) as usize));
+                            e1 = e1
+                                .wrapping_add(*slog2_ptr.add((p23 & 0xff) as usize))
+                                .wrapping_add(*slog2_ptr.add(((p23 >> 32) & 0xff) as usize));
+                            e2 = e2
+                                .wrapping_add(*slog2_ptr.add((p45 & 0xff) as usize))
+                                .wrapping_add(*slog2_ptr.add(((p45 >> 32) & 0xff) as usize));
+                            e3 = e3
+                                .wrapping_add(*slog2_ptr.add((p67 & 0xff) as usize))
+                                .wrapping_add(*slog2_ptr.add(((p67 >> 32) & 0xff) as usize));
+                        }
+                    }
+                } else {
+                    slog2_chunk8_avx2::<COMBINED>(vz0, nz0, xp, yp, i, v255, mask_ge_65536, slog2_ptr, &mut v_ent, &mut e0, &mut e1);
+                    slog2_chunk8_avx2::<COMBINED>(vz1, nz1, xp, yp, i + 8, v255, mask_ge_65536, slog2_ptr, &mut v_ent, &mut e2, &mut e3);
+                    slog2_chunk8_avx2::<COMBINED>(vz2, nz2, xp, yp, i + 16, v255, mask_ge_65536, slog2_ptr, &mut v_ent, &mut e0, &mut e1);
+                    slog2_chunk8_avx2::<COMBINED>(vz3, nz3, xp, yp, i + 24, v255, mask_ge_65536, slog2_ptr, &mut v_ent, &mut e2, &mut e3);
+                }
+
+                prev_vec = vz3;
+                i += 32;
+            }
 
             while i + 8 <= len {
                 let vx = _mm256_loadu_si256(xp.add(i) as *const __m256i);
@@ -564,10 +1062,15 @@ fn get_entropy_unrefined_avx2_core<const COMBINED: bool>(
                 let eq_mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32;
                 let diff_mask = (!eq_mask) & 0xff;
 
-                if diff_mask == 0xff && nz_mask == 0xff {
+                if diff_mask != 0 {
+                    let nz_starts = diff_mask & nz_mask;
+                    if nz_starts != 0 {
+                        nonzero_code = (i + (31 - nz_starts.leading_zeros()) as usize) as u32;
+                    }
+                    let k_first = diff_mask.trailing_zeros() as usize;
                     push_streak_avx2(
                         prev_is_nonzero,
-                        (i - i_prev) as c_int,
+                        (i + k_first - i_prev) as c_int,
                         &mut counts0,
                         &mut counts1,
                         &mut streaks0_short,
@@ -575,65 +1078,56 @@ fn get_entropy_unrefined_avx2_core<const COMBINED: bool>(
                         &mut streaks1_short,
                         &mut streaks1_long,
                     );
-                    streaks1_short += 7;
-                    i_prev = i + 7;
-                    prev_is_nonzero = true;
-                    nonzero_code = (i + 7) as u32;
-                } else if diff_mask != 0 {
-                    let nz_starts = diff_mask & nz_mask;
-                    if nz_starts != 0 {
-                        nonzero_code = (i + (31 - nz_starts.leading_zeros()) as usize) as u32;
+                    let k_last = 31 - diff_mask.leading_zeros() as usize;
+                    let d_int = diff_mask ^ (1u32 << k_last);
+                    if d_int != 0 {
+                        let sh1 = diff_mask >> 1;
+                        let sh2 = diff_mask >> 2;
+                        let sh3 = diff_mask >> 3;
+                        let n1 = !sh1;
+                        let m1 = d_int & sh1;
+                        let m2 = d_int & n1 & sh2;
+                        let m3 = d_int & n1 & !sh2 & sh3;
+                        let mut m_long = d_int & n1 & !sh2 & !sh3;
+
+                        streaks1_short += ((m1 & nz_mask).count_ones()
+                            + 2 * (m2 & nz_mask).count_ones()
+                            + 3 * (m3 & nz_mask).count_ones()) as c_int;
+                        let z8 = !nz_mask;
+                        streaks0_short += ((m1 & z8).count_ones()
+                            + 2 * (m2 & z8).count_ones()
+                            + 3 * (m3 & z8).count_ones()) as c_int;
+
+                        while m_long != 0 {
+                            let k = m_long.trailing_zeros();
+                            let streak = ((diff_mask >> (k + 1)).trailing_zeros() + 1) as c_int;
+                            if ((nz_mask >> k) & 1) != 0 {
+                                counts1 += 1;
+                                streaks1_long += streak;
+                            } else {
+                                counts0 += 1;
+                                streaks0_long += streak;
+                            }
+                            m_long &= m_long - 1;
+                        }
                     }
-                    let mut dm = diff_mask;
-                    while dm != 0 {
-                        let k = dm.trailing_zeros() as usize;
-                        let pos = i + k;
-                        push_streak_avx2(
-                            prev_is_nonzero,
-                            (pos - i_prev) as c_int,
-                            &mut counts0,
-                            &mut counts1,
-                            &mut streaks0_short,
-                            &mut streaks0_long,
-                            &mut streaks1_short,
-                            &mut streaks1_long,
-                        );
-                        i_prev = pos;
-                        prev_is_nonzero = ((nz_mask >> k) & 1) != 0;
-                        dm &= dm - 1;
-                    }
+                    i_prev = i + k_last;
+                    prev_is_nonzero = ((nz_mask >> k_last) & 1) != 0;
                 }
 
-                let lo = _mm256_castsi256_si128(vz);
-                let hi = _mm256_extracti128_si256(vz, 1);
-                let p01 = _mm_cvtsi128_si64(lo) as u64;
-                let p23 = _mm_extract_epi64(lo, 1) as u64;
-                let p45 = _mm_cvtsi128_si64(hi) as u64;
-                let p67 = _mm_extract_epi64(hi, 1) as u64;
-
-                if _mm256_testz_si256(vz, mask_ge_256) != 0 {
-                    e0 = e0
-                        .wrapping_add(kSLog2Table[(p01 & 0xff) as usize])
-                        .wrapping_add(kSLog2Table[((p01 >> 32) & 0xff) as usize]);
-                    e1 = e1
-                        .wrapping_add(kSLog2Table[(p23 & 0xff) as usize])
-                        .wrapping_add(kSLog2Table[((p23 >> 32) & 0xff) as usize]);
-                    e2 = e2
-                        .wrapping_add(kSLog2Table[(p45 & 0xff) as usize])
-                        .wrapping_add(kSLog2Table[((p45 >> 32) & 0xff) as usize]);
-                    e3 = e3
-                        .wrapping_add(kSLog2Table[(p67 & 0xff) as usize])
-                        .wrapping_add(kSLog2Table[((p67 >> 32) & 0xff) as usize]);
-                } else {
-                    for pair in [p01, p23, p45, p67] {
-                        e0 = e0.wrapping_add(vp8l_fast_s_log2(pair as u32));
-                        e1 = e1.wrapping_add(vp8l_fast_s_log2((pair >> 32) as u32));
-                    }
-                }
+                slog2_chunk8_avx2::<COMBINED>(vz, nz_mask, xp, yp, i, v255, mask_ge_65536, slog2_ptr, &mut v_ent, &mut e0, &mut e1);
 
                 prev_vec = vz;
                 i += 8;
             }
+
+            let ent_128 = _mm_add_epi64(
+                _mm256_castsi256_si128(v_ent),
+                _mm256_extracti128_si256(v_ent, 1),
+            );
+            e0 = e0
+                .wrapping_add(_mm_cvtsi128_si64(ent_128) as u64)
+                .wrapping_add(_mm_extract_epi64(ent_128, 1) as u64);
 
             let sum_128 = _mm_add_epi32(
                 _mm256_castsi256_si128(vsum),
@@ -725,6 +1219,61 @@ fn get_entropy_unrefined_avx2_core<const COMBINED: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,bmi1,bmi2,lzcnt")]
+#[inline(never)]
+unsafe fn get_entropy_unrefined_avx2_bmi2_entry<const COMBINED: bool>(
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
+) {
+    // SAFETY: Caller verified AVX2+POPCNT+BMI1+BMI2+LZCNT support via runtime CPU detection.
+    unsafe {
+        get_entropy_unrefined_avx2_core::<COMBINED>(x, y, bit_entropy, stats);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn get_entropy_unrefined_avx2_bmi2(
+    x: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
+) {
+    // SAFETY: Only installed by VP8LEncDspInitAVX2 after AVX2+POPCNT+BMI1+BMI2+LZCNT detection.
+    unsafe {
+        get_entropy_unrefined_avx2_bmi2_entry::<false>(x, &[], bit_entropy, stats);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn get_combined_entropy_unrefined_avx2_bmi2(
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
+) {
+    // SAFETY: Only installed by VP8LEncDspInitAVX2 after AVX2+POPCNT+BMI1+BMI2+LZCNT detection.
+    unsafe {
+        get_entropy_unrefined_avx2_bmi2_entry::<true>(x, y, bit_entropy, stats);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn get_entropy_unrefined_avx2_entry<const COMBINED: bool>(
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
+) {
+    // SAFETY: Caller verified AVX2 support via runtime CPU detection.
+    unsafe {
+        get_entropy_unrefined_avx2_core::<COMBINED>(x, y, bit_entropy, stats);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn get_entropy_unrefined_avx2(
     x: &[u32],
     bit_entropy: &mut VP8LBitEntropy,
@@ -732,7 +1281,7 @@ fn get_entropy_unrefined_avx2(
 ) {
     // SAFETY: Only installed by VP8LEncDspInitAVX2 after CPUFeature::Avx2 detection.
     unsafe {
-        get_entropy_unrefined_avx2_core::<false>(x, &[], bit_entropy, stats);
+        get_entropy_unrefined_avx2_entry::<false>(x, &[], bit_entropy, stats);
     }
 }
 
@@ -745,7 +1294,7 @@ fn get_combined_entropy_unrefined_avx2(
 ) {
     // SAFETY: Only installed by VP8LEncDspInitAVX2 after CPUFeature::Avx2 detection.
     unsafe {
-        get_entropy_unrefined_avx2_core::<true>(x, y, bit_entropy, stats);
+        get_entropy_unrefined_avx2_entry::<true>(x, y, bit_entropy, stats);
     }
 }
 
@@ -1301,12 +1850,33 @@ pub unsafe fn VP8LEncDspInitAVX2() {
         VP8LAddVectorEq = Some(add_vector_eq_avx2);
         #[cfg(not(feature = "webp_have_slow_clz_ctz"))]
         {
-            VP8LCombinedShannonEntropy = Some(combined_shannon_entropy_avx2);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("bmi1")
+                && std::arch::is_x86_feature_detected!("bmi2")
+                && std::arch::is_x86_feature_detected!("lzcnt")
+            {
+                VP8LCombinedShannonEntropy = Some(combined_shannon_entropy_avx2_bmi2);
+            } else {
+                VP8LCombinedShannonEntropy = Some(combined_shannon_entropy_avx2);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                VP8LCombinedShannonEntropy = Some(combined_shannon_entropy_avx2);
+            }
         }
         #[cfg(target_arch = "x86_64")]
         {
-            VP8LGetEntropyUnrefined = Some(get_entropy_unrefined_avx2);
-            VP8LGetCombinedEntropyUnrefined = Some(get_combined_entropy_unrefined_avx2);
+            if std::arch::is_x86_feature_detected!("popcnt")
+                && std::arch::is_x86_feature_detected!("bmi1")
+                && std::arch::is_x86_feature_detected!("bmi2")
+                && std::arch::is_x86_feature_detected!("lzcnt")
+            {
+                VP8LGetEntropyUnrefined = Some(get_entropy_unrefined_avx2_bmi2);
+                VP8LGetCombinedEntropyUnrefined = Some(get_combined_entropy_unrefined_avx2_bmi2);
+            } else {
+                VP8LGetEntropyUnrefined = Some(get_entropy_unrefined_avx2);
+                VP8LGetCombinedEntropyUnrefined = Some(get_combined_entropy_unrefined_avx2);
+            }
         }
         VP8LVectorMismatch = Some(vector_mismatch_avx2);
         VP8LBundleColorMap = Some(bundle_color_map_avx2);

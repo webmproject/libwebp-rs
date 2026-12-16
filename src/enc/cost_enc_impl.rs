@@ -327,6 +327,45 @@ pub unsafe fn vp8_init_residual(
 //------------------------------------------------------------------------------
 // Mode costs
 
+/// Fast residual cost calculation when the caller already verified `coeffs` is non-zero
+/// and computed `last` via SIMD bitmask/LZCNT.
+#[inline(always)]
+pub(crate) unsafe fn residual_cost_block_known_last<const FIRST: usize>(
+    ctx0: usize,
+    coeffs: *const i16,
+    last: usize,
+    prob: *const ProbaArray,
+    costs: *const [*mut u16; NUM_CTX as usize],
+) -> c_int {
+    unsafe {
+        let p0 = *(*prob.add(FIRST)).get_unchecked(ctx0).get_unchecked(0);
+        let mut cost = if ctx0 == 0 { vp8_bit_cost(1, p0) } else { 0 };
+        let mut t = *(*costs.add(FIRST)).get_unchecked(ctx0);
+        let mut n = FIRST;
+        while n < last {
+            let v = (*coeffs.add(n)).unsigned_abs() as usize;
+            let clamped = v.min(MAX_VARIABLE_LEVEL);
+            let flevel = v.min(MAX_LEVEL);
+            cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int
+                + *t.add(clamped) as c_int;
+            let ctx = v.min(2);
+            n += 1;
+            t = *(*costs.add(n)).get_unchecked(ctx);
+        }
+        let v = (*coeffs.add(last)).unsigned_abs() as usize;
+        let clamped = v.min(MAX_VARIABLE_LEVEL);
+        let flevel = v.min(MAX_LEVEL);
+        cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int + *t.add(clamped) as c_int;
+        if last < 15 {
+            let b = usize::from(*VP8_ENC_BANDS.get_unchecked(last + 1));
+            let ctx = if v == 1 { 1 } else { 2 };
+            let last_p0 = *(*prob.add(b)).get_unchecked(ctx).get_unchecked(0);
+            cost += vp8_bit_cost(0, last_p0);
+        }
+        cost
+    }
+}
+
 /// Fused single-pass residual cost calculation: finds the last non-zero coefficient and
 /// accumulates the exact VP8 residual bit cost without VP8Residual setup, indirect dispatch,
 /// or stack-spill STLF stalls. Returns `(cost, is_nonzero)`.
@@ -401,7 +440,7 @@ unsafe fn residual_cost_block<const FIRST: usize>(
 }
 
 /// Rate calculation
-#[inline]
+#[inline(always)]
 pub unsafe fn vp8_get_cost_luma4(it: *mut VP8EncIterator, levels: *const i16) -> c_int {
     unsafe {
         let x = ((*it).i4 & 3) as usize;

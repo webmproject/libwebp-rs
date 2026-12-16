@@ -7,7 +7,7 @@
 //
 //! YUV->RGB conversion functions
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 use crate::dsp::{
     vp8_planar_to24b_sse41, vp8_rgb_to_y, vp8_yuv_to_bgr, vp8_yuv_to_rgb, vp8l_32b_to_planar_sse41,
     WebPConvertARGBToUV, WebPConvertARGBToUV_C, WebPConvertARGBToY, WebPConvertBGRToY,
@@ -18,7 +18,7 @@ use crate::utils::webp_mem_to_i32;
 use crate::webp::decode::WebpCspMode;
 use libc::{c_int, c_void};
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_add_epi16, _mm_add_epi32, _mm_adds_epu16, _mm_avg_epu8, _mm_cvtsi32_si128,
     _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16, _mm_mulhi_epu16, _mm_or_si128,
@@ -36,7 +36,8 @@ use std::arch::x86_64::{
 /// R = (19077 * y             + 26149 * v - 14234) >> 6
 /// G = (19077 * y -  6419 * u - 13320 * v +  8708) >> 6
 /// B = (19077 * y + 33050 * u             - 17685) >> 6
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_yuv444_to_rgb_sse41(
     y0: &__m128i,
     u0: &__m128i,
@@ -81,7 +82,8 @@ unsafe fn convert_yuv444_to_rgb_sse41(
 }
 
 /// Load the bytes into the *upper* part of 16b words. That's "<< 8", basically.
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn load_hi_16_sse41(src: *const u8) -> __m128i {
     unsafe {
         let zero = _mm_setzero_si128();
@@ -90,7 +92,8 @@ unsafe fn load_hi_16_sse41(src: *const u8) -> __m128i {
 }
 
 /// Load and replicate the U/V samples
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn load_uv_hi_8_sse41(src: *const u8) -> __m128i {
     unsafe {
         let zero = _mm_setzero_si128();
@@ -101,7 +104,8 @@ unsafe fn load_uv_hi_8_sse41(src: *const u8) -> __m128i {
 }
 
 /// Convert 32 samples of YUV444 to R/G/B
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn yuv444_to_rgb_sse41(
     y: *const u8, /* WEBP_RESTRICT */
     u: *const u8, /* WEBP_RESTRICT */
@@ -119,7 +123,8 @@ unsafe fn yuv444_to_rgb_sse41(
 }
 
 /// Convert 32 samples of YUV420 to R/G/B
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn yuv420_to_rgb_sse41(
     y: *const u8, /* WEBP_RESTRICT */
     u: *const u8, /* WEBP_RESTRICT */
@@ -139,7 +144,8 @@ unsafe fn yuv420_to_rgb_sse41(
 /// Pack the planar buffers
 /// rrrr... rrrr... gggg... gggg... bbbb... bbbb....
 /// triplet by triplet in the output buffer rgb as rgbrgbrgbrgb ...
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn planar_to_24b_sse41(
     in0: &mut __m128i,
     in1: &mut __m128i,
@@ -174,7 +180,8 @@ unsafe fn planar_to_24b_sse41(
 }
 
 /// Process 32 pixels and store the result (16b, 24b or 32b per pixel) in *dst.
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 pub unsafe fn VP8YuvToRgb32_SSE41(
     y: *const u8, /* WEBP_RESTRICT */
     u: *const u8, /* WEBP_RESTRICT */
@@ -213,7 +220,8 @@ pub unsafe fn VP8YuvToRgb32_SSE41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 pub unsafe fn VP8YuvToBgr32_SSE41(
     y: *const u8,
     u: *const u8,
@@ -255,7 +263,8 @@ pub unsafe fn VP8YuvToBgr32_SSE41(
 //-----------------------------------------------------------------------------
 // Arbitrary-length row conversion functions
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn yuv_to_rgb_row_sse41(
     mut y: *const u8, /* WEBP_RESTRICT */
     mut u: *const u8, /* WEBP_RESTRICT */
@@ -315,7 +324,8 @@ unsafe fn yuv_to_rgb_row_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn yuv_to_bgr_row_sse41(
     mut y: *const u8, /* WEBP_RESTRICT */
     mut u: *const u8, /* WEBP_RESTRICT */
@@ -378,7 +388,7 @@ unsafe fn yuv_to_bgr_row_sse41(
 //------------------------------------------------------------------------------
 // Entry point
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn WebPInitSamplersSSE41() {
     unsafe {
         WebPSamplers[WebpCspMode::MODE_RGB as usize] = Some(yuv_to_rgb_row_sse41);
@@ -390,21 +400,24 @@ pub unsafe fn WebPInitSamplersSSE41() {
 // RGB24/32 -> YUV converters
 
 /// Load eight 16b-words from *src.
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn load_16(src: *const u8) -> __m128i {
     unsafe { _mm_loadu_si128(src as *const __m128i) }
 }
 
 /// Store either 16b-words into *dst
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn store_16(v: __m128i, dst: *mut u8) {
     unsafe { _mm_storeu_si128(dst as *mut __m128i, v) }
 }
 
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn webp_sse41_shuff_helper(
     out: &mut [__m128i; 6],
     out_idx: usize,
@@ -437,8 +450,9 @@ unsafe fn webp_sse41_shuff_helper(
 /// Unpack the 8b input rgbrgbrgbrgb ... as contiguous registers:
 /// rrrr... rrrr... gggg... gggg... bbbb... bbbb....
 /// Similar to PlanarTo24bHelper(), but in reverse order.
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn rgb_packed_to_planar_sse41(
     rgb: *const u8, /* WEBP_RESTRICT */
     out: &mut [__m128i; 6],
@@ -477,8 +491,9 @@ unsafe fn rgb_packed_to_planar_sse41(
 
 /// Unpack the 8b input rgbargbargba... as contiguous registers:
 /// rrrr... rrrr... gggg... gggg... bbbb... bbbb....
-#[cfg(target_feature = "sse4.1")]
-#[inline(always)]
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse4.1")]
 unsafe fn rgba_packed_to_rgb_planar_sse41(
     rgba: *const u8, /* WEBP_RESTRICT */
     rgb: &mut [__m128i; 6],
@@ -505,8 +520,9 @@ unsafe fn rgba_packed_to_rgb_planar_sse41(
 
 /// Unpack the 8b input argbargbargb... as contiguous registers:
 /// 0r0r0r... 0r0r0r... 0g0g0g... 0g0g0g0... 0b0b0b... 0b0b0b....
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn argb_packed_to_rgb_planar16_sse41(
     argb: *const u32, /* WEBP_RESTRICT */
     rgb: &mut [__m128i; 6],
@@ -528,8 +544,9 @@ unsafe fn argb_packed_to_rgb_planar16_sse41(
 }
 
 /// This function computes (RG * MULT_RG + GB * MULT_GB + ROUNDER) >> DESCALE_FIX
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn transform<const DESCALE_FIX: c_int>(
     rg_lo: __m128i,
     rg_hi: __m128i,
@@ -555,14 +572,16 @@ unsafe fn transform<const DESCALE_FIX: c_int>(
     }
 }
 
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn mk_cst_16(a: i16, b: i16) -> __m128i {
     unsafe { _mm_set_epi16(b, a, b, a, b, a, b, a) }
 }
 
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_rgb_to_y_impl_sse41(r: &__m128i, g: &__m128i, b: &__m128i, y: &mut __m128i) {
     unsafe {
         let rg_y = mk_cst_16(16839, (33059 - 16384) as i16);
@@ -577,8 +596,9 @@ unsafe fn convert_rgb_to_y_impl_sse41(r: &__m128i, g: &__m128i, b: &__m128i, y: 
     }
 }
 
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_rgb_to_uv_sse41(
     r: &__m128i,
     g: &__m128i,
@@ -602,8 +622,9 @@ unsafe fn convert_rgb_to_uv_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
-#[inline(always)]
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_rgb_to_y_helper_sse41(
     rgb_plane: &[__m128i; 6],
     swap_rb: bool,
@@ -635,7 +656,8 @@ unsafe fn convert_rgb_to_y_helper_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_rgb_to_y_sse41(
     mut rgb: *const u8, /* WEBP_RESTRICT */
     y: *mut u8,         /* WEBP_RESTRICT */
@@ -674,7 +696,8 @@ unsafe fn convert_rgb_to_y_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_bgr_to_y_sse41(
     mut bgr: *const u8, /* WEBP_RESTRICT */
     y: *mut u8,         /* WEBP_RESTRICT */
@@ -713,7 +736,8 @@ unsafe fn convert_bgr_to_y_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_argb_to_y_sse41(
     argb: *const u32, /* WEBP_RESTRICT */
     y: *mut u8,       /* WEBP_RESTRICT */
@@ -748,7 +772,8 @@ unsafe fn convert_argb_to_y_sse41(
 
 /// Horizontal add (doubled) of two 16b values, result is 16b.
 /// in: A | B | C | D | ... -> out: 2*(A+B) | 2*(C+D) | ...
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn horizontal_add_pack_sse41(a: __m128i, b: __m128i, out: &mut __m128i) {
     unsafe {
         let k2 = _mm_set1_epi16(2);
@@ -758,7 +783,8 @@ unsafe fn horizontal_add_pack_sse41(a: __m128i, b: __m128i, out: &mut __m128i) {
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_argb_to_uv_sse41(
     argb: *const u32, /* WEBP_RESTRICT */
     mut u: *mut u8,   /* WEBP_RESTRICT */
@@ -811,8 +837,9 @@ unsafe fn convert_argb_to_uv_sse41(
 }
 
 /// Convert 16 packed ARGB 16b-values to r[], g[], b[]
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn rgba_32_packed_to_planar_16b_sse41(
     rgbx: *const u16, /* WEBP_RESTRICT */
     r: &mut __m128i,
@@ -847,7 +874,8 @@ unsafe fn rgba_32_packed_to_planar_16b_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_rgba32_to_uv_sse41(
     mut rgb: *const u16, /* WEBP_RESTRICT */
     mut u: *mut u8,      /* WEBP_RESTRICT */
@@ -885,7 +913,7 @@ unsafe fn convert_rgba32_to_uv_sse41(
 
 //------------------------------------------------------------------------------
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn WebPInitConvertARGBToYUVSSE41() {
     unsafe {
         WebPConvertARGBToY = Some(convert_argb_to_y_sse41);
@@ -898,8 +926,8 @@ pub unsafe fn WebPInitConvertARGBToYUVSSE41() {
     }
 }
 
-#[cfg(not(target_feature = "sse4.1"))]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn WebPInitSamplersSSE41() {}
 
-#[cfg(not(target_feature = "sse4.1"))]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn WebPInitConvertARGBToYUVSSE41() {}

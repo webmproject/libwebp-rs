@@ -70,8 +70,74 @@ impl AccumulatedHisto {
             .wrapping_sub(self.slog2_sum)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn add_histo_avx2_bmi2(&mut self, histo: &[u32; 256]) {
+        use std::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
+            _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permutevar8x32_epi32, _mm256_set_epi32,
+            _mm256_setzero_si256,
+        };
+        let zero = _mm256_setzero_si256();
+        let perm = _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
+        let hp = histo.as_ptr();
+        let yp = self.counts.as_mut_ptr();
+        let sp = self.slog2.as_mut_ptr();
+        let mut sum = self.sum;
+        let mut slog2_sum = self.slog2_sum;
+        for i in (0..256).step_by(32) {
+            // SAFETY: `i + 32 <= 256` and `hp` points to `[u32; 256]`.
+            let (z0, z1, z2, z3) = unsafe {
+                let h0 = _mm256_loadu_si256(hp.add(i) as *const __m256i);
+                let h1 = _mm256_loadu_si256(hp.add(i + 8) as *const __m256i);
+                let h2 = _mm256_loadu_si256(hp.add(i + 16) as *const __m256i);
+                let h3 = _mm256_loadu_si256(hp.add(i + 24) as *const __m256i);
+                (
+                    _mm256_cmpeq_epi32(h0, zero),
+                    _mm256_cmpeq_epi32(h1, zero),
+                    _mm256_cmpeq_epi32(h2, zero),
+                    _mm256_cmpeq_epi32(h3, zero),
+                )
+            };
+            let p = _mm256_permutevar8x32_epi32(
+                _mm256_packs_epi16(_mm256_packs_epi32(z0, z1), _mm256_packs_epi32(z2, z3)),
+                perm,
+            );
+            let mut mask = !(_mm256_movemask_epi8(p) as u32);
+            while mask != 0 {
+                let idx = i + mask.trailing_zeros() as usize;
+                // SAFETY: `idx < 256` so all three 256-element arrays are in bounds.
+                unsafe {
+                    let v = *hp.add(idx);
+                    let new_count = (*yp.add(idx)).wrapping_add(v);
+                    *yp.add(idx) = new_count;
+                    sum = sum.wrapping_add(v);
+                    let old_s = *sp.add(idx);
+                    let new_s = vp8l_fast_s_log2(new_count);
+                    *sp.add(idx) = new_s;
+                    slog2_sum = slog2_sum.wrapping_sub(old_s).wrapping_add(new_s);
+                }
+                mask &= mask - 1;
+            }
+        }
+        self.sum = sum;
+        self.slog2_sum = slog2_sum;
+    }
+
     #[inline(always)]
     fn add_histo(&mut self, histo: &[u32; 256]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: Runtime CPU feature detection above confirmed AVX2+BMI1+BMI2+LZCNT.
+            unsafe {
+                self.add_histo_avx2_bmi2(histo);
+            }
+            return;
+        }
         for ((hs, ys), sy) in histo
             .chunks_exact(8)
             .zip(self.counts.chunks_exact_mut(8))
@@ -95,8 +161,96 @@ impl AccumulatedHisto {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn combined_shannon_entropy_avx2_bmi2(&self, x: &[u32; 256], base_term: u64) -> u64 {
+        use std::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
+            _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permutevar8x32_epi32, _mm256_set_epi32,
+            _mm256_setzero_si256,
+        };
+        let zero = _mm256_setzero_si256();
+        let perm = _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
+        let xp = x.as_ptr();
+        let mut acc_x = 0u64;
+        if self.sum == 0 {
+            for i in (0..256).step_by(32) {
+                // SAFETY: `i + 32 <= 256` and `xp` points to `[u32; 256]`.
+                let (z0, z1, z2, z3) = unsafe {
+                    let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                    let x1 = _mm256_loadu_si256(xp.add(i + 8) as *const __m256i);
+                    let x2 = _mm256_loadu_si256(xp.add(i + 16) as *const __m256i);
+                    let x3 = _mm256_loadu_si256(xp.add(i + 24) as *const __m256i);
+                    (
+                        _mm256_cmpeq_epi32(x0, zero),
+                        _mm256_cmpeq_epi32(x1, zero),
+                        _mm256_cmpeq_epi32(x2, zero),
+                        _mm256_cmpeq_epi32(x3, zero),
+                    )
+                };
+                let p = _mm256_permutevar8x32_epi32(
+                    _mm256_packs_epi16(_mm256_packs_epi32(z0, z1), _mm256_packs_epi32(z2, z3)),
+                    perm,
+                );
+                let mut mask = !(_mm256_movemask_epi8(p) as u32);
+                while mask != 0 {
+                    let idx = i + mask.trailing_zeros() as usize;
+                    // SAFETY: `idx < 256` within `x`.
+                    let x_val = unsafe { *xp.add(idx) };
+                    acc_x = acc_x.wrapping_add(vp8l_fast_s_log2(x_val));
+                    mask &= mask - 1;
+                }
+            }
+            return base_term.wrapping_sub(acc_x.wrapping_add(acc_x));
+        }
+        let yp = self.counts.as_ptr();
+        let sp = self.slog2.as_ptr();
+        let mut acc_y_diff = 0u64;
+        for i in (0..256).step_by(32) {
+            // SAFETY: `i + 32 <= 256` and `xp` points to `[u32; 256]`.
+            let (z0, z1, z2, z3) = unsafe {
+                let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                let x1 = _mm256_loadu_si256(xp.add(i + 8) as *const __m256i);
+                let x2 = _mm256_loadu_si256(xp.add(i + 16) as *const __m256i);
+                let x3 = _mm256_loadu_si256(xp.add(i + 24) as *const __m256i);
+                (
+                    _mm256_cmpeq_epi32(x0, zero),
+                    _mm256_cmpeq_epi32(x1, zero),
+                    _mm256_cmpeq_epi32(x2, zero),
+                    _mm256_cmpeq_epi32(x3, zero),
+                )
+            };
+            let p = _mm256_permutevar8x32_epi32(
+                _mm256_packs_epi16(_mm256_packs_epi32(z0, z1), _mm256_packs_epi32(z2, z3)),
+                perm,
+            );
+            let mut mask = !(_mm256_movemask_epi8(p) as u32);
+            while mask != 0 {
+                let idx = i + mask.trailing_zeros() as usize;
+                // SAFETY: `idx < 256` so `xp`, `yp`, and `sp` are all in bounds.
+                unsafe {
+                    let x_val = *xp.add(idx);
+                    let xy = x_val.wrapping_add(*yp.add(idx));
+                    acc_x = acc_x.wrapping_add(vp8l_fast_s_log2(x_val));
+                    acc_y_diff = acc_y_diff.wrapping_add(vp8l_fast_s_log2(xy).wrapping_sub(*sp.add(idx)));
+                }
+                mask &= mask - 1;
+            }
+        }
+        base_term.wrapping_sub(acc_x.wrapping_add(acc_y_diff))
+    }
+
     #[inline(always)]
     fn combined_shannon_entropy(&self, x: &[u32; 256], base_term: u64) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: Runtime CPU feature detection above confirmed AVX2+BMI1+BMI2+LZCNT.
+            return unsafe { self.combined_shannon_entropy_avx2_bmi2(x, base_term) };
+        }
         let mut acc_x = 0u64;
         if self.sum == 0 {
             for xs in x.chunks_exact(8) {
@@ -1849,6 +2003,7 @@ unsafe fn get_best_color_transform_for_tile(
     accumulated_red_histo: &AccumulatedHisto,
     accumulated_blue_histo: &AccumulatedHisto,
     argb: *const u32,
+    tile_buf: &mut Vec<u32>,
 ) -> VP8LMultipliers {
     unsafe {
         let max_tile_size = 1 << bits;
@@ -1862,11 +2017,29 @@ unsafe fn get_best_color_transform_for_tile(
         let mut best_tx = VP8LMultipliers { green_to_red: 0, green_to_blue: 0, red_to_blue: 0 };
         multipliers_clear(&mut best_tx);
 
+        // Pack the tile into a flat contiguous L1-resident buffer once so all ~30-70
+        // cross-color histogram probes run a single linear SIMD loop with no row stride.
+        let n_pix = (tile_width * tile_height) as usize;
+        let (eval_ptr, eval_stride, eval_w, eval_h) = if tile_height > 1 && n_pix <= 65536 {
+            tile_buf.clear();
+            tile_buf.reserve(n_pix);
+            let dst = tile_buf.as_mut_ptr();
+            let w = tile_width as usize;
+            let s = xsize as usize;
+            for y in 0..tile_height as usize {
+                ptr::copy_nonoverlapping(tile_argb.add(y * s), dst.add(y * w), w);
+            }
+            tile_buf.set_len(n_pix);
+            (tile_buf.as_ptr(), n_pix as c_int, n_pix as c_int, 1)
+        } else {
+            (tile_argb, xsize, tile_width, tile_height)
+        };
+
         get_best_green_to_red(
-            tile_argb,
-            xsize,
-            tile_width,
-            tile_height,
+            eval_ptr,
+            eval_stride,
+            eval_w,
+            eval_h,
             prev_x,
             prev_y,
             quality,
@@ -1874,10 +2047,10 @@ unsafe fn get_best_color_transform_for_tile(
             &mut best_tx,
         );
         get_best_green_red_to_blue(
-            tile_argb,
-            xsize,
-            tile_width,
-            tile_height,
+            eval_ptr,
+            eval_stride,
+            eval_w,
+            eval_h,
             prev_x,
             prev_y,
             quality,
@@ -1935,6 +2108,7 @@ pub unsafe fn vp8l_color_space_transform(
         multipliers_clear(&mut *prev_x.as_mut_ptr());
         let mut prev_x = prev_x.assume_init();
         let mut prev_y = prev_y.assume_init();
+        let mut tile_buf = Vec::<u32>::new();
         for tile_y in 0..tile_ysize {
             for tile_x in 0..tile_xsize {
                 let tile_x_offset = tile_x * max_tile_size;
@@ -1960,6 +2134,7 @@ pub unsafe fn vp8l_color_space_transform(
                     &accumulated_red_histo,
                     &accumulated_blue_histo,
                     argb,
+                    &mut tile_buf,
                 );
                 *image.offset(offset as isize) = multipliers_to_color_code(&prev_x);
                 copy_tile_with_color_transform(

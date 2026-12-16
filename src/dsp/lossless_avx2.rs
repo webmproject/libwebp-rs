@@ -33,7 +33,8 @@ use std::arch::x86_64::{
     _mm256_set_epi8, _mm256_setr_epi32, _mm256_setr_epi8, _mm256_shuffle_epi32,
     _mm256_shuffle_epi8, _mm256_slli_si256, _mm256_storeu_si256, _mm256_sub_epi8,
     _mm256_subs_epu8, _mm256_unpackhi_epi32, _mm256_unpacklo_epi32, _mm256_xor_si256,
-    _mm_add_epi16, _mm_add_epi8, _mm_adds_epu8, _mm_avg_epu8, _mm_blendv_epi8, _mm_cmpgt_epi16,
+    _mm_add_epi16, _mm_add_epi8, _mm_adds_epu8, _mm_and_si128, _mm_avg_epu8, _mm_blendv_epi8,
+    _mm_cmpgt_epi16,
     _mm_cmpgt_epi32, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_mulhi_epi16,
     _mm_packs_epi32, _mm_packus_epi16, _mm_sad_epu8, _mm_setzero_si128, _mm_shuffle_epi8,
     _mm_srai_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi8,
@@ -174,8 +175,197 @@ generate_predictor_1!(predictor_add3_avx2, 3, 1);
 /// Predictor4: Top-left.
 generate_predictor_1!(predictor_add4_avx2, 4, -1);
 
-/// Due to averages with integers, values cannot be accumulated in parallel for
-/// predictors 5 to 7.
+/// Predictor5: average2(average2(L, TR), T).
+#[target_feature(enable = "avx2")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+unsafe fn predictor_add5_avx2(
+    in_: *const u32,
+    upper: *const u32,
+    num_pixels: c_int,
+    out: *mut u32, // WEBP_RESTRICT
+) {
+    unsafe {
+        // floor((a + b) / 2) == ~pavgb(~a, ~b) and ~(src + ~not_avg) == not_avg - src (mod 256).
+        // Serial recurrence: 3 cycles per pixel (pavgb -> pavgb -> psubb).
+        let all_ff_256 = _mm256_set1_epi8(-1);
+        let all_ff_128 = _mm256_castsi256_si128(all_ff_256);
+        let mut not_l = _mm_xor_si128(_mm_cvtsi32_si128(*out.offset(-1) as i32), all_ff_128);
+        let mut i = 0;
+
+        macro_rules! pred5_step4 {
+            ($src:expr, $not_t:expr, $not_tr:expr, $base:expr) => {
+                let mut src_v = $src;
+                let mut not_t_v = $not_t;
+                let mut not_tr_v = $not_tr;
+
+                let not_avg = _mm_avg_epu8(_mm_avg_epu8(not_l, not_tr_v), not_t_v);
+                not_l = _mm_sub_epi8(not_avg, src_v);
+                *out.add($base) = _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+
+                src_v = _mm_srli_si128(src_v, 4);
+                not_t_v = _mm_srli_si128(not_t_v, 4);
+                not_tr_v = _mm_srli_si128(not_tr_v, 4);
+
+                let not_avg = _mm_avg_epu8(_mm_avg_epu8(not_l, not_tr_v), not_t_v);
+                not_l = _mm_sub_epi8(not_avg, src_v);
+                *out.add($base + 1) = _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+
+                src_v = _mm_srli_si128(src_v, 4);
+                not_t_v = _mm_srli_si128(not_t_v, 4);
+                not_tr_v = _mm_srli_si128(not_tr_v, 4);
+
+                let not_avg = _mm_avg_epu8(_mm_avg_epu8(not_l, not_tr_v), not_t_v);
+                not_l = _mm_sub_epi8(not_avg, src_v);
+                *out.add($base + 2) = _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+
+                src_v = _mm_srli_si128(src_v, 4);
+                not_t_v = _mm_srli_si128(not_t_v, 4);
+                not_tr_v = _mm_srli_si128(not_tr_v, 4);
+
+                let not_avg = _mm_avg_epu8(_mm_avg_epu8(not_l, not_tr_v), not_t_v);
+                not_l = _mm_sub_epi8(not_avg, src_v);
+                *out.add($base + 3) = _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+            };
+        }
+
+        while i + 8 <= num_pixels {
+            let src = _mm256_loadu_si256(in_.add(i as usize) as *const __m256i);
+            let t = _mm256_loadu_si256(upper.add(i as usize) as *const __m256i);
+            let tr = _mm256_loadu_si256(upper.add(i as usize + 1) as *const __m256i);
+            let not_t = _mm256_xor_si256(t, all_ff_256);
+            let not_tr = _mm256_xor_si256(tr, all_ff_256);
+            pred5_step4!(
+                _mm256_castsi256_si128(src),
+                _mm256_castsi256_si128(not_t),
+                _mm256_castsi256_si128(not_tr),
+                i as usize
+            );
+            pred5_step4!(
+                _mm256_extracti128_si256(src, 1),
+                _mm256_extracti128_si256(not_t, 1),
+                _mm256_extracti128_si256(not_tr, 1),
+                i as usize + 4
+            );
+            i += 8;
+        }
+        if i + 4 <= num_pixels {
+            let src = _mm_loadu_si128(in_.add(i as usize) as *const __m128i);
+            let not_t =
+                _mm_xor_si128(_mm_loadu_si128(upper.add(i as usize) as *const __m128i), all_ff_128);
+            let not_tr = _mm_xor_si128(
+                _mm_loadu_si128(upper.add(i as usize + 1) as *const __m128i),
+                all_ff_128,
+            );
+            pred5_step4!(src, not_t, not_tr, i as usize);
+            i += 4;
+        }
+        while i < num_pixels {
+            let src = _mm_cvtsi32_si128(*in_.add(i as usize) as i32);
+            let not_t =
+                _mm_xor_si128(_mm_cvtsi32_si128(*upper.add(i as usize) as i32), all_ff_128);
+            let not_tr =
+                _mm_xor_si128(_mm_cvtsi32_si128(*upper.add(i as usize + 1) as i32), all_ff_128);
+            let not_avg = _mm_avg_epu8(_mm_avg_epu8(not_l, not_tr), not_t);
+            not_l = _mm_sub_epi8(not_avg, src);
+            *out.add(i as usize) = _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+            i += 1;
+        }
+    }
+}
+
+/// Macro for predictors 6 (average2(L, TL)) and 7 (average2(L, T)) using the
+/// 2-cycle serial recurrence not_l_next = pavgb(not_l, ~ref) - src (mod 256).
+macro_rules! generate_predictor_avg_left {
+    ($name:ident, $offset:expr) => {
+        #[target_feature(enable = "avx2")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe fn $name(
+            in_: *const u32,
+            upper: *const u32,
+            num_pixels: c_int,
+            out: *mut u32, // WEBP_RESTRICT
+        ) {
+            unsafe {
+                let all_ff_256 = _mm256_set1_epi8(-1);
+                let all_ff_128 = _mm256_castsi256_si128(all_ff_256);
+                let mut not_l =
+                    _mm_xor_si128(_mm_cvtsi32_si128(*out.offset(-1) as i32), all_ff_128);
+                let mut i = 0;
+
+                macro_rules! step4 {
+                    ($src:expr, $not_ref:expr, $base:expr) => {
+                        let mut src_v = $src;
+                        let mut ref_v = $not_ref;
+
+                        not_l = _mm_sub_epi8(_mm_avg_epu8(not_l, ref_v), src_v);
+                        *out.add($base) =
+                            _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+
+                        src_v = _mm_srli_si128(src_v, 4);
+                        ref_v = _mm_srli_si128(ref_v, 4);
+                        not_l = _mm_sub_epi8(_mm_avg_epu8(not_l, ref_v), src_v);
+                        *out.add($base + 1) =
+                            _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+
+                        src_v = _mm_srli_si128(src_v, 4);
+                        ref_v = _mm_srli_si128(ref_v, 4);
+                        not_l = _mm_sub_epi8(_mm_avg_epu8(not_l, ref_v), src_v);
+                        *out.add($base + 2) =
+                            _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+
+                        src_v = _mm_srli_si128(src_v, 4);
+                        ref_v = _mm_srli_si128(ref_v, 4);
+                        not_l = _mm_sub_epi8(_mm_avg_epu8(not_l, ref_v), src_v);
+                        *out.add($base + 3) =
+                            _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+                    };
+                }
+
+                while i + 8 <= num_pixels {
+                    let src = _mm256_loadu_si256(in_.add(i as usize) as *const __m256i);
+                    let r = _mm256_loadu_si256(upper.offset(i as isize + $offset) as *const __m256i);
+                    let not_r = _mm256_xor_si256(r, all_ff_256);
+                    step4!(
+                        _mm256_castsi256_si128(src),
+                        _mm256_castsi256_si128(not_r),
+                        i as usize
+                    );
+                    step4!(
+                        _mm256_extracti128_si256(src, 1),
+                        _mm256_extracti128_si256(not_r, 1),
+                        i as usize + 4
+                    );
+                    i += 8;
+                }
+                if i + 4 <= num_pixels {
+                    let src = _mm_loadu_si128(in_.add(i as usize) as *const __m128i);
+                    let not_r = _mm_xor_si128(
+                        _mm_loadu_si128(upper.offset(i as isize + $offset) as *const __m128i),
+                        all_ff_128,
+                    );
+                    step4!(src, not_r, i as usize);
+                    i += 4;
+                }
+                while i < num_pixels {
+                    let src = _mm_cvtsi32_si128(*in_.add(i as usize) as i32);
+                    let not_r = _mm_xor_si128(
+                        _mm_cvtsi32_si128(*upper.offset(i as isize + $offset) as i32),
+                        all_ff_128,
+                    );
+                    not_l = _mm_sub_epi8(_mm_avg_epu8(not_l, not_r), src);
+                    *out.add(i as usize) =
+                        _mm_cvtsi128_si32(_mm_xor_si128(not_l, all_ff_128)) as u32;
+                    i += 1;
+                }
+            }
+        }
+    };
+}
+
+/// Predictor6: average2(L, TL).
+generate_predictor_avg_left!(predictor_add6_avx2, -1);
+/// Predictor7: average2(L, T).
+generate_predictor_avg_left!(predictor_add7_avx2, 0);
 
 macro_rules! generate_predictor_2 {
     ($name:ident, $idx:expr, $offset:expr) => {
@@ -348,6 +538,7 @@ unsafe fn predictor_add11_avx2(
 ) {
     unsafe {
         let mut l = _mm_cvtsi32_si128(*out.offset(-1) as i32);
+        let mask_lo32 = _mm_cvtsi32_si128(-1);
         let mut i = 0;
 
         macro_rules! pred11_step4 {
@@ -358,12 +549,15 @@ unsafe fn predictor_add11_avx2(
                 let mut pa_v = $pa;
 
                 for j in 0..4 {
-                    let l_lo = _mm_unpacklo_epi32(l, t_v);
-                    let tl_lo = _mm_unpacklo_epi32(tl_v, t_v);
-                    let pb = _mm_sad_epu8(l_lo, tl_lo); // pb = sum |L - TL|
+                    // Keep `l` zero-extended in upper 96 bits so `pb = psadbw(l, tl0)` has
+                    // no serial unpack dependency on `l`.
+                    let t0 = _mm_and_si128(t_v, mask_lo32);
+                    let tl0 = _mm_and_si128(tl_v, mask_lo32);
+                    let src0 = _mm_and_si128(src_v, mask_lo32);
+                    let pb = _mm_sad_epu8(l, tl0); // pb = sum |L - TL|
                     let mask = _mm_cmpgt_epi32(pb, pa_v);
-                    let pred = _mm_blendv_epi8(t_v, l, mask); // pred = (pb > pa) ? L : T
-                    l = _mm_add_epi8(src_v, pred);
+                    let pred = _mm_blendv_epi8(t0, l, mask); // pred = (pb > pa) ? L : T
+                    l = _mm_add_epi8(src0, pred);
                     *out.add($base + j) = _mm_cvtsi128_si32(l) as u32;
                     if j != 3 {
                         t_v = _mm_srli_si128(t_v, 4);
@@ -884,6 +1078,9 @@ pub unsafe fn VP8LDspInitAVX2() {
         VP8LPredictorsAdd[2] = Some(predictor_add2_avx2);
         VP8LPredictorsAdd[3] = Some(predictor_add3_avx2);
         VP8LPredictorsAdd[4] = Some(predictor_add4_avx2);
+        VP8LPredictorsAdd[5] = Some(predictor_add5_avx2);
+        VP8LPredictorsAdd[6] = Some(predictor_add6_avx2);
+        VP8LPredictorsAdd[7] = Some(predictor_add7_avx2);
         VP8LPredictorsAdd[8] = Some(predictor_add8_avx2);
         VP8LPredictorsAdd[9] = Some(predictor_add9_avx2);
         VP8LPredictorsAdd[10] = Some(predictor_add10_avx2);

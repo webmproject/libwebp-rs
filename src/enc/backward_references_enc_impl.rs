@@ -69,7 +69,7 @@ pub fn vp8l_distance_to_plane_code(xsize: c_int, dist: c_int) -> c_int {
 /// is best_len_match, and the index itself otherwise.
 /// If no two elements are the same, it returns max_limit.
 #[inline(always)]
-unsafe fn find_match_length<const CHECK_BEST: bool>(
+unsafe fn find_match_length<const CHECK_BEST: bool, const USE_AVX2: bool>(
     array1: *const u32,
     array2: *const u32,
     best_len_match: c_int,
@@ -85,8 +85,42 @@ unsafe fn find_match_length<const CHECK_BEST: bool>(
         }
         let len = max_limit as usize;
         let mut match_len = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if USE_AVX2 {
+            // Check 4 pixels first (most matches are short), then widen to 8-pixel AVX2 chunks.
+            if match_len + 4 <= len {
+                let a = std::arch::x86_64::_mm_loadu_si128(array1.add(match_len).cast());
+                let b = std::arch::x86_64::_mm_loadu_si128(array2.add(match_len).cast());
+                let cmp = std::arch::x86_64::_mm_cmpeq_epi32(a, b);
+                let diff_mask = (std::arch::x86_64::_mm_movemask_epi8(cmp) ^ 0xffff) as u32;
+                if diff_mask != 0 {
+                    return (match_len + (diff_mask.trailing_zeros() >> 2) as usize) as c_int;
+                }
+                match_len += 4;
+            }
+            while match_len + 8 <= len {
+                let a = std::arch::x86_64::_mm256_loadu_si256(array1.add(match_len).cast());
+                let b = std::arch::x86_64::_mm256_loadu_si256(array2.add(match_len).cast());
+                let cmp = std::arch::x86_64::_mm256_cmpeq_epi32(a, b);
+                let diff_mask = !(std::arch::x86_64::_mm256_movemask_epi8(cmp) as u32);
+                if diff_mask != 0 {
+                    return (match_len + (diff_mask.trailing_zeros() >> 2) as usize) as c_int;
+                }
+                match_len += 8;
+            }
+            if match_len + 4 <= len {
+                let a = std::arch::x86_64::_mm_loadu_si128(array1.add(match_len).cast());
+                let b = std::arch::x86_64::_mm_loadu_si128(array2.add(match_len).cast());
+                let cmp = std::arch::x86_64::_mm_cmpeq_epi32(a, b);
+                let diff_mask = (std::arch::x86_64::_mm_movemask_epi8(cmp) ^ 0xffff) as u32;
+                if diff_mask != 0 {
+                    return (match_len + (diff_mask.trailing_zeros() >> 2) as usize) as c_int;
+                }
+                match_len += 4;
+            }
+        }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        {
+        if !USE_AVX2 {
             while match_len + 4 <= len {
                 let a = std::arch::x86_64::_mm_loadu_si128(array1.add(match_len).cast());
                 let b = std::arch::x86_64::_mm_loadu_si128(array2.add(match_len).cast());
@@ -355,6 +389,38 @@ thread_local! {
         const { RefCell::new(HashChainScratch { counts: Vec::new(), sorted_pos: Vec::new() }) };
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+#[inline(never)]
+unsafe fn vp8l_hash_chain_fill_avx2_bmi2(
+    p: *mut VP8LHashChain,
+    quality: c_int,
+    argb: *const u32,
+    xsize: c_int,
+    ysize: c_int,
+    low_effort: c_int,
+    pic: *const WebPPicture,
+    percent_range: c_int,
+    percent: *mut c_int,
+    scratch: &mut HashChainScratch,
+) -> c_int {
+    // SAFETY: Caller upholds all `vp8l_hash_chain_fill` preconditions and verified AVX2+BMI1+BMI2+LZCNT.
+    unsafe {
+        vp8l_hash_chain_fill_impl::<true>(
+            p,
+            quality,
+            argb,
+            xsize,
+            ysize,
+            low_effort,
+            pic,
+            percent_range,
+            percent,
+            scratch,
+        )
+    }
+}
+
 /// Pre-compute the best matches for argb. pic and percent are for progress.
 #[must_use]
 pub unsafe fn vp8l_hash_chain_fill(
@@ -365,7 +431,7 @@ pub unsafe fn vp8l_hash_chain_fill(
     ysize: c_int,
     low_effort: c_int,
     pic: *const WebPPicture,
-    mut percent_range: c_int,
+    percent_range: c_int,
     percent: *mut c_int,
 ) -> c_int {
     HASH_CHAIN_SCRATCH.with(|cell| {
@@ -375,7 +441,59 @@ pub unsafe fn vp8l_hash_chain_fill(
             Some(s) => s,
             None => &mut fallback,
         };
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: Runtime feature detection above confirmed AVX2+BMI1+BMI2+LZCNT support.
+            return unsafe {
+                vp8l_hash_chain_fill_avx2_bmi2(
+                    p,
+                    quality,
+                    argb,
+                    xsize,
+                    ysize,
+                    low_effort,
+                    pic,
+                    percent_range,
+                    percent,
+                    scratch,
+                )
+            };
+        }
         unsafe {
+            vp8l_hash_chain_fill_impl::<false>(
+                p,
+                quality,
+                argb,
+                xsize,
+                ysize,
+                low_effort,
+                pic,
+                percent_range,
+                percent,
+                scratch,
+            )
+        }
+    })
+}
+
+#[inline(always)]
+unsafe fn vp8l_hash_chain_fill_impl<const USE_AVX2: bool>(
+    p: *mut VP8LHashChain,
+    quality: c_int,
+    argb: *const u32,
+    xsize: c_int,
+    ysize: c_int,
+    low_effort: c_int,
+    pic: *const WebPPicture,
+    mut percent_range: c_int,
+    percent: *mut c_int,
+    scratch: &mut HashChainScratch,
+) -> c_int {
+    unsafe {
             let size = xsize * ysize;
             let iter_max = get_max_iters_for_quality(quality);
             let window_size = get_window_size_for_hash_chain(quality, xsize);
@@ -572,7 +690,7 @@ pub unsafe fn vp8l_hash_chain_fill(
                 if low_effort == 0 {
                     // Heuristic: use the comparison with the above line as an initialization.
                     if base_position >= xsize {
-                        let curr_length = find_match_length::<true>(
+                        let curr_length = find_match_length::<true, USE_AVX2>(
                             argb_start.offset(-(xsize as isize)),
                             argb_start,
                             best_length,
@@ -585,7 +703,7 @@ pub unsafe fn vp8l_hash_chain_fill(
                         iter -= 1;
                     }
                     // Heuristic: compare to the previous pixel.
-                    let curr_length = find_match_length::<true>(
+                    let curr_length = find_match_length::<true, USE_AVX2>(
                         argb_start.offset(-1),
                         argb_start,
                         best_length,
@@ -628,7 +746,7 @@ pub unsafe fn vp8l_hash_chain_fill(
                         k -= skip + 1;
                         iter -= (skip + 1) as c_int;
                         debug_assert!(base_position > cand);
-                        let curr_length = find_match_length::<false>(
+                        let curr_length = find_match_length::<false, USE_AVX2>(
                             argb.add(cand as usize),
                             argb_start,
                             0,
@@ -655,7 +773,7 @@ pub unsafe fn vp8l_hash_chain_fill(
                         iter -= 1;
                         debug_assert!(base_position > cand);
                         if *argb_best.add(cand as usize) == best_argb {
-                            let curr_length = find_match_length::<false>(
+                            let curr_length = find_match_length::<false, USE_AVX2>(
                                 argb.add(cand as usize),
                                 argb_start,
                                 0,
@@ -723,7 +841,6 @@ pub unsafe fn vp8l_hash_chain_fill(
 
             webp_report_progress(pic, percent_start + percent_range, percent)
         }
-    })
 }
 
 #[inline(always)]
@@ -771,7 +888,7 @@ unsafe fn backward_references_rle(
         let mut i = 1;
         while i < pix_count {
             let max_len = max_find_copy_length(pix_count - i);
-            let rle_len = find_match_length::<true>(
+            let rle_len = find_match_length::<true, false>(
                 argb.offset(i as isize),
                 argb.offset((i - 1) as isize),
                 0,
@@ -780,7 +897,7 @@ unsafe fn backward_references_rle(
             let prev_row_len = if i < xsize {
                 0
             } else {
-                find_match_length::<true>(
+                find_match_length::<true, false>(
                     argb.offset(i as isize),
                     argb.offset((i - xsize) as isize),
                     0,

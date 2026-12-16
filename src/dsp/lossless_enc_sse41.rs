@@ -15,7 +15,7 @@ use crate::dsp::{
     VP8LSubtractGreenFromBlueAndRed_SSE,
 };
 use libc::c_int;
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_blendv_epi8, _mm_cvtsi128_si32,
     _mm_extract_epi8, _mm_hadd_epi32, _mm_loadu_si128, _mm_madd_epi16, _mm_mulhi_epi16,
@@ -26,28 +26,36 @@ use std::arch::x86_64::{
 //------------------------------------------------------------------------------
 // Cost operations.
 
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
-fn horizontal_sum_sse41(mut cost: __m128i) -> u32 {
-    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn horizontal_sum_sse41(mut cost: __m128i) -> u32 {
+    // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSE2 support.
     let hi = unsafe { _mm_srli_si128(cost, 8) };
-    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSE2 support.
     cost = unsafe { _mm_add_epi32(cost, hi) };
-    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSE2 support.
     let hi4 = unsafe { _mm_srli_si128(cost, 4) };
-    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSE2 support.
     cost = unsafe { _mm_add_epi32(cost, hi4) };
-    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSE2 support.
     unsafe { _mm_cvtsi128_si32(cost) as u32 }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 fn extra_cost_sse41(a: &[u32]) -> u32 {
+    // SAFETY: Installed only by VP8LEncDspInitSSE41 after runtime CPUFeature::Sse4_1 check.
+    unsafe { extra_cost_sse41_impl(a) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn extra_cost_sse41_impl(a: &[u32]) -> u32 {
     debug_assert!(a.len().is_multiple_of(8));
     let Some(&[a4, a5, a6, a7]) = a.get(4..8) else {
         return 0;
     };
-    // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+    // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSE2 support.
     let mut cost = unsafe {
         _mm_set_epi32(a7.wrapping_mul(2) as i32, a6.wrapping_mul(2) as i32, a5 as i32, a4 as i32)
     };
@@ -60,22 +68,23 @@ fn extra_cost_sse41(a: &[u32]) -> u32 {
         // SAFETY: `chunk` has 8 `u32` elements, so `chunk[4..]` has 4 `u32` elements (16 valid,
         // readable bytes) within the same slice allocation for `_mm_loadu_si128`.
         let a1 = unsafe { _mm_loadu_si128(chunk[4..].as_ptr().cast::<__m128i>()) };
-        // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+        // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSE2 support.
         let w = unsafe { _mm_set_epi32(j + 3, j + 2, j + 1, j) };
-        // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSSE3 support.
+        // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSSE3 support.
         let a2 = unsafe { _mm_hadd_epi32(a0, a1) };
-        // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which enables SSE4.1.
+        // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which enables SSE4.1.
         let mul = unsafe { _mm_mullo_epi32(a2, w) };
-        // SAFETY: Compiled only under `#[cfg(target_feature = "sse4.1")]`, which implies SSE2 support.
+        // SAFETY: Compiled only under `#[cfg(target_arch = "x86_64")]`, which implies SSE2 support.
         cost = unsafe { _mm_add_epi32(mul, cost) };
     }
-    horizontal_sum_sse41(cost)
+    unsafe { horizontal_sum_sse41(cost) }
 }
 
 //------------------------------------------------------------------------------
 // Subtract-Green Transform
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn subtract_green_from_blue_and_red_sse41(argb_data: *mut u32, num_pixels: c_int) {
     unsafe {
         let mut i = 0;
@@ -98,19 +107,21 @@ unsafe fn subtract_green_from_blue_and_red_sse41(argb_data: *mut u32, num_pixels
 // Color Transform
 
 /// For sign-extended multiplying constants, pre-shifted by 5:
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
 fn cst_5b(x: u8) -> i16 {
     (((x as u16) << 8) as i16) >> 5
 }
 
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn mk_cst_16(hi: i16, lo: i16) -> __m128i {
     unsafe { _mm_set1_epi32((((hi as u32) << 16) | ((lo as u32) & 0xffff)) as i32) }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn collect_color_blue_transforms_sse41(
     argb: *const u32, // WEBP_RESTRICT
     stride: c_int,
@@ -166,7 +177,8 @@ unsafe fn collect_color_blue_transforms_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn collect_color_red_transforms_sse41(
     argb: *const u32, // WEBP_RESTRICT
     stride: c_int,
@@ -220,7 +232,7 @@ unsafe fn collect_color_red_transforms_sse41(
 //------------------------------------------------------------------------------
 // Entry point
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn VP8LEncDspInitSSE41() {
     unsafe {
         VP8LExtraCost = Some(extra_cost_sse41);
@@ -236,11 +248,11 @@ pub unsafe fn VP8LEncDspInitSSE41() {
     }
 }
 
-#[cfg(not(target_feature = "sse4.1"))]
+#[cfg(not(target_arch = "x86_64"))]
 pub unsafe fn VP8LEncDspInitSSE41() {}
 
 #[cfg(test)]
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 mod tests {
     use super::*;
     use crate::dsp::extra_cost_rust;
@@ -248,6 +260,9 @@ mod tests {
 
     #[gtest]
     fn test_extra_cost_sse41_matches_rust() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         verify_eq!(extra_cost_sse41(&[]), 0)?;
         let pop24: Vec<u32> = (1..=24).collect();
         verify_eq!(extra_cost_sse41(&pop24), extra_cost_rust(&pop24))?;
