@@ -9,6 +9,11 @@
 
 #![allow(edition_2024_expr_fragment_specifier)]
 
+#[cfg(target_arch = "x86_64")]
+use crate::dsp::{
+    kSLog2Table, VP8LBitEntropy, VP8LGetCombinedEntropyUnrefined, VP8LGetEntropyUnrefined,
+    VP8LStreaks,
+};
 use crate::dsp::{
     vp8l_fast_s_log2, VP8LAddVector, VP8LAddVectorEq, VP8LBundleColorMap, VP8LBundleColorMap_SSE,
     VP8LCollectColorBlueTransforms, VP8LCollectColorBlueTransforms_SSE,
@@ -17,6 +22,8 @@ use crate::dsp::{
     VP8LSubtractGreenFromBlueAndRed, VP8LSubtractGreenFromBlueAndRed_SSE, VP8LTransformColor,
     VP8LTransformColor_SSE, VP8LVectorMismatch,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::enc::VP8L_NON_TRIVIAL_SYM;
 use crate::utils::BitsCtz;
 use crate::webp::format_constants::ARGB_BLACK;
 use libc::c_int;
@@ -367,46 +374,378 @@ unsafe fn add_vector_eq_avx2(
 #[target_feature(enable = "avx2")]
 unsafe fn combined_shannon_entropy_avx2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
     unsafe {
-        let mut retval: u64 = 0;
-        let mut sum_x: u32 = 0;
-        let mut sum_xy: u32 = 0;
+        let mut acc_x: u64 = 0;
+        let mut acc_xy: u64 = 0;
+        let mut vsum_x = _mm256_setzero_si256();
+        let mut vsum_y = _mm256_setzero_si256();
         let zero = _mm256_setzero_si256();
+        let perm = _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
+        let xp = x.as_ptr();
+        let yp = y.as_ptr();
 
         for i in (0..256).step_by(32) {
-            let x0 = _mm256_loadu_si256(&x[i + 0] as *const _ as *const __m256i);
-            let y0 = _mm256_loadu_si256(&y[i + 0] as *const _ as *const __m256i);
-            let x1 = _mm256_loadu_si256(&x[i + 8] as *const _ as *const __m256i);
-            let y1 = _mm256_loadu_si256(&y[i + 8] as *const _ as *const __m256i);
-            let x2 = _mm256_loadu_si256(&x[i + 16] as *const _ as *const __m256i);
-            let y2 = _mm256_loadu_si256(&y[i + 16] as *const _ as *const __m256i);
-            let x3 = _mm256_loadu_si256(&x[i + 24] as *const _ as *const __m256i);
-            let y3 = _mm256_loadu_si256(&y[i + 24] as *const _ as *const __m256i);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            let y0 = _mm256_loadu_si256(yp.add(i) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(i + 8) as *const __m256i);
+            let y1 = _mm256_loadu_si256(yp.add(i + 8) as *const __m256i);
+            let x2 = _mm256_loadu_si256(xp.add(i + 16) as *const __m256i);
+            let y2 = _mm256_loadu_si256(yp.add(i + 16) as *const __m256i);
+            let x3 = _mm256_loadu_si256(xp.add(i + 24) as *const __m256i);
+            let y3 = _mm256_loadu_si256(yp.add(i + 24) as *const __m256i);
 
-            let x4 = _mm256_packs_epi16(_mm256_packs_epi32(x0, x1), _mm256_packs_epi32(x2, x3));
-            let y4 = _mm256_packs_epi16(_mm256_packs_epi32(y0, y1), _mm256_packs_epi32(y2, y3));
-            // Packed pixels are actually in order: ... 17 16 12 11 10 9 8 3 2 1 0
-            let x5 = _mm256_permutevar8x32_epi32(x4, _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0));
-            let y5 = _mm256_permutevar8x32_epi32(y4, _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0));
+            vsum_x = _mm256_add_epi32(
+                vsum_x,
+                _mm256_add_epi32(_mm256_add_epi32(x0, x1), _mm256_add_epi32(x2, x3)),
+            );
+            vsum_y = _mm256_add_epi32(
+                vsum_y,
+                _mm256_add_epi32(_mm256_add_epi32(y0, y1), _mm256_add_epi32(y2, y3)),
+            );
 
-            let mx = _mm256_movemask_epi8(_mm256_cmpgt_epi8(x5, zero)) as u32;
-            let mut my = (_mm256_movemask_epi8(_mm256_cmpgt_epi8(y5, zero)) as u32) | mx;
+            let xy0 = _mm256_or_si256(x0, y0);
+            let xy1 = _mm256_or_si256(x1, y1);
+            let xy2 = _mm256_or_si256(x2, y2);
+            let xy3 = _mm256_or_si256(x3, y3);
+
+            let p4 =
+                _mm256_packs_epi16(_mm256_packs_epi32(xy0, xy1), _mm256_packs_epi32(xy2, xy3));
+            let p5 = _mm256_permutevar8x32_epi32(p4, perm);
+            let mut my = _mm256_movemask_epi8(_mm256_cmpgt_epi8(p5, zero)) as u32;
 
             while my != 0 {
-                let j = BitsCtz(my);
-                if ((mx >> j) & 1) != 0 {
-                    let x_val = x[i + j as usize];
-                    sum_xy = sum_xy.wrapping_add(x_val);
-                    retval = retval.wrapping_add(vp8l_fast_s_log2(x_val));
-                }
-                let xy = x[i + j as usize] + y[i + j as usize];
-                sum_x = sum_x.wrapping_add(xy);
-                retval = retval.wrapping_add(vp8l_fast_s_log2(xy));
+                let j = BitsCtz(my) as usize;
+                let idx = i + j;
+                let x_val = *xp.add(idx);
+                let y_val = *yp.add(idx);
+                let xy = x_val.wrapping_add(y_val);
+                acc_x = acc_x.wrapping_add(vp8l_fast_s_log2(x_val));
+                acc_xy = acc_xy.wrapping_add(vp8l_fast_s_log2(xy));
                 my &= my - 1;
             }
         }
-        retval =
-            vp8l_fast_s_log2(sum_x).wrapping_add(vp8l_fast_s_log2(sum_xy)).wrapping_sub(retval);
-        retval
+
+        let sum_x_128 = _mm_add_epi32(
+            _mm256_castsi256_si128(vsum_x),
+            _mm256_extracti128_si256(vsum_x, 1),
+        );
+        let sum_x_64 = _mm_add_epi32(sum_x_128, _mm_srli_si128(sum_x_128, 8));
+        let sum_x_32 = _mm_add_epi32(sum_x_64, _mm_srli_si128(sum_x_64, 4));
+        let sum_x = _mm_cvtsi128_si32(sum_x_32) as u32;
+
+        let sum_y_128 = _mm_add_epi32(
+            _mm256_castsi256_si128(vsum_y),
+            _mm256_extracti128_si256(vsum_y, 1),
+        );
+        let sum_y_64 = _mm_add_epi32(sum_y_128, _mm_srli_si128(sum_y_128, 8));
+        let sum_y_32 = _mm_add_epi32(sum_y_64, _mm_srli_si128(sum_y_64, 4));
+        let sum_xy = sum_x.wrapping_add(_mm_cvtsi128_si32(sum_y_32) as u32);
+
+        let retval = acc_x.wrapping_add(acc_xy);
+        vp8l_fast_s_log2(sum_x).wrapping_add(vp8l_fast_s_log2(sum_xy)).wrapping_sub(retval)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn push_streak_avx2(
+    is_nonzero: bool,
+    streak: c_int,
+    counts0: &mut c_int,
+    counts1: &mut c_int,
+    streaks0_short: &mut c_int,
+    streaks0_long: &mut c_int,
+    streaks1_short: &mut c_int,
+    streaks1_long: &mut c_int,
+) {
+    let is_long = streak > 3;
+    let add_long = if is_long { streak } else { 0 };
+    let add_short = if is_long { 0 } else { streak };
+    if is_nonzero {
+        *counts1 += is_long as c_int;
+        *streaks1_long += add_long;
+        *streaks1_short += add_short;
+    } else {
+        *counts0 += is_long as c_int;
+        *streaks0_long += add_long;
+        *streaks0_short += add_short;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn get_entropy_unrefined_avx2_core<const COMBINED: bool>(
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
+) {
+    let len = if COMBINED { x.len().min(y.len()) } else { x.len() };
+    if COMBINED {
+        debug_assert_eq!(x.len(), y.len());
+    }
+    if len == 0 {
+        *stats = VP8LStreaks::default();
+        *bit_entropy =
+            VP8LBitEntropy { nonzero_code: VP8L_NON_TRIVIAL_SYM as u32, ..Default::default() };
+        return;
+    }
+
+    let xp = x.as_ptr();
+    let yp = y.as_ptr();
+    let mut counts0: c_int = 0;
+    let mut counts1: c_int = 0;
+    let mut streaks0_short: c_int = 0;
+    let mut streaks0_long: c_int = 0;
+    let mut streaks1_short: c_int = 0;
+    let mut streaks1_long: c_int = 0;
+
+    let mut sum: u32 = 0;
+    let mut max_val: u32 = 0;
+    let mut nonzeros: c_int = 0;
+    let mut e0: u64 = 0;
+    let mut e1: u64 = 0;
+    let mut e2: u64 = 0;
+    let mut e3: u64 = 0;
+
+    let first = if COMBINED { x[0].wrapping_add(y[0]) } else { x[0] };
+    let mut i_prev: usize = 0;
+    let mut prev_is_nonzero = first != 0;
+    let mut nonzero_code: u32 = if prev_is_nonzero { 0 } else { VP8L_NON_TRIVIAL_SYM as u32 };
+    let mut i: usize = 0;
+
+    if len >= 8 {
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            let mask_ge_256 = _mm256_set1_epi32(!0xffi32);
+            let mut vsum = zero;
+            let mut vmax = zero;
+            let mut prev_vec = _mm256_set1_epi32(first as i32);
+
+            while i + 8 <= len {
+                let vx = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                let vz = if COMBINED {
+                    let vy = _mm256_loadu_si256(yp.add(i) as *const __m256i);
+                    _mm256_add_epi32(vx, vy)
+                } else {
+                    vx
+                };
+
+                if _mm256_testz_si256(vz, vz) != 0 {
+                    if prev_is_nonzero {
+                        push_streak_avx2(
+                            true,
+                            (i - i_prev) as c_int,
+                            &mut counts0,
+                            &mut counts1,
+                            &mut streaks0_short,
+                            &mut streaks0_long,
+                            &mut streaks1_short,
+                            &mut streaks1_long,
+                        );
+                        i_prev = i;
+                        prev_is_nonzero = false;
+                        prev_vec = zero;
+                    }
+                    i += 8;
+                    continue;
+                }
+
+                vsum = _mm256_add_epi32(vsum, vz);
+                vmax = _mm256_max_epu32(vmax, vz);
+
+                let is_zero = _mm256_cmpeq_epi32(vz, zero);
+                let zero_mask = _mm256_movemask_ps(_mm256_castsi256_ps(is_zero)) as u32;
+                let nz_mask = (!zero_mask) & 0xff;
+                nonzeros += nz_mask.count_ones() as c_int;
+
+                let cross = _mm256_permute2x128_si256(prev_vec, vz, 0x21);
+                let shifted = _mm256_alignr_epi8(vz, cross, 12);
+                let eq = _mm256_cmpeq_epi32(vz, shifted);
+                let eq_mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32;
+                let diff_mask = (!eq_mask) & 0xff;
+
+                if diff_mask == 0xff && nz_mask == 0xff {
+                    push_streak_avx2(
+                        prev_is_nonzero,
+                        (i - i_prev) as c_int,
+                        &mut counts0,
+                        &mut counts1,
+                        &mut streaks0_short,
+                        &mut streaks0_long,
+                        &mut streaks1_short,
+                        &mut streaks1_long,
+                    );
+                    streaks1_short += 7;
+                    i_prev = i + 7;
+                    prev_is_nonzero = true;
+                    nonzero_code = (i + 7) as u32;
+                } else if diff_mask != 0 {
+                    let nz_starts = diff_mask & nz_mask;
+                    if nz_starts != 0 {
+                        nonzero_code = (i + (31 - nz_starts.leading_zeros()) as usize) as u32;
+                    }
+                    let mut dm = diff_mask;
+                    while dm != 0 {
+                        let k = dm.trailing_zeros() as usize;
+                        let pos = i + k;
+                        push_streak_avx2(
+                            prev_is_nonzero,
+                            (pos - i_prev) as c_int,
+                            &mut counts0,
+                            &mut counts1,
+                            &mut streaks0_short,
+                            &mut streaks0_long,
+                            &mut streaks1_short,
+                            &mut streaks1_long,
+                        );
+                        i_prev = pos;
+                        prev_is_nonzero = ((nz_mask >> k) & 1) != 0;
+                        dm &= dm - 1;
+                    }
+                }
+
+                let lo = _mm256_castsi256_si128(vz);
+                let hi = _mm256_extracti128_si256(vz, 1);
+                let p01 = _mm_cvtsi128_si64(lo) as u64;
+                let p23 = _mm_extract_epi64(lo, 1) as u64;
+                let p45 = _mm_cvtsi128_si64(hi) as u64;
+                let p67 = _mm_extract_epi64(hi, 1) as u64;
+
+                if _mm256_testz_si256(vz, mask_ge_256) != 0 {
+                    e0 = e0
+                        .wrapping_add(kSLog2Table[(p01 & 0xff) as usize])
+                        .wrapping_add(kSLog2Table[((p01 >> 32) & 0xff) as usize]);
+                    e1 = e1
+                        .wrapping_add(kSLog2Table[(p23 & 0xff) as usize])
+                        .wrapping_add(kSLog2Table[((p23 >> 32) & 0xff) as usize]);
+                    e2 = e2
+                        .wrapping_add(kSLog2Table[(p45 & 0xff) as usize])
+                        .wrapping_add(kSLog2Table[((p45 >> 32) & 0xff) as usize]);
+                    e3 = e3
+                        .wrapping_add(kSLog2Table[(p67 & 0xff) as usize])
+                        .wrapping_add(kSLog2Table[((p67 >> 32) & 0xff) as usize]);
+                } else {
+                    for pair in [p01, p23, p45, p67] {
+                        e0 = e0.wrapping_add(vp8l_fast_s_log2(pair as u32));
+                        e1 = e1.wrapping_add(vp8l_fast_s_log2((pair >> 32) as u32));
+                    }
+                }
+
+                prev_vec = vz;
+                i += 8;
+            }
+
+            let sum_128 = _mm_add_epi32(
+                _mm256_castsi256_si128(vsum),
+                _mm256_extracti128_si256(vsum, 1),
+            );
+            let sum_64 = _mm_add_epi32(sum_128, _mm_srli_si128(sum_128, 8));
+            let sum_32 = _mm_add_epi32(sum_64, _mm_srli_si128(sum_64, 4));
+            sum = _mm_cvtsi128_si32(sum_32) as u32;
+
+            let max_128 = _mm_max_epu32(
+                _mm256_castsi256_si128(vmax),
+                _mm256_extracti128_si256(vmax, 1),
+            );
+            let max_64 = _mm_max_epu32(max_128, _mm_srli_si128(max_128, 8));
+            let max_32 = _mm_max_epu32(max_64, _mm_srli_si128(max_64, 4));
+            max_val = _mm_cvtsi128_si32(max_32) as u32;
+        }
+    }
+
+    let mut entropy = e0.wrapping_add(e1).wrapping_add(e2).wrapping_add(e3);
+
+    if i < len {
+        let mut prev_val = if i == 0 {
+            if first != 0 {
+                sum = first;
+                max_val = first;
+                nonzeros = 1;
+                entropy = vp8l_fast_s_log2(first);
+            }
+            i = 1;
+            first
+        } else if COMBINED {
+            x[i - 1].wrapping_add(y[i - 1])
+        } else {
+            x[i - 1]
+        };
+        while i < len {
+            let z = if COMBINED { x[i].wrapping_add(y[i]) } else { x[i] };
+            if z != prev_val {
+                push_streak_avx2(
+                    prev_is_nonzero,
+                    (i - i_prev) as c_int,
+                    &mut counts0,
+                    &mut counts1,
+                    &mut streaks0_short,
+                    &mut streaks0_long,
+                    &mut streaks1_short,
+                    &mut streaks1_long,
+                );
+                i_prev = i;
+                prev_val = z;
+                prev_is_nonzero = z != 0;
+                if prev_is_nonzero {
+                    nonzero_code = i as u32;
+                }
+            }
+            if z != 0 {
+                sum = sum.wrapping_add(z);
+                max_val = max_val.max(z);
+                nonzeros += 1;
+                entropy = entropy.wrapping_add(vp8l_fast_s_log2(z));
+            }
+            i += 1;
+        }
+    }
+
+    push_streak_avx2(
+        prev_is_nonzero,
+        (len - i_prev) as c_int,
+        &mut counts0,
+        &mut counts1,
+        &mut streaks0_short,
+        &mut streaks0_long,
+        &mut streaks1_short,
+        &mut streaks1_long,
+    );
+
+    *stats = VP8LStreaks {
+        counts: [counts0, counts1],
+        streaks: [[streaks0_short, streaks0_long], [streaks1_short, streaks1_long]],
+    };
+    *bit_entropy = VP8LBitEntropy {
+        entropy: vp8l_fast_s_log2(sum).wrapping_sub(entropy),
+        sum,
+        nonzeros,
+        max_val,
+        nonzero_code,
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+fn get_entropy_unrefined_avx2(
+    x: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
+) {
+    // SAFETY: Only installed by VP8LEncDspInitAVX2 after CPUFeature::Avx2 detection.
+    unsafe {
+        get_entropy_unrefined_avx2_core::<false>(x, &[], bit_entropy, stats);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn get_combined_entropy_unrefined_avx2(
+    x: &[u32],
+    y: &[u32],
+    bit_entropy: &mut VP8LBitEntropy,
+    stats: &mut VP8LStreaks,
+) {
+    // SAFETY: Only installed by VP8LEncDspInitAVX2 after CPUFeature::Avx2 detection.
+    unsafe {
+        get_entropy_unrefined_avx2_core::<true>(x, y, bit_entropy, stats);
     }
 }
 
@@ -960,7 +1299,15 @@ pub unsafe fn VP8LEncDspInitAVX2() {
         VP8LCollectColorRedTransforms = Some(collect_color_red_transforms_avx2);
         VP8LAddVector = Some(add_vector_avx2);
         VP8LAddVectorEq = Some(add_vector_eq_avx2);
-        VP8LCombinedShannonEntropy = Some(combined_shannon_entropy_avx2);
+        #[cfg(not(feature = "webp_have_slow_clz_ctz"))]
+        {
+            VP8LCombinedShannonEntropy = Some(combined_shannon_entropy_avx2);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            VP8LGetEntropyUnrefined = Some(get_entropy_unrefined_avx2);
+            VP8LGetCombinedEntropyUnrefined = Some(get_combined_entropy_unrefined_avx2);
+        }
         VP8LVectorMismatch = Some(vector_mismatch_avx2);
         VP8LBundleColorMap = Some(bundle_color_map_avx2);
 

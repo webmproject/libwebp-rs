@@ -22,7 +22,7 @@ use std::arch::x86_64::{
 
 /// Return the sum of all the 8b in the register.
 #[must_use]
-#[inline]
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 #[target_feature(enable = "sse2")]
 pub fn vp8_horizontal_add8b(a: __m128i) -> i32 {
@@ -35,7 +35,7 @@ pub fn vp8_horizontal_add8b(a: __m128i) -> i32 {
 
 /// Transpose two 4x4 16b matrices horizontally stored in registers.
 #[must_use]
-#[inline]
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 #[target_feature(enable = "sse2")]
 pub fn vp8_transpose_2_4x4_16b(in_: [__m128i; 4]) -> [__m128i; 4] {

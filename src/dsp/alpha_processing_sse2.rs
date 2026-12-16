@@ -8,21 +8,28 @@
 //! Utilities for processing transparent channel.
 
 use crate::dsp::{
-    WebPAlphaReplace, WebPApplyAlphaMultiply, WebPDispatchAlpha, WebPDispatchAlphaToGreen,
-    WebPExtractAlpha, WebPExtractGreen, WebPHasAlpha32b, WebPHasAlpha8b, WebPMultARGBRow,
-    WebPMultARGBRow_C, WebPMultRow, WebPMultRow_C, _MM_SHUFFLE,
+    cpu_has_feature, CPUFeature, WebPAlphaReplace, WebPApplyAlphaMultiply, WebPDispatchAlpha,
+    WebPDispatchAlphaToGreen, WebPExtractAlpha, WebPExtractGreen, WebPHasAlpha32b, WebPHasAlpha8b,
+    WebPMultARGBRow, WebPMultARGBRow_C, WebPMultRow, WebPMultRow_C, WEBP_USE_AVX2, _MM_SHUFFLE,
 };
 use libc::{c_char, c_int};
 
 #[cfg(target_feature = "sse2")]
 use std::arch::x86_64::{
     __m128i, _mm_add_epi16, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi32, _mm_cmpeq_epi8,
-    _mm_loadl_epi64, _mm_loadu_si128, _mm_maskmoveu_si128, _mm_movemask_epi8, _mm_mulhi_epu16,
-    _mm_mullo_epi16, _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16,
-    _mm_set1_epi32, _mm_set1_epi8, _mm_set_epi16, _mm_set_epi32, _mm_setzero_si128,
-    _mm_shufflehi_epi16, _mm_shufflelo_epi16, _mm_srai_epi32, _mm_srli_epi16, _mm_srli_epi32,
+    _mm_loadl_epi64, _mm_loadu_si128, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_mullo_epi16,
+    _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32,
+    _mm_set1_epi8, _mm_set_epi16, _mm_set_epi32, _mm_setzero_si128, _mm_shufflehi_epi16,
+    _mm_shufflelo_epi16, _mm_srai_epi32, _mm_srli_epi16, _mm_srli_epi32, _mm_srli_si128,
     _mm_storel_epi64, _mm_storeu_si128, _mm_unpackhi_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi16,
-    _mm_unpacklo_epi8,
+    _mm_unpacklo_epi64, _mm_unpacklo_epi8,
+};
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use std::arch::x86_64::{
+    __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
+    _mm256_cvtepu8_epi32, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
+    _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_epi8,
+    _mm256_storeu_si256,
 };
 
 //------------------------------------------------------------------------------
@@ -50,7 +57,7 @@ unsafe fn dispatch_alpha_sse2(
         // 'dst[4 * width - 4]', because we don't know if alpha is the first or the
         // last byte of the quadruplet.
         for _ in 0..height {
-            let mut ptr = dst as *mut c_char;
+            let mut ptr = dst;
             let mut i = 0;
             while i + 16 <= width - 1 {
                 // load 16 alpha bytes
@@ -61,10 +68,26 @@ unsafe fn dispatch_alpha_sse2(
                 let a2_lo_hi = _mm_unpackhi_epi16(a1_lo, zero);
                 let a2_hi_lo = _mm_unpacklo_epi16(a1_hi, zero);
                 let a2_hi_hi = _mm_unpackhi_epi16(a1_hi, zero);
-                _mm_maskmoveu_si128(a2_lo_lo, alpha_mask, ptr.add(0));
-                _mm_maskmoveu_si128(a2_lo_hi, alpha_mask, ptr.add(16));
-                _mm_maskmoveu_si128(a2_hi_lo, alpha_mask, ptr.add(32));
-                _mm_maskmoveu_si128(a2_hi_hi, alpha_mask, ptr.add(48));
+                let d0 = _mm_loadu_si128(ptr.add(0) as *const __m128i);
+                let d1 = _mm_loadu_si128(ptr.add(16) as *const __m128i);
+                let d2 = _mm_loadu_si128(ptr.add(32) as *const __m128i);
+                let d3 = _mm_loadu_si128(ptr.add(48) as *const __m128i);
+                _mm_storeu_si128(
+                    ptr.add(0) as *mut __m128i,
+                    _mm_or_si128(_mm_andnot_si128(alpha_mask, d0), a2_lo_lo),
+                );
+                _mm_storeu_si128(
+                    ptr.add(16) as *mut __m128i,
+                    _mm_or_si128(_mm_andnot_si128(alpha_mask, d1), a2_lo_hi),
+                );
+                _mm_storeu_si128(
+                    ptr.add(32) as *mut __m128i,
+                    _mm_or_si128(_mm_andnot_si128(alpha_mask, d2), a2_hi_lo),
+                );
+                _mm_storeu_si128(
+                    ptr.add(48) as *mut __m128i,
+                    _mm_or_si128(_mm_andnot_si128(alpha_mask, d3), a2_hi_hi),
+                );
                 // accumulate 16 alpha 'and' in parallel
                 all_alphas16 = _mm_and_si128(all_alphas16, a0);
                 ptr = ptr.add(64);
@@ -76,8 +99,16 @@ unsafe fn dispatch_alpha_sse2(
                 let a1 = _mm_unpacklo_epi8(a0, zero);
                 let a2_lo = _mm_unpacklo_epi16(a1, zero);
                 let a2_hi = _mm_unpackhi_epi16(a1, zero);
-                _mm_maskmoveu_si128(a2_lo, alpha_mask, ptr);
-                _mm_maskmoveu_si128(a2_hi, alpha_mask, ptr.add(16));
+                let d0 = _mm_loadu_si128(ptr as *const __m128i);
+                let d1 = _mm_loadu_si128(ptr.add(16) as *const __m128i);
+                _mm_storeu_si128(
+                    ptr as *mut __m128i,
+                    _mm_or_si128(_mm_andnot_si128(alpha_mask, d0), a2_lo),
+                );
+                _mm_storeu_si128(
+                    ptr.add(16) as *mut __m128i,
+                    _mm_or_si128(_mm_andnot_si128(alpha_mask, d1), a2_hi),
+                );
                 // accumulate 8 alpha 'and' in parallel
                 all_alphas8 = _mm_and_si128(all_alphas8, a0);
                 i += 8;
@@ -95,6 +126,103 @@ unsafe fn dispatch_alpha_sse2(
         alpha_and &= (_mm_movemask_epi8(_mm_cmpeq_epi8(all_alphas8, all_0xff)) & 0xff) as u32;
         (alpha_and != 0xff || _mm_movemask_epi8(_mm_cmpeq_epi8(all_alphas16, all_0xff)) != 0xffff)
             as c_int
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+unsafe fn dispatch_alpha_avx2(
+    mut alpha: *const u8, /* WEBP_RESTRICT */
+    alpha_stride: c_int,
+    width: c_int,
+    height: c_int,
+    mut dst: *mut u8, /* WEBP_RESTRICT */
+    dst_stride: c_int,
+) -> c_int {
+    unsafe {
+        let mut alpha_and: u32 = 0xff;
+        let alpha_mask = _mm256_set1_epi32(0xff);
+        let all_0xff = _mm256_set1_epi8(0xffu8 as c_char);
+        let mut all_alphas = all_0xff;
+
+        for _ in 0..height {
+            let mut ptr = dst;
+            let mut i = 0;
+            while i + 32 <= width - 1 {
+                let a0 = _mm256_loadu_si256(alpha.add(i as usize) as *const __m256i);
+                all_alphas = _mm256_and_si256(all_alphas, a0);
+                let a_lo = _mm256_castsi256_si128(a0);
+                let a_hi = _mm256_extracti128_si256(a0, 1);
+                let v0 = _mm256_cvtepu8_epi32(a_lo);
+                let v1 = _mm256_cvtepu8_epi32(_mm_srli_si128(a_lo, 8));
+                let v2 = _mm256_cvtepu8_epi32(a_hi);
+                let v3 = _mm256_cvtepu8_epi32(_mm_srli_si128(a_hi, 8));
+                let d0 = _mm256_loadu_si256(ptr.add(0) as *const __m256i);
+                let d1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+                let d2 = _mm256_loadu_si256(ptr.add(64) as *const __m256i);
+                let d3 = _mm256_loadu_si256(ptr.add(96) as *const __m256i);
+                _mm256_storeu_si256(
+                    ptr.add(0) as *mut __m256i,
+                    _mm256_or_si256(_mm256_andnot_si256(alpha_mask, d0), v0),
+                );
+                _mm256_storeu_si256(
+                    ptr.add(32) as *mut __m256i,
+                    _mm256_or_si256(_mm256_andnot_si256(alpha_mask, d1), v1),
+                );
+                _mm256_storeu_si256(
+                    ptr.add(64) as *mut __m256i,
+                    _mm256_or_si256(_mm256_andnot_si256(alpha_mask, d2), v2),
+                );
+                _mm256_storeu_si256(
+                    ptr.add(96) as *mut __m256i,
+                    _mm256_or_si256(_mm256_andnot_si256(alpha_mask, d3), v3),
+                );
+                ptr = ptr.add(128);
+                i += 32;
+            }
+            if i + 16 <= width - 1 {
+                let a_lo = _mm_loadu_si128(alpha.add(i as usize) as *const __m128i);
+                let v0 = _mm256_cvtepu8_epi32(a_lo);
+                let v1 = _mm256_cvtepu8_epi32(_mm_srli_si128(a_lo, 8));
+                let d0 = _mm256_loadu_si256(ptr.add(0) as *const __m256i);
+                let d1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+                _mm256_storeu_si256(
+                    ptr.add(0) as *mut __m256i,
+                    _mm256_or_si256(_mm256_andnot_si256(alpha_mask, d0), v0),
+                );
+                _mm256_storeu_si256(
+                    ptr.add(32) as *mut __m256i,
+                    _mm256_or_si256(_mm256_andnot_si256(alpha_mask, d1), v1),
+                );
+                all_alphas =
+                    _mm256_and_si256(all_alphas, _mm256_inserti128_si256(all_0xff, a_lo, 0));
+                ptr = ptr.add(64);
+                i += 16;
+            }
+            if i + 8 <= width - 1 {
+                let a_lo = _mm_loadl_epi64(alpha.add(i as usize) as *const __m128i);
+                let v0 = _mm256_cvtepu8_epi32(a_lo);
+                let d0 = _mm256_loadu_si256(ptr as *const __m256i);
+                _mm256_storeu_si256(
+                    ptr as *mut __m256i,
+                    _mm256_or_si256(_mm256_andnot_si256(alpha_mask, d0), v0),
+                );
+                let a16 = _mm_unpacklo_epi64(a_lo, _mm256_castsi256_si128(all_0xff));
+                all_alphas =
+                    _mm256_and_si256(all_alphas, _mm256_inserti128_si256(all_0xff, a16, 0));
+                i += 8;
+            }
+            while i < width {
+                let alpha_value = *alpha.add(i as usize) as u32;
+                *dst.add((4 * i) as usize) = alpha_value as u8;
+                alpha_and &= alpha_value;
+                i += 1;
+            }
+            alpha = alpha.offset(alpha_stride as isize);
+            dst = dst.offset(dst_stride as isize);
+        }
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(all_alphas, all_0xff)) as u32;
+        (alpha_and != 0xff || mask != 0xffff_ffff) as c_int
     }
 }
 
@@ -532,7 +660,16 @@ pub unsafe fn WebPInitAlphaProcessingSSE2() {
         WebPMultARGBRow = Some(mult_argb_row_sse2);
         WebPMultRow = Some(mult_row_sse2);
         WebPApplyAlphaMultiply = Some(apply_alpha_multiply_sse2);
-        WebPDispatchAlpha = Some(dispatch_alpha_sse2);
+        #[cfg(target_arch = "x86_64")]
+        if WEBP_USE_AVX2 && cpu_has_feature(CPUFeature::Avx2) {
+            WebPDispatchAlpha = Some(dispatch_alpha_avx2);
+        } else {
+            WebPDispatchAlpha = Some(dispatch_alpha_sse2);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            WebPDispatchAlpha = Some(dispatch_alpha_sse2);
+        }
         WebPDispatchAlphaToGreen = Some(dispatch_alpha_to_green_sse2);
         WebPExtractAlpha = Some(extract_alpha_sse2);
         WebPExtractGreen = Some(extract_green_sse2);

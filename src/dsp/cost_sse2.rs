@@ -8,19 +8,23 @@
 //! SSE2 version of cost functions
 
 #[cfg(target_feature = "sse2")]
-use super::cost::{get_residual_cost_with_simd, set_residual_coeffs_with, ResidualLevels};
+use super::cost::set_residual_coeffs_with;
 #[cfg(target_feature = "sse2")]
-use crate::dsp::{replace_vp8_residual_cost, replace_vp8_set_residual_coeffs};
+use crate::dec::NUM_CTX;
 #[cfg(target_feature = "sse2")]
-use crate::enc::{VP8Residual, MAX_VARIABLE_LEVEL};
+use crate::dsp::{
+    replace_vp8_residual_cost, replace_vp8_set_residual_coeffs, VP8_ENC_BANDS,
+    VP8_LEVEL_FIXED_COSTS,
+};
+#[cfg(target_feature = "sse2")]
+use crate::enc::{vp8_bit_cost, VP8Residual, MAX_LEVEL, MAX_VARIABLE_LEVEL};
 #[cfg(target_feature = "sse2")]
 use crate::utils::BitsLog2Floor;
 #[cfg(target_feature = "sse2")]
 use libc::c_int;
 #[cfg(target_feature = "sse2")]
 use std::arch::x86_64::{
-    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epi16, _mm_min_epu8, _mm_movemask_epi8,
-    _mm_packs_epi16, _mm_set1_epi8, _mm_setzero_si128, _mm_storeu_si128, _mm_sub_epi16,
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_packs_epi16, _mm_setzero_si128,
 };
 
 //------------------------------------------------------------------------------
@@ -67,39 +71,7 @@ unsafe fn set_residual_coeffs_sse2(
     unsafe { set_residual_coeffs_with(coeffs, res, find_last_nonzero_sse2) };
 }
 
-#[cfg(target_feature = "sse2")]
-#[inline(always)]
-fn precompute_residual_levels_sse2(coeffs: &[i16; 16]) -> ResidualLevels {
-    let mut levels: [u8; 16] = [0; 16];
-    let mut ctxs: [u8; 16] = [0; 16];
-    let mut abs_levels: [u16; 16] = [0; 16];
-    // SAFETY: `#[cfg(target_feature = "sse2")]` enables SSE2 instructions; `coeffs` is `&[i16; 16]`
-    // and `ctxs`, `levels`, `abs_levels` are local 16-element arrays with valid unaligned stores.
-    unsafe {
-        // precompute clamped levels and contexts, packed to 8b.
-        let zero = _mm_setzero_si128();
-        let k_cst2 = _mm_set1_epi8(2);
-        let k_cst67 = _mm_set1_epi8(MAX_VARIABLE_LEVEL as i8);
-        let c0 = _mm_loadu_si128(coeffs.as_ptr().cast::<__m128i>());
-        let c1 = _mm_loadu_si128(coeffs.as_ptr().add(8).cast::<__m128i>());
-        let d0 = _mm_sub_epi16(zero, c0);
-        let d1 = _mm_sub_epi16(zero, c1);
-        let e0 = _mm_max_epi16(c0, d0); // abs(v), 16b
-        let e1 = _mm_max_epi16(c1, d1);
-        let f = _mm_packs_epi16(e0, e1);
-        let g = _mm_min_epu8(f, k_cst2); // context = 0,1,2
-        let h = _mm_min_epu8(f, k_cst67); // clamp_level in [0..67]
-
-        _mm_storeu_si128(ctxs.as_mut_ptr().cast::<__m128i>(), g);
-        _mm_storeu_si128(levels.as_mut_ptr().cast::<__m128i>(), h);
-
-        _mm_storeu_si128(abs_levels.as_mut_ptr().cast::<__m128i>(), e0);
-        _mm_storeu_si128(abs_levels.as_mut_ptr().add(8).cast::<__m128i>(), e1);
-    }
-    ResidualLevels { ctxs, levels, abs_levels }
-}
-
-/// Computes the residual bit cost using SSE2 level precomputation.
+/// Computes the residual bit cost without stack-spill STLF stalls or per-coeff bounds checks.
 ///
 /// # Safety
 ///
@@ -107,8 +79,68 @@ fn precompute_residual_levels_sse2(coeffs: &[i16; 16]) -> ResidualLevels {
 #[cfg(target_feature = "sse2")]
 #[inline(always)]
 unsafe fn get_residual_cost_sse2(ctx0: c_int, res: *const VP8Residual) -> c_int {
-    // SAFETY: Caller upholds `get_residual_cost_with_simd` preconditions and SSE2 support.
-    unsafe { get_residual_cost_with_simd(ctx0, res, precompute_residual_levels_sse2) }
+    if res.is_null() {
+        return 0;
+    }
+    let Ok(ctx0_u) = usize::try_from(ctx0) else {
+        return 0;
+    };
+    if ctx0_u >= NUM_CTX as usize {
+        return 0;
+    }
+    // SAFETY: Caller upholds all `# Safety` preconditions of `get_residual_cost_rust`.
+    unsafe {
+        let res_ref = &*res;
+        let Ok(first_u) = usize::try_from(res_ref.first) else {
+            return 0;
+        };
+        if first_u >= 16 || res_ref.prob.is_null() {
+            return 0;
+        }
+        let band0 =
+            if first_u <= 1 { first_u } else { usize::from(*VP8_ENC_BANDS.get_unchecked(first_u)) };
+        let prob = res_ref.prob;
+        let p0 = *(*prob.add(band0)).get_unchecked(ctx0_u).get_unchecked(0);
+        if res_ref.last < 0 {
+            return vp8_bit_cost(0, p0);
+        }
+        let Ok(last_u) = usize::try_from(res_ref.last) else {
+            return 0;
+        };
+        if last_u >= 16
+            || last_u < first_u
+            || res_ref.coeffs.is_null()
+            || res_ref.costs.is_null()
+        {
+            return 0;
+        }
+        let coeffs = res_ref.coeffs;
+        let costs = res_ref.costs;
+        let mut t = *(*costs.add(first_u)).get_unchecked(ctx0_u);
+        let mut cost = if ctx0_u == 0 { vp8_bit_cost(1, p0) } else { 0 };
+        let mut n = first_u;
+        while n < last_u {
+            let v = (*coeffs.add(n)).unsigned_abs() as usize;
+            let clamped = v.min(MAX_VARIABLE_LEVEL);
+            let flevel = v.min(MAX_LEVEL);
+            cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int
+                + *t.add(clamped) as c_int;
+            let ctx = v.min(2);
+            n += 1;
+            t = *(*costs.add(n)).get_unchecked(ctx);
+        }
+        let v = (*coeffs.add(last_u)).unsigned_abs() as usize;
+        let clamped = v.min(MAX_VARIABLE_LEVEL);
+        let flevel = v.min(MAX_LEVEL);
+        cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int + *t.add(clamped) as c_int;
+        if last_u < 15 {
+            let b = usize::from(*VP8_ENC_BANDS.get_unchecked(last_u + 1));
+            let ctx = if v == 1 { 1 } else { 2 };
+            let last_p0 = *(*prob.add(b)).get_unchecked(ctx).get_unchecked(0);
+            cost += vp8_bit_cost(0, last_p0);
+        }
+        cost
+    }
 }
 
 //------------------------------------------------------------------------------
