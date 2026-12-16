@@ -24,7 +24,7 @@ pub const WEBP_USE_SSE2: bool = cfg!(target_feature = "sse2")
     && (!cfg!(feature = "have_config_h") || cfg!(feature = "webp_have_sse2"));
 pub const WEBP_HAVE_SSE2: bool = WEBP_USE_SSE2 || cfg!(feature = "webp_have_sse2");
 
-pub const WEBP_USE_SSE41: bool = cfg!(target_feature = "sse4.1")
+pub const WEBP_USE_SSE41: bool = cfg!(target_arch = "x86_64")
     && (!cfg!(feature = "have_config_h") || cfg!(feature = "webp_have_sse41"));
 pub const WEBP_HAVE_SSE41: bool = WEBP_USE_SSE41 || cfg!(feature = "webp_have_sse41");
 
@@ -415,7 +415,8 @@ mod tests {
     fn test_cpu_feature_constants_x86_64() {
         expect_true!(WEBP_USE_SSE2);
         expect_true!(WEBP_HAVE_SSE2);
-        expect_eq!(WEBP_USE_SSE41, cfg!(target_feature = "sse4.1"));
+        expect_true!(WEBP_USE_SSE41);
+        expect_true!(WEBP_HAVE_SSE41);
         expect_true!(WEBP_USE_AVX2);
         expect_true!(WEBP_HAVE_AVX2);
         expect_false!(WEBP_USE_NEON);

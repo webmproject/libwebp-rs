@@ -18,6 +18,7 @@ mod sse41 {
     use libc::size_t;
     use std::arch::x86_64::*;
 
+    #[target_feature(enable = "sse4.1")]
     pub(crate) unsafe fn HE16_SSE41(mut dst: *mut u8) {
         unsafe {
             // horizontal
@@ -58,6 +59,9 @@ mod tests {
 
     #[gtest]
     fn test_he16_sse41() {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return;
+        }
         unsafe {
             // The function under test uses the global BPS constant for stride.
             // We create a buffer large enough for a 16-row block with that stride,

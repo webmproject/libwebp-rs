@@ -36,15 +36,13 @@ use std::arch::x86_64::{
 /// R = (19077 * y             + 26149 * v - 14234) >> 6
 /// G = (19077 * y -  6419 * u - 13320 * v +  8708) >> 6
 /// B = (19077 * y + 33050 * u             - 17685) >> 6
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 unsafe fn convert_yuv444_to_rgb_sse2(
-    y0: &__m128i,
-    u0: &__m128i,
-    v0: &__m128i,
-    r: &mut __m128i,
-    g: &mut __m128i,
-    b: &mut __m128i,
-) {
+    y0: __m128i,
+    u0: __m128i,
+    v0: __m128i,
+) -> (__m128i, __m128i, __m128i) {
     unsafe {
         let k19077 = _mm_set1_epi16(19077);
         let k26149 = _mm_set1_epi16(26149);
@@ -56,27 +54,28 @@ unsafe fn convert_yuv444_to_rgb_sse2(
         let k13320 = _mm_set1_epi16(13320);
         let k8708 = _mm_set1_epi16(8708);
 
-        let y1 = _mm_mulhi_epu16(*y0, k19077);
+        let y1 = _mm_mulhi_epu16(y0, k19077);
 
-        let r0 = _mm_mulhi_epu16(*v0, k26149);
+        let r0 = _mm_mulhi_epu16(v0, k26149);
         let r1 = _mm_sub_epi16(y1, k14234);
         let r2 = _mm_add_epi16(r1, r0);
 
-        let g0 = _mm_mulhi_epu16(*u0, k6419);
-        let g1 = _mm_mulhi_epu16(*v0, k13320);
+        let g0 = _mm_mulhi_epu16(u0, k6419);
+        let g1 = _mm_mulhi_epu16(v0, k13320);
         let g2 = _mm_add_epi16(y1, k8708);
         let g3 = _mm_add_epi16(g0, g1);
         let g4 = _mm_sub_epi16(g2, g3);
 
         // be careful with the saturated *unsigned* arithmetic here!
-        let b0 = _mm_mulhi_epu16(*u0, k33050);
+        let b0 = _mm_mulhi_epu16(u0, k33050);
         let b1 = _mm_adds_epu16(b0, y1);
         let b2 = _mm_subs_epu16(b1, k17685);
 
         // use logical shift for b2, which can be larger than 32767
-        *r = _mm_srai_epi16(r2, 6); // range: [-14234, 30815]
-        *g = _mm_srai_epi16(g4, 6); // range: [-10953, 27710]
-        *b = _mm_srli_epi16(b2, 6); // range: [0, 34238]
+        let r = _mm_srai_epi16(r2, 6); // range: [-14234, 30815]
+        let g = _mm_srai_epi16(g4, 6); // range: [-10953, 27710]
+        let b = _mm_srli_epi16(b2, 6); // range: [0, 34238]
+        (r, g, b)
     }
 }
 
@@ -102,49 +101,45 @@ unsafe fn load_uv_hi_8_sse2(src: *const u8) -> __m128i {
     }
 }
 
-/// Convert 32 samples of YUV444 to R/G/B
+/// Convert 8 samples of YUV444 to R/G/B
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 unsafe fn yuv444_to_rgb_sse2(
     y: *const u8,
     u: *const u8,
     v: *const u8,
-    r: &mut __m128i,
-    g: &mut __m128i,
-    b: &mut __m128i,
-) {
+) -> (__m128i, __m128i, __m128i) {
     unsafe {
         let y0 = load_hi_16_sse2(y);
         let u0 = load_hi_16_sse2(u);
         let v0 = load_hi_16_sse2(v);
-        convert_yuv444_to_rgb_sse2(&y0, &u0, &v0, r, g, b);
+        convert_yuv444_to_rgb_sse2(y0, u0, v0)
     }
 }
 
-/// Convert 32 samples of YUV420 to R/G/B
+/// Convert 8 samples of YUV420 to R/G/B
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 unsafe fn yuv420_to_rgb_sse2(
     y: *const u8,
     u: *const u8,
     v: *const u8,
-    r: &mut __m128i,
-    g: &mut __m128i,
-    b: &mut __m128i,
-) {
+) -> (__m128i, __m128i, __m128i) {
     unsafe {
         let y0 = load_hi_16_sse2(y);
         let u0 = load_uv_hi_8_sse2(u);
         let v0 = load_uv_hi_8_sse2(v);
-        convert_yuv444_to_rgb_sse2(&y0, &u0, &v0, r, g, b);
+        convert_yuv444_to_rgb_sse2(y0, u0, v0)
     }
 }
 
 /// Pack R/G/B/A results into 32b output.
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
-unsafe fn pack_and_store4_sse2(r: &__m128i, g: &__m128i, b: &__m128i, a: &__m128i, dst: *mut u8) {
+unsafe fn pack_and_store4_sse2(r: __m128i, g: __m128i, b: __m128i, a: __m128i, dst: *mut u8) {
     unsafe {
-        let rb = _mm_packus_epi16(*r, *b);
-        let ga = _mm_packus_epi16(*g, *a);
+        let rb = _mm_packus_epi16(r, b);
+        let ga = _mm_packus_epi16(g, a);
         let rg = _mm_unpacklo_epi8(rb, ga);
         let ba = _mm_unpackhi_epi8(rb, ga);
         let rgba_lo = _mm_unpacklo_epi16(rg, ba);
@@ -158,17 +153,17 @@ unsafe fn pack_and_store4_sse2(r: &__m128i, g: &__m128i, b: &__m128i, a: &__m128
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
 unsafe fn pack_and_store_4444_sse2(
-    r: &__m128i,
-    g: &__m128i,
-    b: &__m128i,
-    a: &__m128i,
+    r: __m128i,
+    g: __m128i,
+    b: __m128i,
+    a: __m128i,
     dst: *mut u8,
 ) {
     unsafe {
         let (rg0, ba0) = if !cfg!(feature = "webp_swap_16bit_csp") {
-            (_mm_packus_epi16(*r, *g), _mm_packus_epi16(*b, *a))
+            (_mm_packus_epi16(r, g), _mm_packus_epi16(b, a))
         } else {
-            (_mm_packus_epi16(*b, *a), _mm_packus_epi16(*r, *g))
+            (_mm_packus_epi16(b, a), _mm_packus_epi16(r, g))
         };
 
         let mask_0xf0 = _mm_set1_epi8(0xf0u8 as c_char);
@@ -184,11 +179,11 @@ unsafe fn pack_and_store_4444_sse2(
 /// Pack R/G/B results into 16b output.
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
-unsafe fn pack_and_store_565_sse2(r: &__m128i, g: &__m128i, b: &__m128i, dst: *mut u8) {
+unsafe fn pack_and_store_565_sse2(r: __m128i, g: __m128i, b: __m128i, dst: *mut u8) {
     unsafe {
-        let r0 = _mm_packus_epi16(*r, *r);
-        let g0 = _mm_packus_epi16(*g, *g);
-        let b0 = _mm_packus_epi16(*b, *b);
+        let r0 = _mm_packus_epi16(r, r);
+        let g0 = _mm_packus_epi16(g, g);
+        let b0 = _mm_packus_epi16(b, b);
         let r1 = _mm_and_si128(r0, _mm_set1_epi8(0xf8u8 as c_char));
         let b1 = _mm_and_si128(_mm_srli_epi16(b0, 3), _mm_set1_epi8(0x1f));
         let g1 = _mm_srli_epi16(_mm_and_si128(g0, _mm_set1_epi8(0xe0u8 as c_char)), 5);
@@ -235,6 +230,7 @@ unsafe fn planar_to_24b_sse2(in_: [__m128i; 6], rgb: *mut u8) {
 }
 
 /// Process 32 pixels and store the result (16b, 24b or 32b per pixel) in *dst.
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 pub unsafe fn VP8YuvToRgba32_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
@@ -243,18 +239,30 @@ pub unsafe fn VP8YuvToRgba32_SSE2(
     mut dst: *mut u8, /* WEBP_RESTRICT */
 ) {
     unsafe {
+        let zero = _mm_setzero_si128();
         let alpha = _mm_set1_epi16(255);
-        for n in (0..32).step_by(8) {
-            let mut r = _mm_setzero_si128();
-            let mut g = _mm_setzero_si128();
-            let mut b = _mm_setzero_si128();
-            yuv444_to_rgb_sse2(y.add(n), u.add(n), v.add(n), &mut r, &mut g, &mut b);
-            pack_and_store4_sse2(&r, &g, &b, &alpha, dst);
-            dst = dst.add(32);
+        for n in (0..32).step_by(16) {
+            let y_raw = _mm_loadu_si128(y.add(n) as *const __m128i);
+            let u_raw = _mm_loadu_si128(u.add(n) as *const __m128i);
+            let v_raw = _mm_loadu_si128(v.add(n) as *const __m128i);
+            let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+                _mm_unpacklo_epi8(zero, y_raw),
+                _mm_unpacklo_epi8(zero, u_raw),
+                _mm_unpacklo_epi8(zero, v_raw),
+            );
+            pack_and_store4_sse2(r0, g0, b0, alpha, dst);
+            let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+                _mm_unpackhi_epi8(zero, y_raw),
+                _mm_unpackhi_epi8(zero, u_raw),
+                _mm_unpackhi_epi8(zero, v_raw),
+            );
+            pack_and_store4_sse2(r1, g1, b1, alpha, dst.add(32));
+            dst = dst.add(64);
         }
     }
 }
 
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 pub unsafe fn VP8YuvToBgra32_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
@@ -263,18 +271,30 @@ pub unsafe fn VP8YuvToBgra32_SSE2(
     mut dst: *mut u8, /* WEBP_RESTRICT */
 ) {
     unsafe {
+        let zero = _mm_setzero_si128();
         let alpha = _mm_set1_epi16(255);
-        for n in (0..32).step_by(8) {
-            let mut r = _mm_setzero_si128();
-            let mut g = _mm_setzero_si128();
-            let mut b = _mm_setzero_si128();
-            yuv444_to_rgb_sse2(y.add(n), u.add(n), v.add(n), &mut r, &mut g, &mut b);
-            pack_and_store4_sse2(&b, &g, &r, &alpha, dst);
-            dst = dst.add(32);
+        for n in (0..32).step_by(16) {
+            let y_raw = _mm_loadu_si128(y.add(n) as *const __m128i);
+            let u_raw = _mm_loadu_si128(u.add(n) as *const __m128i);
+            let v_raw = _mm_loadu_si128(v.add(n) as *const __m128i);
+            let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+                _mm_unpacklo_epi8(zero, y_raw),
+                _mm_unpacklo_epi8(zero, u_raw),
+                _mm_unpacklo_epi8(zero, v_raw),
+            );
+            pack_and_store4_sse2(b0, g0, r0, alpha, dst);
+            let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+                _mm_unpackhi_epi8(zero, y_raw),
+                _mm_unpackhi_epi8(zero, u_raw),
+                _mm_unpackhi_epi8(zero, v_raw),
+            );
+            pack_and_store4_sse2(b1, g1, r1, alpha, dst.add(32));
+            dst = dst.add(64);
         }
     }
 }
 
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 pub unsafe fn VP8YuvToArgb32_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
@@ -283,18 +303,30 @@ pub unsafe fn VP8YuvToArgb32_SSE2(
     mut dst: *mut u8, /* WEBP_RESTRICT */
 ) {
     unsafe {
+        let zero = _mm_setzero_si128();
         let alpha = _mm_set1_epi16(255);
-        for n in (0..32).step_by(8) {
-            let mut r = _mm_setzero_si128();
-            let mut g = _mm_setzero_si128();
-            let mut b = _mm_setzero_si128();
-            yuv444_to_rgb_sse2(y.add(n), u.add(n), v.add(n), &mut r, &mut g, &mut b);
-            pack_and_store4_sse2(&alpha, &r, &g, &b, dst);
-            dst = dst.add(32);
+        for n in (0..32).step_by(16) {
+            let y_raw = _mm_loadu_si128(y.add(n) as *const __m128i);
+            let u_raw = _mm_loadu_si128(u.add(n) as *const __m128i);
+            let v_raw = _mm_loadu_si128(v.add(n) as *const __m128i);
+            let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+                _mm_unpacklo_epi8(zero, y_raw),
+                _mm_unpacklo_epi8(zero, u_raw),
+                _mm_unpacklo_epi8(zero, v_raw),
+            );
+            pack_and_store4_sse2(alpha, r0, g0, b0, dst);
+            let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+                _mm_unpackhi_epi8(zero, y_raw),
+                _mm_unpackhi_epi8(zero, u_raw),
+                _mm_unpackhi_epi8(zero, v_raw),
+            );
+            pack_and_store4_sse2(alpha, r1, g1, b1, dst.add(32));
+            dst = dst.add(64);
         }
     }
 }
 
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 pub unsafe fn VP8YuvToRgba444432_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
@@ -303,18 +335,30 @@ pub unsafe fn VP8YuvToRgba444432_SSE2(
     mut dst: *mut u8, /* WEBP_RESTRICT */
 ) {
     unsafe {
+        let zero = _mm_setzero_si128();
         let alpha = _mm_set1_epi16(255);
-        for n in (0..32).step_by(8) {
-            let mut r = _mm_setzero_si128();
-            let mut g = _mm_setzero_si128();
-            let mut b = _mm_setzero_si128();
-            yuv444_to_rgb_sse2(y.add(n), u.add(n), v.add(n), &mut r, &mut g, &mut b);
-            pack_and_store_4444_sse2(&r, &g, &b, &alpha, dst);
-            dst = dst.add(16);
+        for n in (0..32).step_by(16) {
+            let y_raw = _mm_loadu_si128(y.add(n) as *const __m128i);
+            let u_raw = _mm_loadu_si128(u.add(n) as *const __m128i);
+            let v_raw = _mm_loadu_si128(v.add(n) as *const __m128i);
+            let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+                _mm_unpacklo_epi8(zero, y_raw),
+                _mm_unpacklo_epi8(zero, u_raw),
+                _mm_unpacklo_epi8(zero, v_raw),
+            );
+            pack_and_store_4444_sse2(r0, g0, b0, alpha, dst);
+            let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+                _mm_unpackhi_epi8(zero, y_raw),
+                _mm_unpackhi_epi8(zero, u_raw),
+                _mm_unpackhi_epi8(zero, v_raw),
+            );
+            pack_and_store_4444_sse2(r1, g1, b1, alpha, dst.add(16));
+            dst = dst.add(32);
         }
     }
 }
 
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 pub unsafe fn VP8YuvToRgb56532_SSE2(
     y: *const u8,     /* WEBP_RESTRICT */
@@ -323,17 +367,29 @@ pub unsafe fn VP8YuvToRgb56532_SSE2(
     mut dst: *mut u8, /* WEBP_RESTRICT */
 ) {
     unsafe {
-        for n in (0..32).step_by(8) {
-            let mut r = _mm_setzero_si128();
-            let mut g = _mm_setzero_si128();
-            let mut b = _mm_setzero_si128();
-            yuv444_to_rgb_sse2(y.add(n), u.add(n), v.add(n), &mut r, &mut g, &mut b);
-            pack_and_store_565_sse2(&r, &g, &b, dst);
-            dst = dst.add(16);
+        let zero = _mm_setzero_si128();
+        for n in (0..32).step_by(16) {
+            let y_raw = _mm_loadu_si128(y.add(n) as *const __m128i);
+            let u_raw = _mm_loadu_si128(u.add(n) as *const __m128i);
+            let v_raw = _mm_loadu_si128(v.add(n) as *const __m128i);
+            let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+                _mm_unpacklo_epi8(zero, y_raw),
+                _mm_unpacklo_epi8(zero, u_raw),
+                _mm_unpacklo_epi8(zero, v_raw),
+            );
+            pack_and_store_565_sse2(r0, g0, b0, dst);
+            let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+                _mm_unpackhi_epi8(zero, y_raw),
+                _mm_unpackhi_epi8(zero, u_raw),
+                _mm_unpackhi_epi8(zero, v_raw),
+            );
+            pack_and_store_565_sse2(r1, g1, b1, dst.add(16));
+            dst = dst.add(32);
         }
     }
 }
 
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 pub unsafe fn VP8YuvToRgb32_SSE2(
     y: *const u8, /* WEBP_RESTRICT */
@@ -342,23 +398,33 @@ pub unsafe fn VP8YuvToRgb32_SSE2(
     dst: *mut u8, /* WEBP_RESTRICT */
 ) {
     unsafe {
-        let mut r0 = _mm_setzero_si128();
-        let mut g0 = _mm_setzero_si128();
-        let mut b0 = _mm_setzero_si128();
-        let mut r1 = _mm_setzero_si128();
-        let mut g1 = _mm_setzero_si128();
-        let mut b1 = _mm_setzero_si128();
-        let mut r2 = _mm_setzero_si128();
-        let mut g2 = _mm_setzero_si128();
-        let mut b2 = _mm_setzero_si128();
-        let mut r3 = _mm_setzero_si128();
-        let mut g3 = _mm_setzero_si128();
-        let mut b3 = _mm_setzero_si128();
-
-        yuv444_to_rgb_sse2(y, u, v, &mut r0, &mut g0, &mut b0);
-        yuv444_to_rgb_sse2(y.add(8), u.add(8), v.add(8), &mut r1, &mut g1, &mut b1);
-        yuv444_to_rgb_sse2(y.add(16), u.add(16), v.add(16), &mut r2, &mut g2, &mut b2);
-        yuv444_to_rgb_sse2(y.add(24), u.add(24), v.add(24), &mut r3, &mut g3, &mut b3);
+        let zero = _mm_setzero_si128();
+        let y01 = _mm_loadu_si128(y as *const __m128i);
+        let u01 = _mm_loadu_si128(u as *const __m128i);
+        let v01 = _mm_loadu_si128(v as *const __m128i);
+        let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+            _mm_unpacklo_epi8(zero, y01),
+            _mm_unpacklo_epi8(zero, u01),
+            _mm_unpacklo_epi8(zero, v01),
+        );
+        let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+            _mm_unpackhi_epi8(zero, y01),
+            _mm_unpackhi_epi8(zero, u01),
+            _mm_unpackhi_epi8(zero, v01),
+        );
+        let y23 = _mm_loadu_si128(y.add(16) as *const __m128i);
+        let u23 = _mm_loadu_si128(u.add(16) as *const __m128i);
+        let v23 = _mm_loadu_si128(v.add(16) as *const __m128i);
+        let (r2, g2, b2) = convert_yuv444_to_rgb_sse2(
+            _mm_unpacklo_epi8(zero, y23),
+            _mm_unpacklo_epi8(zero, u23),
+            _mm_unpacklo_epi8(zero, v23),
+        );
+        let (r3, g3, b3) = convert_yuv444_to_rgb_sse2(
+            _mm_unpackhi_epi8(zero, y23),
+            _mm_unpackhi_epi8(zero, u23),
+            _mm_unpackhi_epi8(zero, v23),
+        );
 
         // Cast to 8b and store as RRRRGGGGBBBB.
         let rgb0 = _mm_packus_epi16(r0, r1);
@@ -373,6 +439,7 @@ pub unsafe fn VP8YuvToRgb32_SSE2(
     }
 }
 
+#[inline(always)]
 #[cfg(target_feature = "sse2")]
 pub unsafe fn VP8YuvToBgr32_SSE2(
     y: *const u8, /* WEBP_RESTRICT */
@@ -381,23 +448,33 @@ pub unsafe fn VP8YuvToBgr32_SSE2(
     dst: *mut u8, /* WEBP_RESTRICT */
 ) {
     unsafe {
-        let mut r0 = _mm_setzero_si128();
-        let mut g0 = _mm_setzero_si128();
-        let mut b0 = _mm_setzero_si128();
-        let mut r1 = _mm_setzero_si128();
-        let mut g1 = _mm_setzero_si128();
-        let mut b1 = _mm_setzero_si128();
-        let mut r2 = _mm_setzero_si128();
-        let mut g2 = _mm_setzero_si128();
-        let mut b2 = _mm_setzero_si128();
-        let mut r3 = _mm_setzero_si128();
-        let mut g3 = _mm_setzero_si128();
-        let mut b3 = _mm_setzero_si128();
-
-        yuv444_to_rgb_sse2(y, u, v, &mut r0, &mut g0, &mut b0);
-        yuv444_to_rgb_sse2(y.add(8), u.add(8), v.add(8), &mut r1, &mut g1, &mut b1);
-        yuv444_to_rgb_sse2(y.add(16), u.add(16), v.add(16), &mut r2, &mut g2, &mut b2);
-        yuv444_to_rgb_sse2(y.add(24), u.add(24), v.add(24), &mut r3, &mut g3, &mut b3);
+        let zero = _mm_setzero_si128();
+        let y01 = _mm_loadu_si128(y as *const __m128i);
+        let u01 = _mm_loadu_si128(u as *const __m128i);
+        let v01 = _mm_loadu_si128(v as *const __m128i);
+        let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+            _mm_unpacklo_epi8(zero, y01),
+            _mm_unpacklo_epi8(zero, u01),
+            _mm_unpacklo_epi8(zero, v01),
+        );
+        let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+            _mm_unpackhi_epi8(zero, y01),
+            _mm_unpackhi_epi8(zero, u01),
+            _mm_unpackhi_epi8(zero, v01),
+        );
+        let y23 = _mm_loadu_si128(y.add(16) as *const __m128i);
+        let u23 = _mm_loadu_si128(u.add(16) as *const __m128i);
+        let v23 = _mm_loadu_si128(v.add(16) as *const __m128i);
+        let (r2, g2, b2) = convert_yuv444_to_rgb_sse2(
+            _mm_unpacklo_epi8(zero, y23),
+            _mm_unpacklo_epi8(zero, u23),
+            _mm_unpacklo_epi8(zero, v23),
+        );
+        let (r3, g3, b3) = convert_yuv444_to_rgb_sse2(
+            _mm_unpackhi_epi8(zero, y23),
+            _mm_unpackhi_epi8(zero, u23),
+            _mm_unpackhi_epi8(zero, v23),
+        );
 
         // Cast to 8b and store as BBBBGGGGRRRR.
         let bgr0 = _mm_packus_epi16(b0, b1);
@@ -424,14 +501,34 @@ unsafe fn yuv_to_rgba_row_sse2(
     len: c_int,
 ) {
     unsafe {
+        let zero = _mm_setzero_si128();
         let alpha = _mm_set1_epi16(255);
         let mut n = 0;
-        while n + 8 <= len {
-            let mut r = _mm_setzero_si128();
-            let mut g = _mm_setzero_si128();
-            let mut b = _mm_setzero_si128();
-            yuv420_to_rgb_sse2(y, u, v, &mut r, &mut g, &mut b);
-            pack_and_store4_sse2(&r, &g, &b, &alpha, dst);
+        while n + 16 <= len {
+            let y_raw = _mm_loadu_si128(y as *const __m128i);
+            let u_16 = _mm_unpacklo_epi8(zero, _mm_loadl_epi64(u as *const __m128i));
+            let v_16 = _mm_unpacklo_epi8(zero, _mm_loadl_epi64(v as *const __m128i));
+            let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+                _mm_unpacklo_epi8(zero, y_raw),
+                _mm_unpacklo_epi16(u_16, u_16),
+                _mm_unpacklo_epi16(v_16, v_16),
+            );
+            pack_and_store4_sse2(r0, g0, b0, alpha, dst);
+            let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+                _mm_unpackhi_epi8(zero, y_raw),
+                _mm_unpackhi_epi16(u_16, u_16),
+                _mm_unpackhi_epi16(v_16, v_16),
+            );
+            pack_and_store4_sse2(r1, g1, b1, alpha, dst.add(32));
+            y = y.add(16);
+            u = u.add(8);
+            v = v.add(8);
+            dst = dst.add(64);
+            n += 16;
+        }
+        if n + 8 <= len {
+            let (r, g, b) = yuv420_to_rgb_sse2(y, u, v);
+            pack_and_store4_sse2(r, g, b, alpha, dst);
             y = y.add(8);
             u = u.add(4);
             v = v.add(4);
@@ -459,14 +556,34 @@ unsafe fn yuv_to_bgra_row_sse2(
     len: c_int,
 ) {
     unsafe {
+        let zero = _mm_setzero_si128();
         let alpha = _mm_set1_epi16(255);
         let mut n = 0;
-        while n + 8 <= len {
-            let mut r = _mm_setzero_si128();
-            let mut g = _mm_setzero_si128();
-            let mut b = _mm_setzero_si128();
-            yuv420_to_rgb_sse2(y, u, v, &mut r, &mut g, &mut b);
-            pack_and_store4_sse2(&b, &g, &r, &alpha, dst);
+        while n + 16 <= len {
+            let y_raw = _mm_loadu_si128(y as *const __m128i);
+            let u_16 = _mm_unpacklo_epi8(zero, _mm_loadl_epi64(u as *const __m128i));
+            let v_16 = _mm_unpacklo_epi8(zero, _mm_loadl_epi64(v as *const __m128i));
+            let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+                _mm_unpacklo_epi8(zero, y_raw),
+                _mm_unpacklo_epi16(u_16, u_16),
+                _mm_unpacklo_epi16(v_16, v_16),
+            );
+            pack_and_store4_sse2(b0, g0, r0, alpha, dst);
+            let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+                _mm_unpackhi_epi8(zero, y_raw),
+                _mm_unpackhi_epi16(u_16, u_16),
+                _mm_unpackhi_epi16(v_16, v_16),
+            );
+            pack_and_store4_sse2(b1, g1, r1, alpha, dst.add(32));
+            y = y.add(16);
+            u = u.add(8);
+            v = v.add(8);
+            dst = dst.add(64);
+            n += 16;
+        }
+        if n + 8 <= len {
+            let (r, g, b) = yuv420_to_rgb_sse2(y, u, v);
+            pack_and_store4_sse2(b, g, r, alpha, dst);
             y = y.add(8);
             u = u.add(4);
             v = v.add(4);
@@ -494,14 +611,34 @@ unsafe fn yuv_to_argb_row_sse2(
     len: c_int,
 ) {
     unsafe {
+        let zero = _mm_setzero_si128();
         let alpha = _mm_set1_epi16(255);
         let mut n = 0;
-        while n + 8 <= len {
-            let mut r = _mm_setzero_si128();
-            let mut g = _mm_setzero_si128();
-            let mut b = _mm_setzero_si128();
-            yuv420_to_rgb_sse2(y, u, v, &mut r, &mut g, &mut b);
-            pack_and_store4_sse2(&alpha, &r, &g, &b, dst);
+        while n + 16 <= len {
+            let y_raw = _mm_loadu_si128(y as *const __m128i);
+            let u_16 = _mm_unpacklo_epi8(zero, _mm_loadl_epi64(u as *const __m128i));
+            let v_16 = _mm_unpacklo_epi8(zero, _mm_loadl_epi64(v as *const __m128i));
+            let (r0, g0, b0) = convert_yuv444_to_rgb_sse2(
+                _mm_unpacklo_epi8(zero, y_raw),
+                _mm_unpacklo_epi16(u_16, u_16),
+                _mm_unpacklo_epi16(v_16, v_16),
+            );
+            pack_and_store4_sse2(alpha, r0, g0, b0, dst);
+            let (r1, g1, b1) = convert_yuv444_to_rgb_sse2(
+                _mm_unpackhi_epi8(zero, y_raw),
+                _mm_unpackhi_epi16(u_16, u_16),
+                _mm_unpackhi_epi16(v_16, v_16),
+            );
+            pack_and_store4_sse2(alpha, r1, g1, b1, dst.add(32));
+            y = y.add(16);
+            u = u.add(8);
+            v = v.add(8);
+            dst = dst.add(64);
+            n += 16;
+        }
+        if n + 8 <= len {
+            let (r, g, b) = yuv420_to_rgb_sse2(y, u, v);
+            pack_and_store4_sse2(alpha, r, g, b, dst);
             y = y.add(8);
             u = u.add(4);
             v = v.add(4);
@@ -531,23 +668,10 @@ unsafe fn yuv_to_rgb_row_sse2(
     unsafe {
         let mut n = 0;
         while n + 32 <= len {
-            let mut r0 = _mm_setzero_si128();
-            let mut g0 = _mm_setzero_si128();
-            let mut b0 = _mm_setzero_si128();
-            let mut r1 = _mm_setzero_si128();
-            let mut g1 = _mm_setzero_si128();
-            let mut b1 = _mm_setzero_si128();
-            let mut r2 = _mm_setzero_si128();
-            let mut g2 = _mm_setzero_si128();
-            let mut b2 = _mm_setzero_si128();
-            let mut r3 = _mm_setzero_si128();
-            let mut g3 = _mm_setzero_si128();
-            let mut b3 = _mm_setzero_si128();
-
-            yuv420_to_rgb_sse2(y, u, v, &mut r0, &mut g0, &mut b0);
-            yuv420_to_rgb_sse2(y.add(8), u.add(4), v.add(4), &mut r1, &mut g1, &mut b1);
-            yuv420_to_rgb_sse2(y.add(16), u.add(8), v.add(8), &mut r2, &mut g2, &mut b2);
-            yuv420_to_rgb_sse2(y.add(24), u.add(12), v.add(12), &mut r3, &mut g3, &mut b3);
+            let (r0, g0, b0) = yuv420_to_rgb_sse2(y, u, v);
+            let (r1, g1, b1) = yuv420_to_rgb_sse2(y.add(8), u.add(4), v.add(4));
+            let (r2, g2, b2) = yuv420_to_rgb_sse2(y.add(16), u.add(8), v.add(8));
+            let (r3, g3, b3) = yuv420_to_rgb_sse2(y.add(24), u.add(12), v.add(12));
 
             // Cast to 8b and store as RRRRGGGGBBBB.
             let rgb0 = _mm_packus_epi16(r0, r1);
@@ -589,23 +713,10 @@ unsafe fn yuv_to_bgr_row_sse2(
     unsafe {
         let mut n = 0;
         while n + 32 <= len {
-            let mut r0 = _mm_setzero_si128();
-            let mut g0 = _mm_setzero_si128();
-            let mut b0 = _mm_setzero_si128();
-            let mut r1 = _mm_setzero_si128();
-            let mut g1 = _mm_setzero_si128();
-            let mut b1 = _mm_setzero_si128();
-            let mut r2 = _mm_setzero_si128();
-            let mut g2 = _mm_setzero_si128();
-            let mut b2 = _mm_setzero_si128();
-            let mut r3 = _mm_setzero_si128();
-            let mut g3 = _mm_setzero_si128();
-            let mut b3 = _mm_setzero_si128();
-
-            yuv420_to_rgb_sse2(y, u, v, &mut r0, &mut g0, &mut b0);
-            yuv420_to_rgb_sse2(y.add(8), u.add(4), v.add(4), &mut r1, &mut g1, &mut b1);
-            yuv420_to_rgb_sse2(y.add(16), u.add(8), v.add(8), &mut r2, &mut g2, &mut b2);
-            yuv420_to_rgb_sse2(y.add(24), u.add(12), v.add(12), &mut r3, &mut g3, &mut b3);
+            let (r0, g0, b0) = yuv420_to_rgb_sse2(y, u, v);
+            let (r1, g1, b1) = yuv420_to_rgb_sse2(y.add(8), u.add(4), v.add(4));
+            let (r2, g2, b2) = yuv420_to_rgb_sse2(y.add(16), u.add(8), v.add(8));
+            let (r3, g3, b3) = yuv420_to_rgb_sse2(y.add(24), u.add(12), v.add(12));
 
             // Cast to 8b and store as BBBBGGGGRRRR.
             let bgr0 = _mm_packus_epi16(b0, b1);

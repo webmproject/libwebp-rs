@@ -439,6 +439,16 @@ mod gamma {
         v1 * x + v0 * ((GAMMA_TAB_SCALE << 2) - x) // interpolate
     }
 
+    #[cfg(feature = "use_gamma_compression")]
+    pub(super) unsafe fn gamma_to_linear_ptr() -> *const u16 {
+        (&raw const GAMMA_TO_LINEAR_TAB).cast::<u16>()
+    }
+
+    #[cfg(feature = "use_gamma_compression")]
+    pub(super) unsafe fn linear_to_gamma_ptr() -> *const c_int {
+        (&raw const LINEAR_TO_GAMMA_TAB).cast::<c_int>()
+    }
+
     /// Convert a linear value 'v' to YUV_FIX+2 fixed-point precision
     /// U/V value, suitable for RGBToU/V calls.
     #[inline(always)]
@@ -733,6 +743,165 @@ pub unsafe fn WebPAccumulateRGBA(
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    feature = "use_gamma_compression"
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn accumulate_rgb_avx2<const STEP: usize>(
+    mut r_ptr: *const u8,
+    mut g_ptr: *const u8,
+    mut b_ptr: *const u8,
+    rgb_stride: isize,
+    mut dst: *mut u16,
+    width: usize,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let g2l = gamma::gamma_to_linear_ptr();
+        let l2g = gamma::linear_to_gamma_ptr();
+
+        // Build 32-byte vpshufb lookup tables for LINEAR_TO_GAMMA_TAB[0..32] and [1..33].
+        let mut t0_lo_arr = [0u8; 16];
+        let mut t0_hi_arr = [0u8; 16];
+        let mut t1_lo_arr = [0u8; 16];
+        let mut t1_hi_arr = [0u8; 16];
+        for i in 0..16 {
+            t0_lo_arr[i] = *l2g.add(i) as u8;
+            t0_hi_arr[i] = *l2g.add(i + 16) as u8;
+            t1_lo_arr[i] = *l2g.add(i + 1) as u8;
+            t1_hi_arr[i] = *l2g.add(i + 17) as u8;
+        }
+        let t0_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(t0_lo_arr.as_ptr() as *const __m128i));
+        let t0_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(t0_hi_arr.as_ptr() as *const __m128i));
+        let t1_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(t1_lo_arr.as_ptr() as *const __m128i));
+        let t1_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(t1_hi_arr.as_ptr() as *const __m128i));
+        let mask_frac = _mm256_set1_epi32(511);
+        let mask_512 = _mm256_set1_epi32(512);
+        let mask_64 = _mm256_set1_epi32(64);
+        let mask_lo4 = _mm256_set1_epi32(15);
+        let mask_bit4 = _mm256_set1_epi32(16);
+        let mask_ff = _mm256_set1_epi32(0xff);
+        let zero = _mm256_setzero_si256();
+
+        #[inline(always)]
+        unsafe fn l2g_8_avx2(
+            v: __m256i,
+            t0_lo: __m256i,
+            t0_hi: __m256i,
+            t1_lo: __m256i,
+            t1_hi: __m256i,
+            mask_frac: __m256i,
+            mask_512: __m256i,
+            mask_64: __m256i,
+            mask_lo4: __m256i,
+            mask_bit4: __m256i,
+            mask_ff: __m256i,
+            zero: __m256i,
+        ) -> __m256i {
+            unsafe {
+                let tab_pos = _mm256_srli_epi32(v, 9);
+                let x = _mm256_and_si256(v, mask_frac);
+                let idx_lo = _mm256_and_si256(tab_pos, mask_lo4);
+                let hi_sel = _mm256_cmpgt_epi32(_mm256_and_si256(tab_pos, mask_bit4), zero);
+                let v0_l = _mm256_and_si256(_mm256_shuffle_epi8(t0_lo, idx_lo), mask_ff);
+                let v0_h = _mm256_and_si256(_mm256_shuffle_epi8(t0_hi, idx_lo), mask_ff);
+                let v0 = _mm256_blendv_epi8(v0_l, v0_h, hi_sel);
+                let v1_l = _mm256_and_si256(_mm256_shuffle_epi8(t1_lo, idx_lo), mask_ff);
+                let v1_h = _mm256_and_si256(_mm256_shuffle_epi8(t1_hi, idx_lo), mask_ff);
+                let v1 = _mm256_blendv_epi8(v1_l, v1_h, hi_sel);
+                let inv_x = _mm256_sub_epi32(mask_512, x);
+                let y = _mm256_add_epi32(_mm256_mullo_epi32(v1, x), _mm256_mullo_epi32(v0, inv_x));
+                _mm256_srai_epi32(_mm256_add_epi32(y, mask_64), 7)
+            }
+        }
+
+        let pairs = width >> 1;
+        let mut i = 0usize;
+        let mut r_sum = [0i32; 8];
+        let mut g_sum = [0i32; 8];
+        let mut b_sum = [0i32; 8];
+        let mut r_out = [0i32; 8];
+        let mut g_out = [0i32; 8];
+        let mut b_out = [0i32; 8];
+        let s2 = 2 * STEP;
+        while i + 8 <= pairs {
+            for k in 0..8 {
+                let off = (k * s2) as isize;
+                let off1 = off + STEP as isize;
+                let off2 = off + rgb_stride;
+                let off3 = off2 + STEP as isize;
+                *r_sum.get_unchecked_mut(k) = *g2l.add(*r_ptr.offset(off) as usize) as i32
+                    + *g2l.add(*r_ptr.offset(off1) as usize) as i32
+                    + *g2l.add(*r_ptr.offset(off2) as usize) as i32
+                    + *g2l.add(*r_ptr.offset(off3) as usize) as i32;
+                *g_sum.get_unchecked_mut(k) = *g2l.add(*g_ptr.offset(off) as usize) as i32
+                    + *g2l.add(*g_ptr.offset(off1) as usize) as i32
+                    + *g2l.add(*g_ptr.offset(off2) as usize) as i32
+                    + *g2l.add(*g_ptr.offset(off3) as usize) as i32;
+                *b_sum.get_unchecked_mut(k) = *g2l.add(*b_ptr.offset(off) as usize) as i32
+                    + *g2l.add(*b_ptr.offset(off1) as usize) as i32
+                    + *g2l.add(*b_ptr.offset(off2) as usize) as i32
+                    + *g2l.add(*b_ptr.offset(off3) as usize) as i32;
+            }
+            let rv = l2g_8_avx2(
+                _mm256_loadu_si256(r_sum.as_ptr() as *const __m256i),
+                t0_lo, t0_hi, t1_lo, t1_hi, mask_frac, mask_512, mask_64, mask_lo4, mask_bit4,
+                mask_ff, zero,
+            );
+            let gv = l2g_8_avx2(
+                _mm256_loadu_si256(g_sum.as_ptr() as *const __m256i),
+                t0_lo, t0_hi, t1_lo, t1_hi, mask_frac, mask_512, mask_64, mask_lo4, mask_bit4,
+                mask_ff, zero,
+            );
+            let bv = l2g_8_avx2(
+                _mm256_loadu_si256(b_sum.as_ptr() as *const __m256i),
+                t0_lo, t0_hi, t1_lo, t1_hi, mask_frac, mask_512, mask_64, mask_lo4, mask_bit4,
+                mask_ff, zero,
+            );
+            _mm256_storeu_si256(r_out.as_mut_ptr() as *mut __m256i, rv);
+            _mm256_storeu_si256(g_out.as_mut_ptr() as *mut __m256i, gv);
+            _mm256_storeu_si256(b_out.as_mut_ptr() as *mut __m256i, bv);
+            for k in 0..8 {
+                let d = dst.add(k * 4);
+                *d = *r_out.get_unchecked(k) as u16;
+                *d.add(1) = *g_out.get_unchecked(k) as u16;
+                *d.add(2) = *b_out.get_unchecked(k) as u16;
+                if WEBP_MSAN {
+                    *d.add(3) = 0;
+                }
+            }
+            dst = dst.add(32);
+            r_ptr = r_ptr.add(8 * s2);
+            g_ptr = g_ptr.add(8 * s2);
+            b_ptr = b_ptr.add(8 * s2);
+            i += 8;
+        }
+        while i < pairs {
+            *dst = sum4(r_ptr, STEP as c_int, rgb_stride as c_int) as u16;
+            *dst.add(1) = sum4(g_ptr, STEP as c_int, rgb_stride as c_int) as u16;
+            *dst.add(2) = sum4(b_ptr, STEP as c_int, rgb_stride as c_int) as u16;
+            if WEBP_MSAN {
+                *dst.add(3) = 0;
+            }
+            dst = dst.add(4);
+            r_ptr = r_ptr.add(s2);
+            g_ptr = g_ptr.add(s2);
+            b_ptr = b_ptr.add(s2);
+            i += 1;
+        }
+        if (width & 1) != 0 {
+            *dst = sum2(r_ptr, rgb_stride as c_int) as u16;
+            *dst.add(1) = sum2(g_ptr, rgb_stride as c_int) as u16;
+            *dst.add(2) = sum2(b_ptr, rgb_stride as c_int) as u16;
+            if WEBP_MSAN {
+                *dst.add(3) = 0;
+            }
+        }
+    }
+}
+
 pub unsafe fn WebPAccumulateRGB(
     mut r_ptr: *const u8,
     mut g_ptr: *const u8,
@@ -742,6 +911,22 @@ pub unsafe fn WebPAccumulateRGB(
     mut dst: *mut u16,
     width: c_int,
 ) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        feature = "use_gamma_compression"
+    ))]
+    if width >= 16 && (step == 3 || step == 4) && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime CPU detection confirmed AVX2; pointer bounds match scalar loop.
+        unsafe {
+            if step == 3 {
+                accumulate_rgb_avx2::<3>(r_ptr, g_ptr, b_ptr, rgb_stride as isize, dst, width as usize);
+            } else {
+                accumulate_rgb_avx2::<4>(r_ptr, g_ptr, b_ptr, rgb_stride as isize, dst, width as usize);
+            }
+        }
+        return;
+    }
     for _ in 0..(width >> 1) {
         unsafe {
             *dst = sum4(r_ptr, step, rgb_stride) as u16;

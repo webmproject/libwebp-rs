@@ -14,7 +14,7 @@ use crate::dsp::{
 };
 use crate::enc::{
     pix_or_copy_cache_idx, pix_or_copy_distance, pix_or_copy_is_cache_idx, pix_or_copy_is_literal,
-    pix_or_copy_length, pix_or_copy_literal, vp8_apply_near_lossless, vp8l_allocate_histogram,
+    pix_or_copy_length, vp8_apply_near_lossless, vp8l_allocate_histogram,
     vp8l_allocate_histogram_set, vp8l_backward_refs_clear, vp8l_backward_refs_init,
     vp8l_bits_entropy, vp8l_color_space_transform, vp8l_free_histogram, vp8l_free_histogram_set,
     vp8l_get_backward_references, vp8l_get_histo_image_symbols, vp8l_hash_chain_clear,
@@ -116,23 +116,34 @@ struct Histograms {
     category: [HistogramBuckets; HistoIx::HistoTotal as usize],
 }
 
-fn add_single_sub_green(p: u32, r: &mut HistogramBuckets, b: &mut HistogramBuckets) {
-    let green = (p as c_int) >> 8; // The upper bits are masked away later.
-    r[((((p as c_int) >> 16) - green) & 0xff) as usize] += 1;
-    b[((((p as c_int) >> 0) - green) & 0xff) as usize] += 1;
-}
+#[inline(always)]
+fn update_analyze_histos<const USE_PALETTE: bool>(histo: &mut Histograms, pix: u32, prev: u32) {
+    let pix_diff = vp8l_sub_pixels(pix, prev);
+    let cat = &mut histo.category;
+    cat[HistoIx::HistoAlpha as usize][((pix >> 24) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoRed as usize][((pix >> 16) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoGreen as usize][((pix >> 8) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoBlue as usize][(pix & 0xff) as usize] += 1;
 
-fn add_single(
-    p: u32,
-    a: &mut HistogramBuckets,
-    r: &mut HistogramBuckets,
-    g: &mut HistogramBuckets,
-    b: &mut HistogramBuckets,
-) {
-    a[((p >> 24) & 0xff) as usize] += 1;
-    r[((p >> 16) & 0xff) as usize] += 1;
-    g[((p >> 8) & 0xff) as usize] += 1;
-    b[((p >> 0) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoAlphaPred as usize][((pix_diff >> 24) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoRedPred as usize][((pix_diff >> 16) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoGreenPred as usize][((pix_diff >> 8) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoBluePred as usize][(pix_diff & 0xff) as usize] += 1;
+
+    let g = (pix as c_int) >> 8;
+    cat[HistoIx::HistoRedSubGreen as usize][((((pix as c_int) >> 16) - g) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoBlueSubGreen as usize][(((pix as c_int) - g) & 0xff) as usize] += 1;
+
+    let gd = (pix_diff as c_int) >> 8;
+    cat[HistoIx::HistoRedPredSubGreen as usize]
+        [((((pix_diff as c_int) >> 16) - gd) & 0xff) as usize] += 1;
+    cat[HistoIx::HistoBluePredSubGreen as usize][(((pix_diff as c_int) - gd) & 0xff) as usize] += 1;
+
+    if USE_PALETTE {
+        // Approximate the palette by the entropy of the multiplicative hash.
+        let hash = hash_pix(pix);
+        cat[HistoIx::HistoPalette as usize][hash as usize] += 1;
+    }
 }
 
 #[inline(always)]
@@ -188,52 +199,61 @@ unsafe fn analyze_entropy(
         return false;
     }
     unsafe {
-        {
-            let mut prev_row: *const u32 = ptr::null();
-            let mut curr_row = argb;
-            let mut pix_prev = *argb.offset(0); // Skip the first pixel.
-            for _ in 0..height {
-                for x in 0..width {
-                    let pix = *curr_row.offset(x as isize);
-                    let pix_diff = vp8l_sub_pixels(pix, pix_prev);
+        if height > 0 && width > 0 {
+            let histo_ref = &mut *histo;
+            let w = width as usize;
+            let mut pix_prev = *argb; // Skip the first pixel.
+            let row0 = std::slice::from_raw_parts(argb, w);
+            if use_palette {
+                for &pix in row0 {
+                    let prev = pix_prev;
                     pix_prev = pix;
-                    if (pix_diff == 0)
-                        || (!prev_row.is_null() && pix == *prev_row.offset(x as isize))
-                    {
+                    if pix == prev {
                         continue;
                     }
-                    add_single(
-                        pix,
-                        &mut (*histo).category[HistoIx::HistoAlpha as usize],
-                        &mut (*histo).category[HistoIx::HistoRed as usize],
-                        &mut (*histo).category[HistoIx::HistoGreen as usize],
-                        &mut (*histo).category[HistoIx::HistoBlue as usize],
-                    );
-                    add_single(
-                        pix_diff,
-                        &mut (*histo).category[HistoIx::HistoAlphaPred as usize],
-                        &mut (*histo).category[HistoIx::HistoRedPred as usize],
-                        &mut (*histo).category[HistoIx::HistoGreenPred as usize],
-                        &mut (*histo).category[HistoIx::HistoBluePred as usize],
-                    );
-                    add_single_sub_green(
-                        pix,
-                        &mut (*histo).category[HistoIx::HistoRedSubGreen as usize],
-                        &mut (*histo).category[HistoIx::HistoBlueSubGreen as usize],
-                    );
-                    add_single_sub_green(
-                        pix_diff,
-                        &mut (*histo).category[HistoIx::HistoRedPredSubGreen as usize],
-                        &mut (*histo).category[HistoIx::HistoBluePredSubGreen as usize],
-                    );
-                    {
-                        // Approximate the palette by the entropy of the multiplicative hash.
-                        let hash = hash_pix(pix);
-                        (*histo).category[HistoIx::HistoPalette as usize][hash as usize] += 1;
-                    }
+                    update_analyze_histos::<true>(histo_ref, pix, prev);
                 }
-                prev_row = curr_row;
-                curr_row = curr_row.offset(argb_stride as isize);
+                let mut prev_row = argb;
+                let mut curr_row = argb.offset(argb_stride as isize);
+                for _ in 1..height {
+                    let prev_slice = std::slice::from_raw_parts(prev_row, w);
+                    let curr_slice = std::slice::from_raw_parts(curr_row, w);
+                    for (&pix, &up_pix) in curr_slice.iter().zip(prev_slice.iter()) {
+                        let prev = pix_prev;
+                        pix_prev = pix;
+                        if pix == prev || pix == up_pix {
+                            continue;
+                        }
+                        update_analyze_histos::<true>(histo_ref, pix, prev);
+                    }
+                    prev_row = curr_row;
+                    curr_row = curr_row.offset(argb_stride as isize);
+                }
+            } else {
+                for &pix in row0 {
+                    let prev = pix_prev;
+                    pix_prev = pix;
+                    if pix == prev {
+                        continue;
+                    }
+                    update_analyze_histos::<false>(histo_ref, pix, prev);
+                }
+                let mut prev_row = argb;
+                let mut curr_row = argb.offset(argb_stride as isize);
+                for _ in 1..height {
+                    let prev_slice = std::slice::from_raw_parts(prev_row, w);
+                    let curr_slice = std::slice::from_raw_parts(curr_row, w);
+                    for (&pix, &up_pix) in curr_slice.iter().zip(prev_slice.iter()) {
+                        let prev = pix_prev;
+                        pix_prev = pix;
+                        if pix == prev || pix == up_pix {
+                            continue;
+                        }
+                        update_analyze_histos::<false>(histo_ref, pix, prev);
+                    }
+                    prev_row = curr_row;
+                    curr_row = curr_row.offset(argb_stride as isize);
+                }
             }
         }
         {
@@ -252,7 +272,12 @@ unsafe fn analyze_entropy(
             (*histo).category[HistoIx::HistoBluePred as usize][0] += 1;
             (*histo).category[HistoIx::HistoAlphaPred as usize][0] += 1;
 
-            for i in 0..HistoIx::HistoTotal as usize {
+            let num_histos = if use_palette {
+                HistoIx::HistoTotal as usize
+            } else {
+                HistoIx::HistoPalette as usize
+            };
+            for i in 0..num_histos {
                 entropy_comp[i] =
                     vp8l_bits_entropy((*histo).category[i].as_ptr(), NUM_BUCKETS as c_int) as u64;
             }
@@ -1028,7 +1053,7 @@ fn store_image_to_bit_mask(
         let mut c = vp8l_refs_cursor_init(refs);
         while vp8l_refs_cursor_ok(&c) {
             let v = c.cur_pos;
-            if (tile_x != (x & tile_mask)) || (tile_y != (y & tile_mask)) {
+            if histo_bits != 0 && ((tile_x != (x & tile_mask)) || (tile_y != (y & tile_mask))) {
                 tile_x = x & tile_mask;
                 tile_y = y & tile_mask;
                 histogram_ix = (*histogram_symbols.offset(
@@ -1038,18 +1063,45 @@ fn store_image_to_bit_mask(
                 codes = huffman_codes.offset(5 * histogram_ix as isize);
             }
             if pix_or_copy_is_literal(v) {
-                let order = [1, 2, 0, 3];
-                for k in 0..4 {
-                    let code = pix_or_copy_literal(v, order[k]);
-                    write_huffman_code(bw, &*codes.offset(k as isize), code as c_int);
+                let argb = (*v).argb_or_distance;
+                let g = ((argb >> 8) & 0xff) as usize;
+                let r = ((argb >> 16) & 0xff) as usize;
+                let b = (argb & 0xff) as usize;
+                let a = (argb >> 24) as usize;
+
+                let c0 = &*codes;
+                let c1 = &*codes.add(1);
+                let c2 = &*codes.add(2);
+                let c3 = &*codes.add(3);
+                let d0 = *c0.code_lengths.add(g) as c_int;
+                let s0 = *c0.codes.add(g) as u32;
+                let d1 = *c1.code_lengths.add(r) as c_int;
+                let s1 = *c1.codes.add(r) as u32;
+                let d2 = *c2.code_lengths.add(b) as c_int;
+                let s2 = *c2.codes.add(b) as u32;
+                let d3 = *c3.code_lengths.add(a) as c_int;
+                let s3 = *c3.codes.add(a) as u32;
+
+                vp8l_put_bits(bw, s0 | (s1 << d0), d0 + d1);
+                vp8l_put_bits(bw, s2 | (s3 << d2), d2 + d3);
+                x += 1;
+                if x == width {
+                    x = 0;
+                    y += 1;
                 }
             } else if pix_or_copy_is_cache_idx(v) != 0 {
                 let code = pix_or_copy_cache_idx(v);
                 let literal_ix = 256 + NUM_LENGTH_CODES + code as c_int;
                 write_huffman_code(bw, &*codes, literal_ix);
+                x += 1;
+                if x == width {
+                    x = 0;
+                    y += 1;
+                }
             } else {
                 let distance = pix_or_copy_distance(v);
-                let len_enc = vp8l_prefix_encode(pix_or_copy_length(v) as c_int);
+                let len = pix_or_copy_length(v) as c_int;
+                let len_enc = vp8l_prefix_encode(len);
                 write_huffman_code_with_extra_bits(
                     bw,
                     &*codes,
@@ -1064,11 +1116,11 @@ fn store_image_to_bit_mask(
                 let dist_enc = vp8l_prefix_encode(distance as c_int);
                 write_huffman_code(bw, &*codes.offset(4), dist_enc.code);
                 vp8l_put_bits(bw, dist_enc.extra_bits_value as u32, dist_enc.extra_bits);
-            }
-            x += pix_or_copy_length(v) as c_int;
-            while x >= width {
-                x -= width;
-                y += 1;
+                x += len;
+                while x >= width {
+                    x -= width;
+                    y += 1;
+                }
             }
             vp8l_refs_cursor_next(&mut c);
         }

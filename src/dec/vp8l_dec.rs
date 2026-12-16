@@ -1071,12 +1071,34 @@ fn emit_rows(
     out: *mut u8,
     out_stride: c_int,
 ) -> c_int {
-    let mut lines = mb_h;
-    let mut row_out = out;
-    while (lines > 0) {
-        lines -= 1;
-        debug_assert!(webp_is_aligned::<u32>(row_in));
-        unsafe {
+    let out_bpp = match colorspace {
+        WebpCspMode::MODE_RGBA
+        | WebpCspMode::MODE_BGRA
+        | WebpCspMode::MODE_ARGB
+        | WebpCspMode::MODE_rgbA
+        | WebpCspMode::MODE_bgrA
+        | WebpCspMode::MODE_Argb => 4,
+        WebpCspMode::MODE_RGB | WebpCspMode::MODE_BGR => 3,
+        WebpCspMode::MODE_RGBA_4444 | WebpCspMode::MODE_RGB_565 | WebpCspMode::MODE_rgbA_4444 => 2,
+        _ => 0,
+    };
+    unsafe {
+        if mb_h > 0
+            && out_bpp != 0
+            && in_stride == mb_w * size_of::<u32>() as c_int
+            && out_stride == mb_w * out_bpp
+        {
+            if let Some(total_pixels) = mb_w.checked_mul(mb_h) {
+                debug_assert!(webp_is_aligned::<u32>(row_in));
+                VP8LConvertFromBGRA(row_in as *const u32, total_pixels, colorspace, out);
+                return mb_h;
+            }
+        }
+        let mut lines = mb_h;
+        let mut row_out = out;
+        while lines > 0 {
+            lines -= 1;
+            debug_assert!(webp_is_aligned::<u32>(row_in));
             VP8LConvertFromBGRA(row_in as *const u32, mb_w, colorspace, row_out);
             row_in = row_in.offset(in_stride as isize);
             row_out = row_out.offset(out_stride as isize);
@@ -1439,9 +1461,13 @@ fn process_rows(dec: &mut VP8LDecoder, row: c_int, wait_for_biggest_batch: c_int
         if num_rows > 0 {
             // Emit output.
             let io = dec.io;
-            let mut rows_data = dec.argb_cache as *mut u8;
             let in_stride = (*io).width * size_of::<u32>() as c_int; // in unit of RGBA
-            apply_inverse_transforms(dec, dec.last_row, num_rows, rows);
+            let mut rows_data = if dec.next_transform == 0 && (*io).use_scaling == 0 {
+                rows as *mut u8
+            } else {
+                apply_inverse_transforms(dec, dec.last_row, num_rows, rows);
+                dec.argb_cache as *mut u8
+            };
             if !set_crop_window(&mut *io, dec.last_row, row, &mut rows_data, in_stride) {
                 // Nothing to output (this time).
             } else {
@@ -1684,58 +1710,63 @@ unsafe fn copy_block_8b(dst: *mut u8, dist: c_int, length: c_int) {
     }
 }
 
-/// copy pattern of 1 or 2 uint32_t's
-#[inline(always)]
-unsafe fn copy_small_pattern_32b(
-    mut src: *const u32,
-    mut dst: *mut u32,
-    mut length: c_int,
-    mut pattern: u64,
-) {
-    unsafe {
-        // Align 'dst' to 8-bytes boundary.
-        if !webp_is_aligned::<u64>(dst) {
-            *dst = *src;
-            dst = dst.add(1);
-            src = src.add(1);
-            pattern = (pattern >> 32) | (pattern << 32);
-            length -= 1;
-        }
-        debug_assert!(webp_is_aligned::<u64>(dst));
-        let half_length = (length >> 1) as usize;
-        for i in 0..half_length {
-            *(dst as *mut u64).add(i) = pattern; // Copy the pattern 8 bytes at a time.
-        }
-        if (length & 1) != 0 {
-            // Finish with left-over.
-            *dst.add(half_length << 1) = *src.add(half_length << 1);
-        }
-    }
-}
-
 #[inline(always)]
 unsafe fn copy_block_32b(dst: *mut u32, dist: c_int, length: c_int) {
     unsafe {
         let src = dst.offset(-dist as isize) as *const u32;
-        if dist <= 2 && length >= 4 && webp_is_aligned::<u32>(dst) {
-            let mut pattern = 0u64;
-            if (dist == 1) {
-                pattern = *src as u64;
-                pattern |= pattern << 32;
+        let len = length as usize;
+        if dist >= length {
+            // Non-overlapping copy: handle short copies inline to avoid libc::memcpy call
+            // overhead and caller-saved register spills in decode_image_data.
+            if len <= 16 {
+                let mut i = 0usize;
+                while i + 2 <= len {
+                    let v = ptr::read_unaligned(src.add(i) as *const u64);
+                    ptr::write_unaligned(dst.add(i) as *mut u64, v);
+                    i += 2;
+                }
+                if i < len {
+                    *dst.add(i) = *src.add(i);
+                }
             } else {
-                memcpy(
-                    &mut pattern as *mut _ as *mut c_void,
-                    src as *const c_void,
-                    size_of::<u64>(),
-                );
+                ptr::copy_nonoverlapping(src, dst, len);
             }
-            copy_small_pattern_32b(src, dst, length, pattern);
-        } else if dist >= length {
-            // no overlap
-            memcpy(dst as *mut c_void, src as *const c_void, length as usize * size_of::<u32>());
+        } else if dist == 1 {
+            let pix = *src;
+            if len == 1 {
+                *dst = pix;
+            } else {
+                let pattern = (pix as u64) | ((pix as u64) << 32);
+                let mut i = 0usize;
+                while i + 2 <= len {
+                    ptr::write_unaligned(dst.add(i) as *mut u64, pattern);
+                    i += 2;
+                }
+                if i < len {
+                    *dst.add(i) = pix;
+                }
+            }
+        } else if dist == 2 {
+            let pattern = ptr::read_unaligned(src as *const u64);
+            let mut i = 0usize;
+            while i + 2 <= len {
+                ptr::write_unaligned(dst.add(i) as *mut u64, pattern);
+                i += 2;
+            }
+            if i < len {
+                *dst.add(i) = *src.add(i);
+            }
         } else {
-            for i in 0..length {
-                *dst.add(i as usize) = *src.add(i as usize);
+            // Overlapping copy with dist >= 3 (>= 12 bytes apart), so 8-byte (2-pixel)
+            // chunks never self-overlap.
+            let mut i = 0usize;
+            while i + 2 <= len {
+                let v = ptr::read_unaligned(src.add(i) as *const u64);
+                ptr::write_unaligned(dst.add(i) as *mut u64, v);
+                i += 2;
+            }
+            if i < len {
+                *dst.add(i) = *src.add(i);
             }
         }
     }
@@ -2196,39 +2227,348 @@ unsafe fn decode_image_data(
         debug_assert!((*dec).last_row < last_row);
         debug_assert!(src_last_offset <= src_end_offset);
 
-        while src.offset_from(data) < src_last_offset {
-            unsafe fn advance_by_one(
-                src: &mut *mut u32,
-                col: &mut c_int,
-                row: &mut c_int,
-                width: c_int,
-                last_row: c_int,
-                process_func: &ProcessRowsFunc,
-                color_cache: *mut VP8LColorCache,
-                dec: *mut VP8LDecoder,
-                last_cached: &mut *mut u32,
-                data: *mut u32,
-                window_limit: ptrdiff_t,
-                src_end_offset: &mut ptrdiff_t,
-                src_last_offset: &mut ptrdiff_t,
-            ) {
-                unsafe {
-                    *src = (*src).add(1);
-                    *col = *col + 1;
-                    if *col >= width {
-                        *col = 0;
-                        *row += 1;
-                        if process_func.is_some() {
-                            if *row <= last_row {
-                                process_func.expect("process_func is not set")(
-                                    &mut *dec, *row, /* wait_for_biggest_batch= */ 1,
-                                );
+        #[inline(always)]
+        unsafe fn advance_by_one(
+            src: &mut *mut u32,
+            col: &mut c_int,
+            row: &mut c_int,
+            width: c_int,
+            last_row: c_int,
+            process_func: &ProcessRowsFunc,
+            color_cache: *mut VP8LColorCache,
+            dec: *mut VP8LDecoder,
+            last_cached: &mut *mut u32,
+            data: *mut u32,
+            window_limit: ptrdiff_t,
+            src_end_offset: &mut ptrdiff_t,
+            src_last_offset: &mut ptrdiff_t,
+            src_stop: &mut *mut u32,
+            data_limit_offset: ptrdiff_t,
+        ) {
+            unsafe {
+                *src = (*src).add(1);
+                *col = *col + 1;
+                if *col >= width {
+                    *col = 0;
+                    *row += 1;
+                    if process_func.is_some() {
+                        if *row <= last_row {
+                            process_func.expect("process_func is not set")(
+                                &mut *dec, *row, /* wait_for_biggest_batch= */ 1,
+                            );
+                        }
+                    }
+                    if !color_cache.is_null() {
+                        while *last_cached < *src {
+                            vp8l_color_cache_insert(&*color_cache, **last_cached);
+                            *last_cached = (*last_cached).add(1);
+                        }
+                    }
+                    shift_window_32b(
+                        dec,
+                        data,
+                        window_limit,
+                        !color_cache.is_null(),
+                        src,
+                        last_cached,
+                        src_end_offset,
+                        src_last_offset,
+                    );
+                    *src_stop = data.add((*src_last_offset).clamp(0, data_limit_offset) as usize);
+                }
+            }
+        }
+
+        let mut src_stop = data.add(src_last_offset.clamp(0, data_limit_offset) as usize);
+
+        // Fast path: register-cached LSB-aligned 64-bit bit window with branchless 32-bit
+        // refills while at least 20 bytes remain in the input buffer (EOS impossible).
+        macro_rules! refill_fast {
+            ($bits:expr, $bits_left:expr, $buf_ptr:expr) => {{
+                let need = $bits_left <= 32;
+                let next32 = u32::from_le(ptr::read_unaligned($buf_ptr as *const u32)) as u64;
+                let shifted = next32.wrapping_shl($bits_left);
+                if need {
+                    $bits |= shifted;
+                }
+                $buf_ptr = $buf_ptr.add((need as usize) << 2);
+                $bits_left += (need as u32) << 5;
+            }};
+        }
+        macro_rules! read_symbol_fast {
+            ($table:expr, $bits:expr, $bits_left:expr) => {{
+                let mut t = ($table).add(($bits as usize) & HUFFMAN_TABLE_MASK as usize);
+                let mut nbits = (*t).bits as u32;
+                let mut sym = (*t).value as c_int;
+                if nbits > HUFFMAN_TABLE_BITS {
+                    $bits >>= HUFFMAN_TABLE_BITS;
+                    $bits_left -= HUFFMAN_TABLE_BITS;
+                    t = t.add(
+                        sym as usize
+                            + (($bits as usize)
+                                & ((1usize << (nbits - HUFFMAN_TABLE_BITS)) - 1)),
+                    );
+                    nbits = (*t).bits as u32;
+                    sym = (*t).value as c_int;
+                }
+                $bits >>= nbits;
+                $bits_left -= nbits;
+                sym
+            }};
+        }
+        macro_rules! read_copy_val_fast {
+            ($sym:expr, $bits:expr, $bits_left:expr) => {{
+                let s = $sym;
+                if s < 4 {
+                    s + 1
+                } else {
+                    let extra_bits = ((s - 2) >> 1) as u32;
+                    let offset = (2 + (s & 1)) << extra_bits;
+                    let extra = ($bits as u32) & ((1u32 << extra_bits) - 1);
+                    $bits >>= extra_bits;
+                    $bits_left -= extra_bits;
+                    offset + extra as c_int + 1
+                }
+            }};
+        }
+
+        if br.eos == 0 && br.pos >= 8 && br.len >= 20 && br.pos <= br.len - 20 {
+            while br.bit_pos >= 32 && br.pos <= br.len - 20 {
+                vp8l_fill_bit_window(br);
+            }
+            if br.eos == 0 && br.bit_pos >= 0 && br.bit_pos < 32 && br.pos <= br.len - 20 {
+                let fast_buf_end = br.buf.add(br.len - 20);
+                let mut bits: u64 = br.val >> (br.bit_pos as u32);
+                let mut bits_left: u32 = (64 - br.bit_pos) as u32;
+                let mut buf_ptr: *const u8 = br.buf.add(br.pos);
+
+                while src < src_stop && buf_ptr <= fast_buf_end {
+                    if row >= next_sync_row {
+                        refill_fast!(bits, bits_left, buf_ptr);
+                        let bp = 64 - bits_left;
+                        br.val = bits << bp;
+                        br.bit_pos = bp as c_int;
+                        br.pos = buf_ptr.offset_from(br.buf) as usize;
+                        let last_pixel = get_absolute_offset(dec, src.offset_from(data));
+                        save_state(&mut *dec, last_pixel);
+                        next_sync_row = row + SYNC_EVERY_N_ROWS;
+                    }
+                    if (col & mask) == 0 {
+                        htree_group = get_htree_group_for_pos(hdr, col, row);
+                    }
+                    debug_assert!(!htree_group.is_null());
+                    if (*htree_group).is_trivial_code != 0 {
+                        *src = (*htree_group).literal_arb;
+                        advance_by_one(
+                            &mut src,
+                            &mut col,
+                            &mut row,
+                            width,
+                            last_row,
+                            &process_func,
+                            color_cache,
+                            dec,
+                            &mut last_cached,
+                            data,
+                            window_limit,
+                            &mut src_end_offset,
+                            &mut src_last_offset,
+                            &mut src_stop,
+                            data_limit_offset,
+                        );
+                        continue;
+                    }
+                    refill_fast!(bits, bits_left, buf_ptr);
+                    let mut code = if !(*htree_group).packed_table.is_null() {
+                        let entry = &*(*htree_group)
+                            .packed_table
+                            .add((bits as usize) & (HUFFMAN_PACKED_TABLE_SIZE - 1));
+                        if entry.bits < BITS_SPECIAL_MARKER {
+                            let nb = entry.bits as u32;
+                            bits >>= nb;
+                            bits_left -= nb;
+                            *src = entry.value;
+                            advance_by_one(
+                                &mut src,
+                                &mut col,
+                                &mut row,
+                                width,
+                                last_row,
+                                &process_func,
+                                color_cache,
+                                dec,
+                                &mut last_cached,
+                                data,
+                                window_limit,
+                                &mut src_end_offset,
+                                &mut src_last_offset,
+                                &mut src_stop,
+                                data_limit_offset,
+                            );
+                            continue;
+                        } else {
+                            let nb = (entry.bits - BITS_SPECIAL_MARKER) as u32;
+                            bits >>= nb;
+                            bits_left -= nb;
+                            entry.value as c_int
+                        }
+                    } else {
+                        read_symbol_fast!(
+                            (*htree_group).htrees[HuffIndex::GREEN as usize],
+                            bits,
+                            bits_left
+                        )
+                    };
+
+                    // Literal
+                    if code < NUM_LITERAL_CODES as c_int {
+                        if (*htree_group).is_trivial_literal != 0 {
+                            *src = (*htree_group).literal_arb | ((code as u32) << 8);
+                            advance_by_one(
+                                &mut src,
+                                &mut col,
+                                &mut row,
+                                width,
+                                last_row,
+                                &process_func,
+                                color_cache,
+                                dec,
+                                &mut last_cached,
+                                data,
+                                window_limit,
+                                &mut src_end_offset,
+                                &mut src_last_offset,
+                                &mut src_stop,
+                                data_limit_offset,
+                            );
+                            continue;
+                        }
+                        // Decode a run of literals within the current Huffman tile and row,
+                        // handing off any non-literal GREEN symbol directly without rewinding.
+                        let tile_end_col = (col | mask) as u32;
+                        let max_col = if tile_end_col < (width - 1) as u32 {
+                            tile_end_col as c_int
+                        } else {
+                            width - 1
+                        };
+                        let max_end = src.add((max_col - col) as usize);
+                        let last_valid = src_stop.sub(1);
+                        let fast_end = if max_end < last_valid { max_end } else { last_valid };
+                        let green_t = (*htree_group).htrees[HuffIndex::GREEN as usize];
+                        let red_t = (*htree_group).htrees[HuffIndex::RED as usize];
+                        let blue_t = (*htree_group).htrees[HuffIndex::BLUE as usize];
+                        let start_src = src;
+
+                        if (*htree_group).is_trivial_alpha != 0 {
+                            let alpha_shifted = (*htree_group).literal_arb << 24;
+                            loop {
+                                let red = read_symbol_fast!(red_t, bits, bits_left);
+                                refill_fast!(bits, bits_left, buf_ptr);
+                                let blue = read_symbol_fast!(blue_t, bits, bits_left);
+                                *src = alpha_shifted
+                                    | ((red as u32) << 16)
+                                    | ((code as u32) << 8)
+                                    | (blue as u32);
+                                if src >= fast_end || buf_ptr > fast_buf_end {
+                                    code = -1;
+                                    break;
+                                }
+                                refill_fast!(bits, bits_left, buf_ptr);
+                                code = read_symbol_fast!(green_t, bits, bits_left);
+                                src = src.add(1);
+                                if code >= NUM_LITERAL_CODES as c_int {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let alpha_t = (*htree_group).htrees[HuffIndex::ALPHA as usize];
+                            loop {
+                                let red = read_symbol_fast!(red_t, bits, bits_left);
+                                refill_fast!(bits, bits_left, buf_ptr);
+                                let blue = read_symbol_fast!(blue_t, bits, bits_left);
+                                let alpha = read_symbol_fast!(alpha_t, bits, bits_left);
+                                *src = ((alpha as u32) << 24)
+                                    | ((red as u32) << 16)
+                                    | ((code as u32) << 8)
+                                    | (blue as u32);
+                                if src >= fast_end || buf_ptr > fast_buf_end {
+                                    code = -1;
+                                    break;
+                                }
+                                refill_fast!(bits, bits_left, buf_ptr);
+                                code = read_symbol_fast!(green_t, bits, bits_left);
+                                src = src.add(1);
+                                if code >= NUM_LITERAL_CODES as c_int {
+                                    break;
+                                }
                             }
                         }
+                        col += src.offset_from(start_src) as c_int;
+                        if code < 0 {
+                            advance_by_one(
+                                &mut src,
+                                &mut col,
+                                &mut row,
+                                width,
+                                last_row,
+                                &process_func,
+                                color_cache,
+                                dec,
+                                &mut last_cached,
+                                data,
+                                window_limit,
+                                &mut src_end_offset,
+                                &mut src_last_offset,
+                                &mut src_stop,
+                                data_limit_offset,
+                            );
+                            continue;
+                        }
+                    }
+
+                    // Backward reference
+                    if code < len_code_limit {
+                        let length_sym = code - NUM_LITERAL_CODES as c_int;
+                        let length = read_copy_val_fast!(length_sym, bits, bits_left);
+                        refill_fast!(bits, bits_left, buf_ptr);
+                        let dist_symbol = read_symbol_fast!(
+                            (*htree_group).htrees[HuffIndex::DIST as usize],
+                            bits,
+                            bits_left
+                        );
+                        refill_fast!(bits, bits_left, buf_ptr);
+                        let dist_code = read_copy_val_fast!(dist_symbol, bits, bits_left);
+                        let dist = plane_code_to_distance(width, dist_code);
+
+                        let src_offset = src.offset_from(data);
+                        if src_offset < dist as isize
+                            || src_end_offset - src_offset < length as isize
+                        {
+                            return vp8l_set_error(dec, VP8StatusCode::Vp8StatusBitstreamError);
+                        }
+                        debug_assert!(src_offset + length as isize <= data_limit_offset);
+                        copy_block_32b(src, dist, length);
+                        src = src.add(length as usize);
+                        col += length;
+                        while col >= width {
+                            col -= width;
+                            row += 1;
+                            if process_func.is_some() {
+                                if row <= last_row {
+                                    process_func.expect("process_func is not set")(
+                                        &mut *dec, row, /* wait_for_biggest_batch= */ 1,
+                                    );
+                                }
+                            }
+                        }
+                        debug_assert!(src.offset_from(data) <= src_end_offset);
+                        if (col & mask) != 0 {
+                            htree_group = get_htree_group_for_pos(hdr, col, row);
+                        }
                         if !color_cache.is_null() {
-                            while *last_cached < *src {
-                                vp8l_color_cache_insert(&*color_cache, **last_cached);
-                                *last_cached = (*last_cached).add(1);
+                            while last_cached < src {
+                                vp8l_color_cache_insert(&*color_cache, *last_cached);
+                                last_cached = last_cached.add(1);
                             }
                         }
                         shift_window_32b(
@@ -2236,14 +2576,61 @@ unsafe fn decode_image_data(
                             data,
                             window_limit,
                             !color_cache.is_null(),
-                            src,
-                            last_cached,
-                            src_end_offset,
-                            src_last_offset,
+                            &mut src,
+                            &mut last_cached,
+                            &mut src_end_offset,
+                            &mut src_last_offset,
                         );
+                        src_stop = data.add(src_last_offset.clamp(0, data_limit_offset) as usize);
+                    } else if code < color_cache_limit as c_int {
+                        // Color cache
+                        let key = code - len_code_limit as c_int;
+                        debug_assert!(!color_cache.is_null());
+                        while last_cached < src {
+                            vp8l_color_cache_insert(&*color_cache, *last_cached);
+                            last_cached = last_cached.add(1);
+                        }
+                        *src = vp8l_color_cache_lookup(&*color_cache, key as u32);
+                        advance_by_one(
+                            &mut src,
+                            &mut col,
+                            &mut row,
+                            width,
+                            last_row,
+                            &process_func,
+                            color_cache,
+                            dec,
+                            &mut last_cached,
+                            data,
+                            window_limit,
+                            &mut src_end_offset,
+                            &mut src_last_offset,
+                            &mut src_stop,
+                            data_limit_offset,
+                        );
+                    } else {
+                        // Not reached
+                        return vp8l_set_error(dec, VP8StatusCode::Vp8StatusBitstreamError);
                     }
                 }
+
+                // Sync register-cached bit reader back to `br` before tail loop / exit.
+                if buf_ptr <= br.buf.add(br.len - 4) {
+                    refill_fast!(bits, bits_left, buf_ptr);
+                }
+                if bits_left == 0 {
+                    br.val = 0;
+                    br.bit_pos = 64;
+                } else {
+                    let bp = 64 - bits_left;
+                    br.val = bits << bp;
+                    br.bit_pos = bp as c_int;
+                }
+                br.pos = buf_ptr.offset_from(br.buf) as usize;
             }
+        }
+
+        while src.offset_from(data) < src_last_offset {
 
             if row >= next_sync_row {
                 let last_pixel = get_absolute_offset(dec, src.offset_from(data));
@@ -2273,6 +2660,8 @@ unsafe fn decode_image_data(
                     window_limit,
                     &mut src_end_offset,
                     &mut src_last_offset,
+                    &mut src_stop,
+                    data_limit_offset,
                 );
                 continue;
             }
@@ -2297,6 +2686,8 @@ unsafe fn decode_image_data(
                         window_limit,
                         &mut src_end_offset,
                         &mut src_last_offset,
+                        &mut src_stop,
+                        data_limit_offset,
                     );
                     continue;
                 }
@@ -2359,6 +2750,8 @@ unsafe fn decode_image_data(
                     window_limit,
                     &mut src_end_offset,
                     &mut src_last_offset,
+                    &mut src_stop,
+                    data_limit_offset,
                 );
                 continue;
             // Backward reference
@@ -2442,6 +2835,8 @@ unsafe fn decode_image_data(
                     window_limit,
                     &mut src_end_offset,
                     &mut src_last_offset,
+                    &mut src_stop,
+                    data_limit_offset,
                 );
                 continue;
             } else {

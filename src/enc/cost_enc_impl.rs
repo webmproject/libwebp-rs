@@ -8,10 +8,10 @@
 //! Cost tables for level and modes
 
 use crate::dec::{NUM_BANDS, NUM_BMODES, NUM_CTX, NUM_PROBAS, NUM_TYPES};
-use crate::dsp::{get_vp8_residual_cost, get_vp8_set_residual_coeffs, VP8_ENC_BANDS};
+use crate::dsp::{VP8_ENC_BANDS, VP8_LEVEL_FIXED_COSTS};
 use crate::enc::{
-    vp8_bit_cost, vp8_iterator_nz_to_bytes, vp8_record_stats, ProbaT, VP8EncIterator, VP8EncProba,
-    VP8Encoder, VP8ModeScore, VP8Residual, MAX_VARIABLE_LEVEL,
+    vp8_bit_cost, vp8_iterator_nz_to_bytes, vp8_record_stats, ProbaArray, ProbaT, VP8EncIterator,
+    VP8EncProba, VP8Encoder, VP8ModeScore, VP8Residual, MAX_LEVEL, MAX_VARIABLE_LEVEL,
 };
 use libc::c_int;
 
@@ -91,6 +91,7 @@ const VP8_LEVEL_CODES: [[u16; 2]; MAX_VARIABLE_LEVEL] = [
     [0x153, 0x153],
 ];
 
+#[allow(dead_code)]
 fn variable_level_cost(level: c_int, probas: &[u8]) -> c_int {
     let mut pattern = VP8_LEVEL_CODES[level as usize - 1][0];
     let mut bits = VP8_LEVEL_CODES[level as usize - 1][1];
@@ -112,39 +113,63 @@ fn variable_level_cost(level: c_int, probas: &[u8]) -> c_int {
 
 /// Level cost calculations
 pub unsafe fn vp8_calculate_level_costs(proba: *mut VP8EncProba) {
-    if unsafe { (*proba).dirty } == 0 {
-        return; // nothing to do.
-    }
-
-    for ctype in 0..NUM_TYPES {
-        for band in 0..NUM_BANDS {
-            for ctx in 0..NUM_CTX {
-                let p = unsafe { (*proba).coeffs[ctype as usize][band as usize][ctx as usize] };
-                let table = unsafe {
-                    &mut (*proba).level_cost[ctype as usize][band as usize][ctx as usize]
-                };
-                let cost0 = if ctx > 0 { vp8_bit_cost(1, p[0]) } else { 0 };
-                let cost_base = vp8_bit_cost(1, p[1]) + cost0;
-                table[0] = (vp8_bit_cost(0, p[1]) + cost0) as u16;
-                for v in 1..=MAX_VARIABLE_LEVEL {
-                    table[v] = (cost_base + variable_level_cost(v as c_int, &p)) as u16;
-                }
-                // Starting at level 67 and up, the variable part of the cost is
-                // actually constant.
-            }
-        }
-        for n in 0..16 {
-            // replicate bands. We don't need to sentinel.
-            for ctx in 0..NUM_CTX {
-                unsafe {
-                    (*proba).remapped_costs[ctype as usize][n][ctx as usize] = (*proba).level_cost
-                        [ctype as usize][VP8_ENC_BANDS[n] as usize][ctx as usize]
-                        .as_mut_ptr();
-                }
-            }
-        }
-    }
     unsafe {
+        if (*proba).dirty == 0 {
+            return; // nothing to do.
+        }
+
+        for ctype in 0..NUM_TYPES as usize {
+            for band in 0..NUM_BANDS as usize {
+                for ctx in 0..NUM_CTX as usize {
+                    let p = (*proba).coeffs[ctype][band][ctx];
+                    let table = &mut (*proba).level_cost[ctype][band][ctx];
+                    let cost0 = if ctx > 0 { vp8_bit_cost(1, p[0]) } else { 0 };
+                    let cost_base = vp8_bit_cost(1, p[1]) + cost0;
+                    table[0] = (vp8_bit_cost(0, p[1]) + cost0) as u16;
+
+                    // Compute the 10 unique variable-cost tree leaves directly instead of
+                    // looping over all 67 levels.
+                    table[1] = (cost_base + vp8_bit_cost(0, p[2])) as u16;
+                    let c2 = cost_base + vp8_bit_cost(1, p[2]);
+
+                    let c3_0 = c2 + vp8_bit_cost(0, p[3]);
+                    table[2] = (c3_0 + vp8_bit_cost(0, p[4])) as u16;
+                    let c4_1 = c3_0 + vp8_bit_cost(1, p[4]);
+                    table[3] = (c4_1 + vp8_bit_cost(0, p[5])) as u16;
+                    table[4] = (c4_1 + vp8_bit_cost(1, p[5])) as u16;
+
+                    let c3_1 = c2 + vp8_bit_cost(1, p[3]);
+                    let c6_0 = c3_1 + vp8_bit_cost(0, p[6]);
+                    let v5_6 = (c6_0 + vp8_bit_cost(0, p[7])) as u16;
+                    table[5] = v5_6;
+                    table[6] = v5_6;
+                    let v7_10 = (c6_0 + vp8_bit_cost(1, p[7])) as u16;
+                    table[7..=10].fill(v7_10);
+
+                    let c6_1 = c3_1 + vp8_bit_cost(1, p[6]);
+                    let c8_0 = c6_1 + vp8_bit_cost(0, p[8]);
+                    let v11_18 = (c8_0 + vp8_bit_cost(0, p[9])) as u16;
+                    table[11..=18].fill(v11_18);
+                    let v19_34 = (c8_0 + vp8_bit_cost(1, p[9])) as u16;
+                    table[19..=34].fill(v19_34);
+
+                    let c8_1 = c6_1 + vp8_bit_cost(1, p[8]);
+                    let v35_66 = (c8_1 + vp8_bit_cost(0, p[10])) as u16;
+                    table[35..=66].fill(v35_66);
+                    table[67] = (c8_1 + vp8_bit_cost(1, p[10])) as u16;
+                    // Starting at level 67 and up, the variable part of the cost is
+                    // actually constant.
+                }
+            }
+            for n in 0..16 {
+                // replicate bands. We don't need to sentinel.
+                let band = VP8_ENC_BANDS[n] as usize;
+                for ctx in 0..NUM_CTX as usize {
+                    (*proba).remapped_costs[ctype][n][ctx] =
+                        (*proba).level_cost[ctype][band][ctx].as_mut_ptr();
+                }
+            }
+        }
         (*proba).dirty = 0;
     }
 }
@@ -302,83 +327,212 @@ pub unsafe fn vp8_init_residual(
 //------------------------------------------------------------------------------
 // Mode costs
 
-/// Rate calculation
-pub unsafe fn vp8_get_cost_luma4(it: *mut VP8EncIterator, levels: *const i16) -> c_int {
-    let x = unsafe { (*it).i4 & 3 };
-    let y = unsafe { (*it).i4 >> 2 };
-    let mut res = VP8Residual::default();
-    let enc = unsafe { (*it).enc };
-    let mut r = 0;
-
+/// Fast residual cost calculation when the caller already verified `coeffs` is non-zero
+/// and computed `last` via SIMD bitmask/LZCNT.
+#[inline(always)]
+pub(crate) unsafe fn residual_cost_block_known_last<const FIRST: usize>(
+    ctx0: usize,
+    coeffs: *const i16,
+    last: usize,
+    prob: *const ProbaArray,
+    costs: *const [*mut u16; NUM_CTX as usize],
+) -> c_int {
     unsafe {
-        vp8_init_residual(0, 3, enc, &mut res);
-        let ctx = (*it).top_nz[x as usize] + (*it).left_nz[y as usize];
-        get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(levels, &mut res);
-        r += get_vp8_residual_cost().expect("VP8GetResidualCost must be set")(ctx, &res);
+        let p0 = *(*prob.add(FIRST)).get_unchecked(ctx0).get_unchecked(0);
+        let mut cost = if ctx0 == 0 { vp8_bit_cost(1, p0) } else { 0 };
+        let mut t = *(*costs.add(FIRST)).get_unchecked(ctx0);
+        let mut n = FIRST;
+        while n < last {
+            let v = (*coeffs.add(n)).unsigned_abs() as usize;
+            let clamped = v.min(MAX_VARIABLE_LEVEL);
+            let flevel = v.min(MAX_LEVEL);
+            cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int
+                + *t.add(clamped) as c_int;
+            let ctx = v.min(2);
+            n += 1;
+            t = *(*costs.add(n)).get_unchecked(ctx);
+        }
+        let v = (*coeffs.add(last)).unsigned_abs() as usize;
+        let clamped = v.min(MAX_VARIABLE_LEVEL);
+        let flevel = v.min(MAX_LEVEL);
+        cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int + *t.add(clamped) as c_int;
+        if last < 15 {
+            let b = usize::from(*VP8_ENC_BANDS.get_unchecked(last + 1));
+            let ctx = if v == 1 { 1 } else { 2 };
+            let last_p0 = *(*prob.add(b)).get_unchecked(ctx).get_unchecked(0);
+            cost += vp8_bit_cost(0, last_p0);
+        }
+        cost
     }
-    r
+}
+
+/// Fused single-pass residual cost calculation: finds the last non-zero coefficient and
+/// accumulates the exact VP8 residual bit cost without VP8Residual setup, indirect dispatch,
+/// or stack-spill STLF stalls. Returns `(cost, is_nonzero)`.
+#[inline(always)]
+unsafe fn residual_cost_block<const FIRST: usize>(
+    ctx0: usize,
+    coeffs: *const i16,
+    prob: *const ProbaArray,
+    costs: *const [*mut u16; NUM_CTX as usize],
+) -> (c_int, c_int) {
+    unsafe {
+        let p0 = *(*prob.add(FIRST)).get_unchecked(ctx0).get_unchecked(0);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let last = {
+            use std::arch::x86_64::{
+                __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_packs_epi16,
+                _mm_setzero_si128,
+            };
+            let c0 = _mm_loadu_si128(coeffs.cast::<__m128i>());
+            let c1 = _mm_loadu_si128(coeffs.add(8).cast::<__m128i>());
+            let zero = _mm_setzero_si128();
+            let m0 = _mm_packs_epi16(c0, c1);
+            let m1 = _mm_cmpeq_epi8(m0, zero);
+            let mask = 0x0000ffffu32 ^ (_mm_movemask_epi8(m1) as u32);
+            if mask == 0 {
+                return (vp8_bit_cost(0, p0), 0);
+            }
+            (31 - mask.leading_zeros()) as usize
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let last = {
+            let mut l: c_int = -1;
+            let mut i = 15isize;
+            while i >= FIRST as isize {
+                if *coeffs.offset(i) != 0 {
+                    l = i as c_int;
+                    break;
+                }
+                i -= 1;
+            }
+            if l < 0 {
+                return (vp8_bit_cost(0, p0), 0);
+            }
+            l as usize
+        };
+
+        let mut cost = if ctx0 == 0 { vp8_bit_cost(1, p0) } else { 0 };
+        let mut t = *(*costs.add(FIRST)).get_unchecked(ctx0);
+        let mut n = FIRST;
+        while n < last {
+            let v = (*coeffs.add(n)).unsigned_abs() as usize;
+            let clamped = v.min(MAX_VARIABLE_LEVEL);
+            let flevel = v.min(MAX_LEVEL);
+            cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int
+                + *t.add(clamped) as c_int;
+            let ctx = v.min(2);
+            n += 1;
+            t = *(*costs.add(n)).get_unchecked(ctx);
+        }
+        let v = (*coeffs.add(last)).unsigned_abs() as usize;
+        let clamped = v.min(MAX_VARIABLE_LEVEL);
+        let flevel = v.min(MAX_LEVEL);
+        cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int + *t.add(clamped) as c_int;
+        if last < 15 {
+            let b = usize::from(*VP8_ENC_BANDS.get_unchecked(last + 1));
+            let ctx = if v == 1 { 1 } else { 2 };
+            let last_p0 = *(*prob.add(b)).get_unchecked(ctx).get_unchecked(0);
+            cost += vp8_bit_cost(0, last_p0);
+        }
+        (cost, 1)
+    }
+}
+
+/// Rate calculation
+#[inline(always)]
+pub unsafe fn vp8_get_cost_luma4(it: *mut VP8EncIterator, levels: *const i16) -> c_int {
+    unsafe {
+        let x = ((*it).i4 & 3) as usize;
+        let y = ((*it).i4 >> 2) as usize;
+        let enc = (*it).enc;
+        let prob = (*enc).proba.coeffs[3].as_ptr();
+        let costs = (*enc).proba.remapped_costs[3].as_ptr();
+        let ctx = ((*it).top_nz[x] + (*it).left_nz[y]) as usize;
+        residual_cost_block::<0>(ctx, levels, prob, costs).0
+    }
 }
 
 /// Rate calculation
 pub unsafe fn vp8_get_cost_luma16(it: *mut VP8EncIterator, rd: *const VP8ModeScore) -> c_int {
-    let mut res = VP8Residual::default();
-    let enc = unsafe { (*it).enc };
-    let set_residual_coeffs =
-        get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set");
-    let get_residual_cost = get_vp8_residual_cost().expect("VP8GetResidualCost must be set");
-    let mut r = 0;
-
     unsafe {
+        let enc = (*it).enc;
         vp8_iterator_nz_to_bytes(it); // re-import the non-zero context
-                                      // DC
-        vp8_init_residual(0, 1, enc, &mut res);
-        set_residual_coeffs((*rd).y_dc_levels.as_ptr(), &mut res);
-        r += get_residual_cost((*it).top_nz[8] + (*it).left_nz[8], &res);
+
+        // DC
+        let dc_prob = (*enc).proba.coeffs[1].as_ptr();
+        let dc_costs = (*enc).proba.remapped_costs[1].as_ptr();
+        let dc_ctx = ((*it).top_nz[8] + (*it).left_nz[8]) as usize;
+        let mut r = residual_cost_block::<0>(dc_ctx, (*rd).y_dc_levels.as_ptr(), dc_prob, dc_costs).0;
 
         // AC
-        vp8_init_residual(1, 0, enc, &mut res);
-    }
-    for y in 0..4 {
-        for x in 0..4 {
-            unsafe {
-                let ctx = (*it).top_nz[x] + (*it).left_nz[y];
-                set_residual_coeffs((*rd).y_ac_levels[x + y * 4].as_ptr(), &mut res);
-                r += get_residual_cost(ctx, &res);
-                (*it).top_nz[x] = (res.last >= 0) as c_int;
-                (*it).left_nz[y] = (*it).top_nz[x];
+        let ac_prob = (*enc).proba.coeffs[0].as_ptr();
+        let ac_costs = (*enc).proba.remapped_costs[0].as_ptr();
+        let mut top_nz = [(*it).top_nz[0], (*it).top_nz[1], (*it).top_nz[2], (*it).top_nz[3]];
+        for y in 0..4 {
+            let mut left = (*it).left_nz[y];
+            for x in 0..4 {
+                let ctx = (top_nz[x] + left) as usize;
+                let (c, nz) = residual_cost_block::<1>(
+                    ctx,
+                    (*rd).y_ac_levels[x + y * 4].as_ptr(),
+                    ac_prob,
+                    ac_costs,
+                );
+                r += c;
+                top_nz[x] = nz;
+                left = nz;
             }
+            (*it).left_nz[y] = left;
         }
+        (*it).top_nz[0] = top_nz[0];
+        (*it).top_nz[1] = top_nz[1];
+        (*it).top_nz[2] = top_nz[2];
+        (*it).top_nz[3] = top_nz[3];
+        r
     }
-    r
 }
 
 /// Rate calculation
 pub unsafe fn vp8_get_cost_uv(it: *mut VP8EncIterator, rd: *const VP8ModeScore) -> c_int {
-    let mut res = VP8Residual::default();
-    let enc = unsafe { (*it).enc };
-    let set_residual_coeffs =
-        get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set");
-    let get_residual_cost = get_vp8_residual_cost().expect("VP8GetResidualCost must be set");
-    let mut r = 0;
-
     unsafe {
+        let enc = (*it).enc;
         vp8_iterator_nz_to_bytes(it); // re-import the non-zero context
-        vp8_init_residual(0, 2, enc, &mut res);
-    }
-    for ch in (0..=2).step_by(2) {
-        for y in 0..2 {
-            for x in 0..2 {
-                unsafe {
-                    let ctx = (*it).top_nz[4 + ch + x] + (*it).left_nz[4 + ch + y];
-                    set_residual_coeffs((*rd).uv_levels[ch * 2 + x + y * 2].as_ptr(), &mut res);
-                    r += get_residual_cost(ctx, &res);
-                    (*it).top_nz[4 + ch + x] = (res.last >= 0) as c_int;
-                    (*it).left_nz[4 + ch + y] = (*it).top_nz[4 + ch + x];
-                }
+        let uv_prob = (*enc).proba.coeffs[2].as_ptr();
+        let uv_costs = (*enc).proba.remapped_costs[2].as_ptr();
+        let mut r = 0;
+
+        for ch in (0..=2).step_by(2) {
+            let mut top0 = (*it).top_nz[4 + ch];
+            let mut top1 = (*it).top_nz[4 + ch + 1];
+            for y in 0..2 {
+                let mut left = (*it).left_nz[4 + ch + y];
+                let base = ch * 2 + y * 2;
+                let (c0, nz0) = residual_cost_block::<0>(
+                    (top0 + left) as usize,
+                    (*rd).uv_levels[base].as_ptr(),
+                    uv_prob,
+                    uv_costs,
+                );
+                r += c0;
+                top0 = nz0;
+                left = nz0;
+
+                let (c1, nz1) = residual_cost_block::<0>(
+                    (top1 + left) as usize,
+                    (*rd).uv_levels[base + 1].as_ptr(),
+                    uv_prob,
+                    uv_costs,
+                );
+                r += c1;
+                top1 = nz1;
+                (*it).left_nz[4 + ch + y] = nz1;
             }
+            (*it).top_nz[4 + ch] = top0;
+            (*it).top_nz[4 + ch + 1] = top1;
         }
+        r
     }
-    r
 }
 
 //------------------------------------------------------------------------------

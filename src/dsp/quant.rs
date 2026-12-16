@@ -7,7 +7,6 @@
 // TODO: b/425837989 - This is only used in enc/quant_enc.rs, so we could move this file to enc/
 use crate::dsp::BPS;
 use libc::c_int;
-use std::ptr;
 
 #[cfg(target_feature = "neon")]
 #[inline(always)]
@@ -59,36 +58,88 @@ pub fn is_flat(mut levels: *const i16, num_blocks: c_int, thresh: c_int) -> bool
 #[cfg(not(target_feature = "neon"))]
 #[inline(always)]
 pub fn is_flat(mut levels: *const i16, num_blocks: c_int, thresh: c_int) -> bool {
-    let mut score = 0;
-    for b in 0..num_blocks {
-        // TODO(skal): refine positional scoring?
-        for i in 1..16 {
-            // omit DC, we're only interested in AC
-            if unsafe { *levels.add(i) } != 0 {
-                score += 1;
+    unsafe {
+        #[cfg(target_feature = "sse2")]
+        {
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::*;
+
+            if num_blocks <= 0 {
+                return true;
             }
-            if score > thresh {
-                return false;
+            let zero = _mm_setzero_si128();
+            // Exclude DC (lane 0) and count non-zero AC coefficients (lanes 1..15).
+            let ac_ones = _mm_set_epi8(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0);
+            let mut sum = zero;
+            for _ in 0..num_blocks {
+                let a0 = _mm_loadu_si128(levels as *const __m128i);
+                let a1 = _mm_loadu_si128(levels.add(8) as *const __m128i);
+                let eq0 = _mm_cmpeq_epi16(a0, zero);
+                let eq1 = _mm_cmpeq_epi16(a1, zero);
+                let eq = _mm_packs_epi16(eq0, eq1);
+                let nz = _mm_andnot_si128(eq, ac_ones);
+                sum = _mm_add_epi32(sum, _mm_sad_epu8(nz, zero));
+                levels = levels.add(16);
             }
+            let hi = _mm_unpackhi_epi64(sum, sum);
+            let score = _mm_cvtsi128_si32(_mm_add_epi32(sum, hi));
+            score <= thresh
         }
-        levels = unsafe { levels.add(16) };
+        #[cfg(not(target_feature = "sse2"))]
+        {
+            let mut score = 0;
+            for _ in 0..num_blocks {
+                // TODO(skal): refine positional scoring?
+                for i in 1..16 {
+                    // omit DC, we're only interested in AC
+                    if *levels.add(i) != 0 {
+                        score += 1;
+                    }
+                    if score > thresh {
+                        return false;
+                    }
+                }
+                levels = levels.add(16);
+            }
+            true
+        }
     }
-    return true;
 }
 
 #[inline(always)]
 pub fn is_flat_source_16(mut src: *const u8) -> bool {
     unsafe {
-        let mut v = *src as u32 * 0x01010101u32;
-        for i in 0..16 {
-            if (libc::memcmp(src.add(0).cast(), ptr::from_mut(&mut v).cast(), 4) != 0
-                || libc::memcmp(src.add(4).cast(), ptr::from_mut(&mut v).cast(), 4) != 0
-                || libc::memcmp(src.add(8).cast(), ptr::from_mut(&mut v).cast(), 4) != 0
-                || libc::memcmp(src.add(12).cast(), ptr::from_mut(&mut v).cast(), 4) != 0)
-            {
-                return false;
+        #[cfg(target_feature = "sse2")]
+        {
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::*;
+
+            let v = _mm_set1_epi8(*src as i8);
+            for _ in 0..16 {
+                let row = _mm_loadu_si128(src as *const __m128i);
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(row, v)) != 0xffff {
+                    return false;
+                }
+                src = src.add(BPS as usize);
             }
-            src = src.add(BPS as usize);
+        }
+        #[cfg(not(target_feature = "sse2"))]
+        {
+            let mut v = *src as u32 * 0x01010101u32;
+            for _ in 0..16 {
+                if libc::memcmp(src.add(0).cast(), std::ptr::from_mut(&mut v).cast(), 4) != 0
+                    || libc::memcmp(src.add(4).cast(), std::ptr::from_mut(&mut v).cast(), 4) != 0
+                    || libc::memcmp(src.add(8).cast(), std::ptr::from_mut(&mut v).cast(), 4) != 0
+                    || libc::memcmp(src.add(12).cast(), std::ptr::from_mut(&mut v).cast(), 4) != 0
+                {
+                    return false;
+                }
+                src = src.add(BPS as usize);
+            }
         }
     }
     true

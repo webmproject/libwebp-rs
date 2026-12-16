@@ -10,7 +10,11 @@
 #![allow(edition_2024_expr_fragment_specifier)]
 
 #[cfg(target_feature = "sse2")]
-use crate::dsp::{vp8_planar_to24b_sse2, vp8l_32b_to_planar_sse2, _MM_SHUFFLE};
+use crate::dsp::{
+    convert_bgra_to_bgr_avx2, convert_bgra_to_rgb_avx2, convert_bgra_to_rgba_avx2,
+    get_vp8_cpu_info, vp8_planar_to24b_sse2, vp8l_32b_to_planar_sse2, CPUFeature, WEBP_USE_AVX2,
+    _MM_SHUFFLE,
+};
 use crate::dsp::{
     vp8l_add_green_to_blue_and_red_rust, vp8l_convert_bgra_to_bgr_rust,
     vp8l_convert_bgra_to_rgb565_rust, vp8l_convert_bgra_to_rgb_rust,
@@ -29,14 +33,15 @@ use std::ptr;
 
 #[cfg(target_feature = "sse2")]
 use std::arch::x86_64::{
-    __m128i, _mm_add_epi16, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_avg_epu8,
-    _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadu_si128,
-    _mm_mulhi_epi16, _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi32,
-    _mm_set1_epi8, _mm_set_epi32, _mm_setzero_si128, _mm_shuffle_epi32, _mm_shufflehi_epi16,
-    _mm_shufflelo_epi16, _mm_slli_epi16, _mm_slli_si128, _mm_srai_epi16, _mm_srli_epi16,
-    _mm_srli_epi32, _mm_srli_epi64, _mm_srli_si128, _mm_storel_epi64, _mm_storeu_si128,
-    _mm_sub_epi16, _mm_sub_epi8, _mm_subs_epu8, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-    _mm_unpackhi_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_unpacklo_epi8, _mm_xor_si128,
+    __m128i, _mm_add_epi16, _mm_add_epi8, _mm_adds_epu8, _mm_and_si128, _mm_andnot_si128,
+    _mm_avg_epu8, _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cvtsi128_si32, _mm_cvtsi32_si128,
+    _mm_loadu_si128, _mm_mulhi_epi16, _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16,
+    _mm_sad_epu8, _mm_set1_epi32, _mm_set1_epi8, _mm_set_epi32, _mm_setzero_si128,
+    _mm_shuffle_epi32, _mm_shufflehi_epi16, _mm_shufflelo_epi16, _mm_slli_epi16, _mm_slli_si128,
+    _mm_srai_epi16, _mm_srli_epi16, _mm_srli_epi32, _mm_srli_epi64, _mm_srli_si128,
+    _mm_storel_epi64, _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi8, _mm_subs_epu8,
+    _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpackhi_epi8, _mm_unpacklo_epi32,
+    _mm_unpacklo_epi64, _mm_unpacklo_epi8, _mm_xor_si128,
 };
 
 //------------------------------------------------------------------------------
@@ -119,20 +124,6 @@ unsafe fn average2_m128i(a0: &__m128i, a1: &__m128i) -> __m128i {
 
 #[inline(always)]
 #[cfg(target_feature = "sse2")]
-unsafe fn average2_uint32_sse2(a0: u32, a1: u32) -> __m128i {
-    unsafe {
-        // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
-        let ones = _mm_set1_epi8(1);
-        let a0 = _mm_cvtsi32_si128(a0 as i32);
-        let a1 = _mm_cvtsi32_si128(a1 as i32);
-        let avg1 = _mm_avg_epu8(a0, a1);
-        let one = _mm_and_si128(_mm_xor_si128(a0, a1), ones);
-        _mm_sub_epi8(avg1, one)
-    }
-}
-
-#[inline(always)]
-#[cfg(target_feature = "sse2")]
 unsafe fn average2_uint32_16_sse2(a0: u32, a1: u32) -> __m128i {
     unsafe {
         let zero = _mm_setzero_si128();
@@ -147,8 +138,10 @@ unsafe fn average2_uint32_16_sse2(a0: u32, a1: u32) -> __m128i {
 #[cfg(target_feature = "sse2")]
 unsafe fn average2_sse2(a0: u32, a1: u32) -> u32 {
     unsafe {
-        let output = average2_uint32_sse2(a0, a1);
-        _mm_cvtsi128_si32(output) as u32
+        // (a + b) >> 1 = ~pavgb(~a, ~b)
+        let a0 = _mm_cvtsi32_si128((!a0) as i32);
+        let a1 = _mm_cvtsi32_si128((!a1) as i32);
+        !(_mm_cvtsi128_si32(_mm_avg_epu8(a0, a1)) as u32)
     }
 }
 
@@ -379,25 +372,36 @@ unsafe fn predictor_add10_sse2(
     out: *mut u32, // WEBP_RESTRICT
 ) {
     unsafe {
-        let mut l = _mm_cvtsi32_si128(*out.offset(-1) as i32);
+        // Use floor((a + b) / 2) = ~pavgb(~a, ~b) and keep not_l = ~L as the
+        // loop-carried state:
+        //   not_avg = pavgb(~avg_ttr, pavgb(~L, ~TL)) = ~avg
+        //   ~L_next = ~(avg + src) = not_avg - src (mod 256 per byte)
+        let all_ones = _mm_set1_epi8(-1);
+        let mut not_l = _mm_cvtsi32_si128((!*out.offset(-1)) as i32);
         let safe_pixels = (num_pixels.max(0) & !3) as usize;
         for i in (0..safe_pixels).step_by(4) {
             let mut src = _mm_loadu_si128(in_.add(i) as *const __m128i);
-            let mut tl = _mm_loadu_si128(upper.offset(i as isize - 1) as *const __m128i);
-            let t = _mm_loadu_si128(upper.add(i) as *const __m128i);
-            let tr = _mm_loadu_si128(upper.offset(i as isize + 1) as *const __m128i);
-            let mut avg_ttr = average2_m128i(&t, &tr);
+            let mut not_tl = _mm_xor_si128(
+                _mm_loadu_si128(upper.offset(i as isize - 1) as *const __m128i),
+                all_ones,
+            );
+            let not_t = _mm_xor_si128(_mm_loadu_si128(upper.add(i) as *const __m128i), all_ones);
+            let not_tr = _mm_xor_si128(
+                _mm_loadu_si128(upper.offset(i as isize + 1) as *const __m128i),
+                all_ones,
+            );
+            let mut not_avg_ttr = _mm_avg_epu8(not_t, not_tr);
 
             for out_idx in 0..4 {
-                let avg_ltl = average2_m128i(&l, &tl);
-                let avg = average2_m128i(&avg_ttr, &avg_ltl);
-                l = _mm_add_epi8(avg, src);
-                *out.offset(i as isize + out_idx) = _mm_cvtsi128_si32(l) as u32;
+                let not_avg_ltl = _mm_avg_epu8(not_l, not_tl);
+                let not_avg = _mm_avg_epu8(not_avg_ttr, not_avg_ltl);
+                not_l = _mm_sub_epi8(not_avg, src);
+                *out.offset(i as isize + out_idx) = !(_mm_cvtsi128_si32(not_l) as u32);
 
                 if out_idx != 3 {
                     /* Rotate the pre-computed values for the next iteration. */
-                    avg_ttr = _mm_srli_si128(avg_ttr, 4);
-                    tl = _mm_srli_si128(tl, 4);
+                    not_avg_ttr = _mm_srli_si128(not_avg_ttr, 4);
+                    not_tl = _mm_srli_si128(not_tl, 4);
                     src = _mm_srli_si128(src, 4);
                 }
             }
@@ -422,12 +426,14 @@ unsafe fn predictor_add11_sse2(
     out: *mut u32, // WEBP_RESTRICT
 ) {
     unsafe {
+        let mask_lo32 = _mm_cvtsi32_si128(-1);
         let mut l = _mm_cvtsi32_si128(*out.offset(-1) as i32);
         let safe_pixels = (num_pixels.max(0) & !3) as usize;
         for i in (0..safe_pixels).step_by(4) {
-            let mut t = _mm_loadu_si128(upper.add(i) as *const __m128i);
+            let t = _mm_loadu_si128(upper.add(i) as *const __m128i);
             let mut tl = _mm_loadu_si128(upper.offset(i as isize - 1) as *const __m128i);
             let mut src = _mm_loadu_si128(in_.add(i) as *const __m128i);
+            let mut t_plus_src = _mm_add_epi8(t, src);
 
             let mut pa = {
                 // We can unpack with any value on the upper 32 bits, provided it's the
@@ -443,19 +449,20 @@ unsafe fn predictor_add11_sse2(
             };
 
             for out_idx in 0..4 {
-                let l_lo = _mm_unpacklo_epi32(l, t);
-                let tl_lo = _mm_unpacklo_epi32(tl, t);
-                let pb = _mm_sad_epu8(l_lo, tl_lo); /* pb = sum |L-TL| */
+                let tl_cur = _mm_and_si128(tl, mask_lo32);
+                let src_cur = _mm_and_si128(src, mask_lo32);
+                let t_plus_src_cur = _mm_and_si128(t_plus_src, mask_lo32);
+                let pb = _mm_sad_epu8(l, tl_cur); /* pb = sum |L-TL| */
+                let l_plus_src = _mm_add_epi8(l, src_cur);
+                let diff_lt = _mm_xor_si128(l_plus_src, t_plus_src_cur);
                 let mask = _mm_cmpgt_epi32(pb, pa);
-                let a = _mm_and_si128(mask, l);
-                let b = _mm_andnot_si128(mask, t);
-                let pred = _mm_or_si128(a, b); /* pred = (pa > b)? L : T */
-                l = _mm_add_epi8(src, pred);
+                /* l = (pb > pa) ? (L + src) : (T + src), upper bytes remain 0 */
+                l = _mm_xor_si128(t_plus_src_cur, _mm_and_si128(mask, diff_lt));
                 *out.offset(i as isize + out_idx) = _mm_cvtsi128_si32(l) as u32;
 
                 if out_idx != 3 {
                     /* Shift the pre-computed value for the next iteration. */
-                    t = _mm_srli_si128(t, 4);
+                    t_plus_src = _mm_srli_si128(t_plus_src, 4);
                     tl = _mm_srli_si128(tl, 4);
                     src = _mm_srli_si128(src, 4);
                     pa = _mm_srli_si128(pa, 4);
@@ -482,41 +489,28 @@ unsafe fn predictor_add12_sse2(
     out: *mut u32, // WEBP_RESTRICT
 ) {
     unsafe {
-        let zero = _mm_setzero_si128();
-        let l8 = _mm_cvtsi32_si128(*out.offset(-1) as i32);
-        let mut l = _mm_unpacklo_epi8(l8, zero);
+        let mut l = _mm_cvtsi32_si128(*out.offset(-1) as i32);
         let safe_pixels = (num_pixels.max(0) & !3) as usize;
         for i in (0..safe_pixels).step_by(4) {
             // Load 4 pixels at a time.
+            // clamp(L + T - TL, 0, 255) = subs_epu8(adds_epu8(L, subs_epu8(T, TL)), subs_epu8(TL, T))
             let mut src = _mm_loadu_si128(in_.add(i) as *const __m128i);
             let t = _mm_loadu_si128(upper.add(i) as *const __m128i);
-            let t_lo = _mm_unpacklo_epi8(t, zero);
-            let t_hi = _mm_unpackhi_epi8(t, zero);
             let tl = _mm_loadu_si128(upper.offset(i as isize - 1) as *const __m128i);
-            let tl_lo = _mm_unpacklo_epi8(tl, zero);
-            let tl_hi = _mm_unpackhi_epi8(tl, zero);
-            let mut diff_lo = _mm_sub_epi16(t_lo, tl_lo);
-            let mut diff_hi = _mm_sub_epi16(t_hi, tl_hi);
+            let mut pos = _mm_subs_epu8(t, tl);
+            let mut neg = _mm_subs_epu8(tl, t);
 
-            macro_rules! do_pred12 {
-                ($diff:expr, $out_idx:expr) => {
-                    let all = _mm_add_epi16(l, $diff);
-                    let alls = _mm_packus_epi16(all, all);
-                    let res = _mm_add_epi8(src, alls);
-                    *out.offset(i as isize + $out_idx) = _mm_cvtsi128_si32(res) as u32;
-                    l = _mm_unpacklo_epi8(res, zero);
-                };
+            for out_idx in 0..4 {
+                let pred = _mm_subs_epu8(_mm_adds_epu8(l, pos), neg);
+                l = _mm_add_epi8(src, pred);
+                *out.offset(i as isize + out_idx) = _mm_cvtsi128_si32(l) as u32;
+
+                if out_idx != 3 {
+                    pos = _mm_srli_si128(pos, 4);
+                    neg = _mm_srli_si128(neg, 4);
+                    src = _mm_srli_si128(src, 4);
+                }
             }
-
-            do_pred12!(diff_lo, 0);
-            diff_lo = _mm_srli_si128(diff_lo, 8);
-            src = _mm_srli_si128(src, 4);
-            do_pred12!(diff_lo, 1);
-            src = _mm_srli_si128(src, 4);
-            do_pred12!(diff_hi, 2);
-            diff_hi = _mm_srli_si128(diff_hi, 8);
-            src = _mm_srli_si128(src, 4);
-            do_pred12!(diff_hi, 3);
         }
         if safe_pixels != num_pixels as usize {
             VP8LPredictorsAdd_C[12].expect("VP8LPredictorsAdd_C[12] must be set")(
@@ -529,10 +523,66 @@ unsafe fn predictor_add12_sse2(
     }
 }
 
-/// Due to averages with integers, values cannot be accumulated in parallel for
-/// predictors 13.
+/// Predictor13: ClampedAddSubtractHalf.
 #[cfg(target_feature = "sse2")]
-generate_predictor_add!(predictor13_sse2, predictor_add13_sse2);
+unsafe fn predictor_add13_sse2(
+    in_: *const u32,
+    upper: *const u32,
+    num_pixels: c_int,
+    out: *mut u32, // WEBP_RESTRICT
+) {
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let l8 = _mm_cvtsi32_si128(*out.offset(-1) as i32);
+        let mut l = _mm_unpacklo_epi8(l8, zero);
+        let safe_pixels = (num_pixels.max(0) & !3) as usize;
+        for i in (0..safe_pixels).step_by(4) {
+            let mut src = _mm_loadu_si128(in_.add(i) as *const __m128i);
+            let t = _mm_loadu_si128(upper.add(i) as *const __m128i);
+            let mut t_lo = _mm_unpacklo_epi8(t, zero);
+            let mut t_hi = _mm_unpackhi_epi8(t, zero);
+            let tl = _mm_loadu_si128(upper.offset(i as isize - 1) as *const __m128i);
+            let mut tl_lo = _mm_unpacklo_epi8(tl, zero);
+            let mut tl_hi = _mm_unpackhi_epi8(tl, zero);
+
+            macro_rules! do_pred13 {
+                ($t:expr, $tl:expr, $out_idx:expr) => {
+                    let avg = _mm_add_epi16($t, l);
+                    let a0 = _mm_srli_epi16(avg, 1);
+                    let a1 = _mm_sub_epi16(a0, $tl);
+                    let bgt_a = _mm_cmpgt_epi16($tl, a0);
+                    let a2 = _mm_sub_epi16(a1, bgt_a);
+                    let a3 = _mm_srai_epi16(a2, 1);
+                    let a4 = _mm_add_epi16(a0, a3);
+                    let pred = _mm_packus_epi16(a4, a4);
+                    let res = _mm_add_epi8(src, pred);
+                    *out.offset(i as isize + $out_idx) = _mm_cvtsi128_si32(res) as u32;
+                    l = _mm_unpacklo_epi8(res, zero);
+                };
+            }
+
+            do_pred13!(t_lo, tl_lo, 0);
+            t_lo = _mm_srli_si128(t_lo, 8);
+            tl_lo = _mm_srli_si128(tl_lo, 8);
+            src = _mm_srli_si128(src, 4);
+            do_pred13!(t_lo, tl_lo, 1);
+            src = _mm_srli_si128(src, 4);
+            do_pred13!(t_hi, tl_hi, 2);
+            t_hi = _mm_srli_si128(t_hi, 8);
+            tl_hi = _mm_srli_si128(tl_hi, 8);
+            src = _mm_srli_si128(src, 4);
+            do_pred13!(t_hi, tl_hi, 3);
+        }
+        if safe_pixels != num_pixels as usize {
+            VP8LPredictorsAdd_C[13].expect("VP8LPredictorsAdd_C[13] must be set")(
+                in_.add(safe_pixels),
+                upper.add(safe_pixels),
+                num_pixels - safe_pixels as c_int,
+                out.add(safe_pixels),
+            );
+        }
+    }
+}
 
 //------------------------------------------------------------------------------
 // Subtract-Green Transform
@@ -541,7 +591,23 @@ generate_predictor_add!(predictor13_sse2, predictor_add13_sse2);
 unsafe fn add_green_to_blue_and_red_sse2(src: *const u32, num_pixels: c_int, dst: *mut u32) {
     unsafe {
         let safe_pixels = (num_pixels.max(0) & !3) as usize;
-        for i in (0..safe_pixels).step_by(4) {
+        let mut i = 0usize;
+        while i + 8 <= safe_pixels {
+            let in0 = _mm_loadu_si128(src.add(i) as *const __m128i); // argb
+            let in1 = _mm_loadu_si128(src.add(i + 4) as *const __m128i);
+            let a0 = _mm_srli_epi16(in0, 8); // 0 a 0 g
+            let a1 = _mm_srli_epi16(in1, 8);
+            let b0 = _mm_shufflelo_epi16(a0, _MM_SHUFFLE(2, 2, 0, 0));
+            let b1 = _mm_shufflelo_epi16(a1, _MM_SHUFFLE(2, 2, 0, 0));
+            let c0 = _mm_shufflehi_epi16(b0, _MM_SHUFFLE(2, 2, 0, 0)); // 0g0g
+            let c1 = _mm_shufflehi_epi16(b1, _MM_SHUFFLE(2, 2, 0, 0));
+            let out0 = _mm_add_epi8(in0, c0);
+            let out1 = _mm_add_epi8(in1, c1);
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, out0);
+            _mm_storeu_si128(dst.add(i + 4) as *mut __m128i, out1);
+            i += 8;
+        }
+        if i < safe_pixels {
             let in_ = _mm_loadu_si128(src.add(i) as *const __m128i); // argb
             let a = _mm_srli_epi16(in_, 8); // 0 a 0 g
             let b = _mm_shufflelo_epi16(a, _MM_SHUFFLE(2, 2, 0, 0));
@@ -571,6 +637,13 @@ unsafe fn transform_color_inverse_sse2(
     dst: *mut u32,
 ) {
     unsafe {
+        if (*m).green_to_red == 0
+            && (*m).green_to_blue == 0
+            && (*m).red_to_blue == 0
+            && src == dst as *const u32
+        {
+            return;
+        }
         // sign-extended multiplying constants, pre-shifted by 5.
         macro_rules! cst {
             ($x:ident) => {
@@ -589,7 +662,37 @@ unsafe fn transform_color_inverse_sse2(
 
         let mask_ag = _mm_set1_epi32(0xff00ff00u32 as i32); // alpha-green masks
         let safe_pixels = (num_pixels.max(0) & !3) as usize;
-        for i in (0..safe_pixels).step_by(4) {
+        let mut i = 0usize;
+        while i + 8 <= safe_pixels {
+            let in0 = _mm_loadu_si128(src.add(i) as *const __m128i); // argb
+            let in1 = _mm_loadu_si128(src.add(i + 4) as *const __m128i);
+            let a0 = _mm_and_si128(in0, mask_ag); // a   0   g   0
+            let a1 = _mm_and_si128(in1, mask_ag);
+            let b0 = _mm_shufflelo_epi16(a0, _MM_SHUFFLE(2, 2, 0, 0));
+            let b1 = _mm_shufflelo_epi16(a1, _MM_SHUFFLE(2, 2, 0, 0));
+            let c0 = _mm_shufflehi_epi16(b0, _MM_SHUFFLE(2, 2, 0, 0)); // g0g0
+            let c1 = _mm_shufflehi_epi16(b1, _MM_SHUFFLE(2, 2, 0, 0));
+            let d0 = _mm_mulhi_epi16(c0, mults_rb); // x dr  x db1
+            let d1 = _mm_mulhi_epi16(c1, mults_rb);
+            let e0 = _mm_add_epi8(in0, d0); // x r'  x   b'
+            let e1 = _mm_add_epi8(in1, d1);
+            let f0 = _mm_slli_epi16(e0, 8); // r' 0   b' 0
+            let f1 = _mm_slli_epi16(e1, 8);
+            let g0 = _mm_mulhi_epi16(f0, mults_b2); // x db2  0  0
+            let g1 = _mm_mulhi_epi16(f1, mults_b2);
+            let h0 = _mm_srli_epi32(g0, 16); // 0  0  x db2
+            let h1 = _mm_srli_epi32(g1, 16);
+            let i0 = _mm_add_epi8(h0, e0); // x r'  x b''
+            let i1 = _mm_add_epi8(h1, e1);
+            let j0 = _mm_andnot_si128(mask_ag, i0); // 0 r'  0 b''
+            let j1 = _mm_andnot_si128(mask_ag, i1);
+            let out0 = _mm_or_si128(j0, a0);
+            let out1 = _mm_or_si128(j1, a1);
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, out0);
+            _mm_storeu_si128(dst.add(i + 4) as *mut __m128i, out1);
+            i += 8;
+        }
+        if i < safe_pixels {
             let in_ = _mm_loadu_si128(src.add(i) as *const __m128i); // argb
             let a = _mm_and_si128(in_, mask_ag); // a   0   g   0
             let b = _mm_shufflelo_epi16(a, _MM_SHUFFLE(2, 2, 0, 0));
@@ -598,9 +701,9 @@ unsafe fn transform_color_inverse_sse2(
             let e = _mm_add_epi8(in_, d); // x r'  x   b'
             let f = _mm_slli_epi16(e, 8); // r' 0   b' 0
             let g = _mm_mulhi_epi16(f, mults_b2); // x db2  0  0
-            let h = _mm_srli_epi32(g, 8); // 0  x db2  0
-            let i_ = _mm_add_epi8(h, f); // r' x  b'' 0
-            let j = _mm_srli_epi16(i_, 8); // 0  r'  0  b''
+            let h = _mm_srli_epi32(g, 16); // 0  0  x db2
+            let i_ = _mm_add_epi8(h, e); // x r'  x b''
+            let j = _mm_andnot_si128(mask_ag, i_); // 0 r'  0 b''
             let out = _mm_or_si128(j, a);
             _mm_storeu_si128(dst.add(i) as *mut __m128i, out);
         }
@@ -884,6 +987,14 @@ pub unsafe fn VP8LDspInitSSE2() {
         VP8LConvertBGRAToRGB_SSE = Some(convert_bgra_to_rgb_sse2);
         VP8LConvertBGRAToRGBA_SSE = Some(convert_bgra_to_rgba_sse2);
         VP8LConvertBGRAToBGR_SSE = Some(convert_bgra_to_bgr_sse2);
+
+        if WEBP_USE_AVX2
+            && get_vp8_cpu_info().map_or(false, |cpu_info| cpu_info(CPUFeature::Avx2) != 0)
+        {
+            VP8LConvertBGRAToRGB = Some(convert_bgra_to_rgb_avx2);
+            VP8LConvertBGRAToRGBA = Some(convert_bgra_to_rgba_avx2);
+            VP8LConvertBGRAToBGR = Some(convert_bgra_to_bgr_avx2);
+        }
     }
 }
 

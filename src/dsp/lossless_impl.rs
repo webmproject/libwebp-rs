@@ -14,8 +14,8 @@ use crate::dsp::{
     VP8LDspInitAVX2, VP8LDspInitNEON, VP8LDspInitSSE2, VP8LDspInitSSE41, VP8LMapARGBFunc,
     VP8LMapAlphaFunc, VP8LMultipliers, VP8LPredictorAddSubFunc, VP8LPredictorFunc,
     VP8LProcessDecBlueAndRedFunc, VP8LTransformColorInverseFunc, WebPApplyAlphaMultiply,
-    WebPApplyAlphaMultiply4444, WEBP_NEON_OMIT_C_CODE, WEBP_SWAP_16BIT_CSP, WEBP_USE_NEON,
-    WEBP_USE_SSE2, WEBP_USE_SSE41, WORDS_BIGENDIAN,
+    WebPApplyAlphaMultiply4444, WEBP_NEON_OMIT_C_CODE, WEBP_SWAP_16BIT_CSP, WEBP_USE_AVX2,
+    WEBP_USE_NEON, WEBP_USE_SSE2, WEBP_USE_SSE41, WORDS_BIGENDIAN,
 };
 use crate::generate_predictor_add;
 use crate::utils::WebPUint32ToMem;
@@ -361,6 +361,8 @@ unsafe fn color_space_inverse_transform_rust(
         let tiles_per_row = vp8l_sub_sample_size(width as u32, (*transform).bits as u32) as c_int;
         let mut pred_row =
             (*transform).data.offset(((y_start >> (*transform).bits) * tiles_per_row) as isize);
+        let transform_color =
+            VP8LTransformColorInverse.expect("VP8LTransformColorInverse not set");
 
         for y in y_start..y_end {
             let mut pred = pred_row;
@@ -370,9 +372,7 @@ unsafe fn color_space_inverse_transform_rust(
             while src < src_safe_end {
                 color_code_to_multipliers(*pred, &mut m);
                 pred = pred.add(1);
-                VP8LTransformColorInverse.expect("VP8LTransformColorInverse not set")(
-                    &m, src, tile_width, dst,
-                );
+                transform_color(&m, src, tile_width, dst);
                 src = src.add(tile_width as usize);
                 dst = dst.add(tile_width as usize);
             }
@@ -380,12 +380,7 @@ unsafe fn color_space_inverse_transform_rust(
                 // Left-overs using Rust-version
                 color_code_to_multipliers(*pred, &mut m);
                 pred = pred.add(1);
-                VP8LTransformColorInverse.expect("VP8LTransformColorInverse not set")(
-                    &m,
-                    src,
-                    remaining_width,
-                    dst,
-                );
+                transform_color(&m, src, remaining_width, dst);
                 src = src.add(remaining_width as usize);
                 dst = dst.add(remaining_width as usize);
             }
@@ -902,13 +897,11 @@ webp_dsp_init_func!(vp8l_dsp_init, {
             if WEBP_USE_SSE2 {
                 if cpu_info(CPUFeature::Sse2) != 0 {
                     VP8LDspInitSSE2();
-                    if WEBP_USE_SSE41 {
-                        if cpu_info(CPUFeature::Sse4_1) != 0 {
-                            VP8LDspInitSSE41();
-                            if cpu_info(CPUFeature::Avx2) != 0 {
-                                VP8LDspInitAVX2();
-                            }
-                        }
+                    if WEBP_USE_SSE41 && cpu_info(CPUFeature::Sse4_1) != 0 {
+                        VP8LDspInitSSE41();
+                    }
+                    if WEBP_USE_AVX2 && cpu_info(CPUFeature::Avx2) != 0 {
+                        VP8LDspInitAVX2();
                     }
                 }
             }

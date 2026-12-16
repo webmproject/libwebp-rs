@@ -13,9 +13,10 @@ use crate::dsp::upsampling_neon::WebPInitUpsamplersNEON;
 use crate::dsp::upsampling_sse41::WebPInitYUV444ConvertersSSE41;
 use crate::dsp::{
     get_vp8_cpu_info, vp8_yuv_to_argb, vp8_yuv_to_bgr, vp8_yuv_to_bgra, vp8_yuv_to_rgb,
-    vp8_yuv_to_rgb565, vp8_yuv_to_rgba, vp8_yuv_to_rgba4444, CPUFeature, WebPInitUpsamplersSSE2,
-    WebPInitUpsamplersSSE41, WebPInitYUV444ConvertersSSE2, WebPUpsampleLinePairFunc,
-    WebPYUV444Converter, WEBP_NEON_OMIT_C_CODE,
+    vp8_yuv_to_rgb565, vp8_yuv_to_rgba, vp8_yuv_to_rgba4444, CPUFeature, WebPInitUpsamplersAVX2,
+    WebPInitUpsamplersSSE2, WebPInitUpsamplersSSE41, WebPInitYUV444ConvertersSSE2,
+    WebPUpsampleLinePairFunc, WebPYUV444Converter, WEBP_NEON_OMIT_C_CODE, WEBP_USE_AVX2,
+    WEBP_USE_SSE41,
 };
 use crate::webp::decode::WebpCspMode;
 use crate::webp_dsp_init_func;
@@ -384,8 +385,7 @@ webp_dsp_init_func!(webp_init_yuv444_converters, {
                 WebPInitYUV444ConvertersSSE2();
             }
         }
-        #[cfg(target_feature = "sse4.1")]
-        if get_cpu_info(CPUFeature::Sse4_1) != 0 {
+        if WEBP_USE_SSE41 && get_cpu_info(CPUFeature::Sse4_1) != 0 {
             unsafe {
                 WebPInitYUV444ConvertersSSE41();
             }
@@ -441,10 +441,14 @@ webp_dsp_init_func!(webp_init_upsamplers, {
                     WebPInitUpsamplersSSE2();
                 }
             }
-            #[cfg(target_feature = "sse4.1")]
-            if get_cpu_info(CPUFeature::Sse4_1) != 0 {
+            if WEBP_USE_SSE41 && get_cpu_info(CPUFeature::Sse4_1) != 0 {
                 unsafe {
                     WebPInitUpsamplersSSE41();
+                }
+            }
+            if WEBP_USE_AVX2 && get_cpu_info(CPUFeature::Avx2) != 0 {
+                unsafe {
+                    WebPInitUpsamplersAVX2();
                 }
             }
             #[cfg(target_feature = "mips")]
