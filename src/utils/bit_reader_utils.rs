@@ -717,17 +717,6 @@ pub const VP8L_WBITS: u32 = 32; // Minimum number of bytes ready after VP8LFillB
 
 pub type Vp8lValT = u64; // right now, this bit-reader can only use 64bit.
 
-#[rustfmt::skip]
-const BIT_MASK: [u32; VP8L_MAX_NUM_BIT_READ + 1] = [
-    0,
-    0x000001, 0x000003, 0x000007, 0x00000f,
-    0x00001f, 0x00003f, 0x00007f, 0x0000ff,
-    0x0001ff, 0x0003ff, 0x0007ff, 0x000fff,
-    0x001fff, 0x003fff, 0x007fff, 0x00ffff,
-    0x01ffff, 0x03ffff, 0x07ffff, 0x0fffff,
-    0x1fffff, 0x3fffff, 0x7fffff, 0xffffff,
-];
-
 #[repr(C)]
 #[derive(Clone, Debug, Default)]
 pub struct VP8LBitReader {
@@ -779,7 +768,7 @@ pub fn vp8l_bit_reader_set_buffer(br: &mut VP8LBitReader, buffer: *const u8, len
 /// Return the prefetched bits, so they can be looked up.
 #[inline(always)]
 pub fn vp8l_prefetch_bits(br: &VP8LBitReader) -> u32 {
-    (br.val >> (br.bit_pos & (VP8L_LBITS as c_int - 1)) as Vp8lValT) as u32
+    br.val.wrapping_shr(br.bit_pos as u32) as u32
 }
 
 /// Returns true if there was an attempt at reading bit past the end of
@@ -790,12 +779,16 @@ pub fn vp8l_is_end_of_stream(br: &VP8LBitReader) -> bool {
     br.eos != 0 || ((br.pos == br.len) && (br.bit_pos > VP8L_LBITS as c_int))
 }
 
+#[cold]
+#[inline(never)]
 fn vp8l_set_end_of_stream(br: &mut VP8LBitReader) {
     br.eos = 1;
     br.bit_pos = 0; // To avoid undefined behaviour with shifts.
 }
 
 /// If not at EOS, reload up to VP8L_LBITS byte-by-byte.
+#[cold]
+#[inline(never)]
 fn vp8l_shift_bytes(br: &mut VP8LBitReader) {
     while br.bit_pos >= 8 && br.pos < br.len {
         br.val >>= 8;
@@ -806,6 +799,30 @@ fn vp8l_shift_bytes(br: &mut VP8LBitReader) {
     if vp8l_is_end_of_stream(br) {
         vp8l_set_end_of_stream(br);
     }
+}
+
+/// Cold out-of-line slow path for `vp8l_fill_bit_window` that passes and returns
+/// bit-reader state purely by value in registers (6 scalar args, 2 scalar u64
+/// returns). Avoiding a `&mut VP8LBitReader` pointer escape lets LLVM SROA keep
+/// local bit-reader copies (such as `lbr` in `decode_literals`) entirely in
+/// registers and hoist `buf`/`len` out of hot decode loops.
+#[cold]
+#[inline(never)]
+fn vp8l_fill_bit_window_slow(
+    val: Vp8lValT,
+    buf: *const u8,
+    len: size_t,
+    pos: size_t,
+    bit_pos: c_int,
+    eos: c_int,
+) -> (Vp8lValT, u64) {
+    let mut tmp = VP8LBitReader { val, buf, len, pos, bit_pos, eos };
+    vp8l_shift_bytes(&mut tmp);
+    let pos_delta = (tmp.pos - pos) as u64;
+    let packed = (tmp.bit_pos as u32 as u64)
+        | ((pos_delta & 0x7fff_ffff) << 32)
+        | (u64::from(tmp.eos != 0) << 63);
+    (tmp.val, packed)
 }
 
 /// For jumping over a number of bits in the bit stream when accessed with
@@ -819,50 +836,72 @@ pub fn vp8l_set_bit_pos(br: &mut VP8LBitReader, val: c_int) {
 
 /// Advances the read buffer by 4 bytes to make room for reading next 32 bits.
 /// Speed critical, but infrequent part of the code can be non-inlined.
+#[cold]
+#[inline(never)]
 pub fn vp8l_do_fill_bit_window(br: *mut VP8LBitReader) {
     debug_assert!(!br.is_null());
-    let br = unsafe { &mut *br };
-    debug_assert!(br.bit_pos >= VP8L_WBITS as c_int);
-    if VP8L_USE_FAST_LOAD {
-        // Fast load.
-        if br.pos + size_of::<Vp8lValT>() < (*br).len {
-            br.val >>= VP8L_WBITS;
-            br.bit_pos -= VP8L_WBITS as c_int;
-            br.val |= unsafe { (webp_mem_to_uint32(br.buf.add(br.pos)).to_le() as Vp8lValT) }
-                << (VP8L_LBITS - VP8L_WBITS);
-            br.pos += VP8L_LOG8_WBITS;
-            return;
+    unsafe {
+        let br = &mut *br;
+        debug_assert!(br.bit_pos >= VP8L_WBITS as c_int);
+        if VP8L_USE_FAST_LOAD {
+            // Fast load.
+            if br.pos + size_of::<Vp8lValT>() < br.len {
+                br.val >>= VP8L_WBITS;
+                br.bit_pos -= VP8L_WBITS as c_int;
+                br.val |= (webp_mem_to_uint32(br.buf.add(br.pos)).to_le() as Vp8lValT)
+                    << (VP8L_LBITS - VP8L_WBITS);
+                br.pos += VP8L_LOG8_WBITS;
+                return;
+            }
         }
+        // Slow path.
+        vp8l_shift_bytes(br);
     }
-    // Slow path.
-    vp8l_shift_bytes(br);
 }
 
 /// Reads the specified number of bits from read buffer.
 /// Flags an error in case end_of_stream or n_bits is more than the allowed limit
 /// of VP8L_MAX_NUM_BIT_READ (inclusive).
 /// Flags 'eos' if this read attempt is going to cross the read buffer.
+#[inline]
 #[unsafe(export_name = prefix!(VP8LReadBits))]
 pub unsafe extern "C" fn vp8l_read_bits(br: *mut VP8LBitReader, n_bits: c_int) -> u32 {
     debug_assert!(!br.is_null());
-    let br = unsafe { &mut *br };
     debug_assert!(n_bits >= 0);
-    // Flag an error if end_of_stream or n_bits is more than allowed limit.
-    if br.eos == 0 && n_bits <= VP8L_MAX_NUM_BIT_READ as c_int {
-        let val: u32 = vp8l_prefetch_bits(br) & BIT_MASK[n_bits as usize];
-        let new_bits: c_int = br.bit_pos + n_bits;
-        br.bit_pos = new_bits;
-        vp8l_shift_bytes(br);
-        val
-    } else {
-        vp8l_set_end_of_stream(br);
-        0
+    unsafe {
+        let br = &mut *br;
+        // Flag an error if end_of_stream or n_bits is more than allowed limit.
+        if br.eos == 0 && (n_bits as u32) <= VP8L_MAX_NUM_BIT_READ as u32 {
+            let val: u32 = vp8l_prefetch_bits(br) & ((1u32 << (n_bits as u32)) - 1);
+            let new_bits: c_int = br.bit_pos + n_bits;
+            if VP8L_USE_FAST_LOAD
+                && br.pos < br.len.saturating_sub(size_of::<Vp8lValT>() - 1)
+                && (new_bits as u32) < VP8L_LBITS
+            {
+                let shift_bits = (new_bits & !7) as u32;
+                if shift_bits != 0 {
+                    let next = u64::from_le(ptr::read_unaligned(br.buf.add(br.pos).cast::<u64>()));
+                    br.val = (br.val >> shift_bits) | (next << (VP8L_LBITS - shift_bits));
+                    br.pos += (shift_bits >> 3) as usize;
+                    br.bit_pos = new_bits & 7;
+                } else {
+                    br.bit_pos = new_bits;
+                }
+            } else {
+                br.bit_pos = new_bits;
+                vp8l_shift_bytes(br);
+            }
+            val
+        } else {
+            vp8l_set_end_of_stream(br);
+            0
+        }
     }
 }
 
 /// Advances the read buffer by 4 bytes to make room for reading next 32 bits.
 /// The common fast path is inlined; the near-end-of-buffer fallback is handled
-/// by the non-inlined vp8l_do_fill_bit_window.
+/// by the non-inlined by-value `vp8l_fill_bit_window_slow`.
 ///
 /// # Safety
 ///
@@ -874,17 +913,21 @@ pub unsafe fn vp8l_fill_bit_window(br: *mut VP8LBitReader) {
     unsafe {
         let br = &mut *br;
         if br.bit_pos >= VP8L_WBITS as c_int {
-            if VP8L_USE_FAST_LOAD {
-                if br.pos + size_of::<Vp8lValT>() < br.len {
-                    br.val = (br.val >> VP8L_WBITS)
-                        | ((webp_mem_to_uint32(br.buf.add(br.pos)).to_le() as Vp8lValT)
-                            << (VP8L_LBITS - VP8L_WBITS));
-                    br.bit_pos -= VP8L_WBITS as c_int;
-                    br.pos += VP8L_LOG8_WBITS;
-                    return;
-                }
+            if VP8L_USE_FAST_LOAD && br.pos < br.len.saturating_sub(size_of::<Vp8lValT>()) {
+                br.val = (br.val >> VP8L_WBITS)
+                    | ((webp_mem_to_uint32(br.buf.add(br.pos)).to_le() as Vp8lValT)
+                        << (VP8L_LBITS - VP8L_WBITS));
+                br.bit_pos -= VP8L_WBITS as c_int;
+                br.pos += VP8L_LOG8_WBITS;
+            } else {
+                let (val, packed) = vp8l_fill_bit_window_slow(
+                    br.val, br.buf, br.len, br.pos, br.bit_pos, br.eos,
+                );
+                br.val = val;
+                br.bit_pos = packed as u32 as c_int;
+                br.pos += ((packed >> 32) & 0x7fff_ffff) as size_t;
+                br.eos = (packed >> 63) as c_int;
             }
-            vp8l_do_fill_bit_window(br);
         }
     }
 }
