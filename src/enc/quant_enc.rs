@@ -13,6 +13,7 @@ use crate::dsp::{
     VP8EncPredLuma16, VP8EncPredLuma4, VP8EncQuantize2Blocks, VP8EncQuantizeBlock,
     VP8EncQuantizeBlockWHT, VP8FTransform, VP8FTransform2, VP8FTransformWHT, VP8ITransform,
     VP8SSE16x16, VP8SSE16x8, VP8SSE4x4, VP8TDisto16x16, VP8TDisto4x4, BPS, VP8_ENC_BANDS,
+    VP8_LEVEL_FIXED_COSTS,
 };
 use crate::enc::vp8i_enc::{
     bias, quantdiv, ScoreT, VP8EncIterator, VP8Encoder, VP8ModeScore, C8DC8, C8HE8, C8TM8, C8VE8,
@@ -486,6 +487,50 @@ const WEIGHT_TRELLIS: [u16; 16] = if USE_TDISTO {
     [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16]
 };
 
+const WEIGHT_TRELLIS_ZZ: [u16; 16] = {
+    let mut w = [0u16; 16];
+    let mut i = 0;
+    while i < 16 {
+        w[i] = WEIGHT_TRELLIS[ZIGZAG[i] as usize];
+        i += 1;
+    }
+    w
+};
+
+const INV_ZIGZAG: [u8; 16] = {
+    let mut inv = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        inv[ZIGZAG[i] as usize] = i as u8;
+        i += 1;
+    }
+    inv
+};
+
+const fn make_zigzag_last_table(offset: usize) -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut m = 1usize;
+    while m < 256 {
+        let mut max_idx = 0u8;
+        let mut b = 0usize;
+        while b < 8 {
+            if (m & (1 << b)) != 0 {
+                let idx = INV_ZIGZAG[offset + b];
+                if idx > max_idx {
+                    max_idx = idx;
+                }
+            }
+            b += 1;
+        }
+        table[m] = if max_idx < 15 { max_idx + 1 } else { 15 };
+        m += 1;
+    }
+    table
+}
+
+const ZIGZAG_LAST_LO: [u8; 256] = make_zigzag_last_table(0);
+const ZIGZAG_LAST_HI: [u8; 256] = make_zigzag_last_table(8);
+
 /// Init/Copy the common fields in score.
 fn init_score(rd: *mut VP8ModeScore) {
     unsafe {
@@ -525,7 +570,7 @@ fn add_score(dst: *mut VP8ModeScore, src: *const VP8ModeScore) {
 
 /// Trellis node
 #[repr(C)]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Node {
     prev: i8,   // best previous node
     sign: i8,   // sign of coeff_i
@@ -550,32 +595,10 @@ const MAX_DELTA: c_int = 1;
 const NUM_NODES: c_int = MIN_DELTA + 1 + MAX_DELTA;
 
 #[inline(always)]
-unsafe fn node(nodes: &mut [[Node; NUM_NODES as usize]; 16], n: usize, l: usize) -> *mut Node {
-    unsafe { nodes.get_unchecked_mut(n).get_unchecked_mut(l + MIN_DELTA as usize) }
-}
-
-#[inline(always)]
-unsafe fn score_state(
-    score_states: &mut [[ScoreState; NUM_NODES as usize]; 2],
-    n: usize,
-    l: usize,
-) -> *mut ScoreState {
-    unsafe { score_states.get_unchecked_mut(n).get_unchecked_mut(l + MIN_DELTA as usize) }
-}
-
-#[inline(always)]
 fn set_rd_score(lambda: c_int, rd: *mut VP8ModeScore) {
     unsafe {
         (*rd).score =
             ((*rd).r + (*rd).h) * lambda as ScoreT + RD_DISTO_MULT as ScoreT * ((*rd).d + (*rd).sd);
-    }
-}
-
-#[inline(always)]
-fn rd_score_trellis(lambda: c_int, rate: ScoreT, distortion: ScoreT) -> ScoreT {
-    unsafe {
-        rate.unchecked_mul(lambda as ScoreT)
-            .unchecked_add((RD_DISTO_MULT as ScoreT).unchecked_mul(distortion))
     }
 }
 
@@ -588,15 +611,12 @@ pub enum CoefficientType {
     TypeI4AC = 3,
 }
 
-// TODO: b/425837989 - Porting this function to Rust introduced a performance
-// regression of ~3% on the first 4 tests of encoding (no effect on the last 2):
-// go/cl828855852-regression
-// Some effort has been spent reducing the performance impact by using wrapping
-// arithmetic (unchecked_add/mul and wrapping_add/offset/div) but couldn't fully
-// eliminate the regression.
-// Attempts to use `get_unchecked` on arrays didn't bring a significant
-// performance gain.
-fn trellis_quantize_block(
+#[inline(always)]
+fn trellis_quantize_block<
+    const FIRST: usize,
+    const SKIP_ZERO_CLEAR: bool,
+    const COMPUTE_COST: bool,
+>(
     enc: *const VP8Encoder,
     in_: *mut i16,
     out: *mut i16,
@@ -604,231 +624,483 @@ fn trellis_quantize_block(
     coeff_type: c_int,
     mtx: *const VP8Matrix,
     lambda: c_int,
-) -> c_int {
+) -> (c_int, c_int) {
     unsafe {
-        let probas = &(*enc).proba.coeffs[coeff_type as usize];
-        let costs = &(*enc).proba.remapped_costs[coeff_type as usize];
-        let first = if coeff_type == CoefficientType::TypeI16AC as c_int { 1 } else { 0 };
-        let mut nodes: [[Node; NUM_NODES as usize]; 16] =
-            mem::MaybeUninit::<_>::zeroed().assume_init();
-        let mut score_states: [[ScoreState; NUM_NODES as usize]; 2] =
-            mem::MaybeUninit::<_>::zeroed().assume_init();
-        let mut ss_cur: *mut ScoreState = score_state(&mut score_states, 0, MIN_DELTA as usize);
-        let mut ss_prev: *mut ScoreState = score_state(&mut score_states, 1, MIN_DELTA as usize);
-        let mut best_path: [c_int; 3] = [-1, -1, -1]; // store best-last/best-level/best-previous
-        let mut best_score: ScoreT = 0;
-        let mut n: c_int = 0;
-        let mut m: c_int = 0;
-        let mut p: c_int = 0;
-        let mut last: c_int = 0;
+        let q0 = *(*mtx).q.get_unchecked(0) as c_int;
+        let q1 = *(*mtx).q.get_unchecked(1) as c_int;
+        let iq0 = *(*mtx).iq.get_unchecked(0) as u32;
+        let iq1 = *(*mtx).iq.get_unchecked(1) as u32;
+        let thresh_k = q1 >> 1;
 
+        // Compute the position of the last interesting coefficient.
+        // We only need to inspect up to last + 1 (inclusive).
+        let mut last: usize = FIRST;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
-            let mut cost: ScoreT = 0;
-            let thresh = ((*mtx).q[1] as c_int).unchecked_mul((*mtx).q[1] as c_int).wrapping_div(4);
-            let last_proba: c_int = (*probas)
-                .get_unchecked(VP8_ENC_BANDS[first as usize] as usize)
-                .get_unchecked(ctx0 as usize)[0] as c_int;
-
-            // compute the position of the last interesting coefficient
-            last = first - 1;
-
-            for n in (first..16).rev() {
-                let j = *ZIGZAG.get_unchecked(n as usize) as usize;
-                let err =
-                    (*in_.wrapping_add(j) as c_int).unchecked_mul((*in_.wrapping_add(j) as c_int));
-                if err > thresh {
-                    last = n;
+            use std::arch::x86_64::{
+                __m128i, _mm_cmpgt_epi16, _mm_cmplt_epi16, _mm_loadu_si128, _mm_movemask_epi8,
+                _mm_or_si128, _mm_packs_epi16, _mm_set1_epi16,
+            };
+            let v0 = _mm_loadu_si128(in_.cast::<__m128i>());
+            let v1 = _mm_loadu_si128(in_.add(8).cast::<__m128i>());
+            let tk = _mm_set1_epi16(thresh_k as i16);
+            let ntk = _mm_set1_epi16(-(thresh_k as i16));
+            let m0 = _mm_or_si128(_mm_cmpgt_epi16(v0, tk), _mm_cmplt_epi16(v0, ntk));
+            let m1 = _mm_or_si128(_mm_cmpgt_epi16(v1, tk), _mm_cmplt_epi16(v1, ntk));
+            let mask = (_mm_movemask_epi8(_mm_packs_epi16(m0, m1)) as u32)
+                & (if FIRST == 1 { 0xfffeu32 } else { 0xffffu32 });
+            if mask != 0 {
+                let lo = *ZIGZAG_LAST_LO.get_unchecked((mask & 0xff) as usize) as usize;
+                let hi = *ZIGZAG_LAST_HI.get_unchecked((mask >> 8) as usize) as usize;
+                last = if hi > lo { hi } else { lo };
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::{
+                vandq_u8, vcgtq_s16, vcltq_s16, vdupq_n_s16, vld1q_s16, vld1q_u8, vmaxvq_u8,
+                vorrq_u16, vreinterpretq_u8_u16, vuzp1q_u8,
+            };
+            const POS_F0: [u8; 16] = {
+                let mut t = [0u8; 16];
+                let mut j = 0;
+                while j < 16 {
+                    let idx = INV_ZIGZAG[j];
+                    t[j] = if idx < 15 { idx + 1 } else { 15 };
+                    j += 1;
+                }
+                t
+            };
+            const POS_F1: [u8; 16] = {
+                let mut t = POS_F0;
+                t[0] = 0;
+                t
+            };
+            let v0 = vld1q_s16(in_);
+            let v1 = vld1q_s16(in_.add(8));
+            let tk = vdupq_n_s16(thresh_k as i16);
+            let ntk = vdupq_n_s16(-(thresh_k as i16));
+            let m0 = vorrq_u16(vcgtq_s16(v0, tk), vcltq_s16(v0, ntk));
+            let m1 = vorrq_u16(vcgtq_s16(v1, tk), vcltq_s16(v1, ntk));
+            let m8 = vuzp1q_u8(vreinterpretq_u8_u16(m0), vreinterpretq_u8_u16(m1));
+            let pos_tbl = if FIRST == 1 { &POS_F1 } else { &POS_F0 };
+            let mx = vmaxvq_u8(vandq_u8(m8, vld1q_u8(pos_tbl.as_ptr()))) as usize;
+            if mx > FIRST {
+                last = mx;
+            }
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
+        {
+            let thresh_2k = (thresh_k << 1) as u32;
+            let mut idx_n: usize = 16;
+            while idx_n > FIRST {
+                idx_n -= 1;
+                let j = *ZIGZAG.get_unchecked(idx_n) as usize;
+                let v = *in_.add(j) as c_int;
+                if (v.wrapping_add(thresh_k) as u32) > thresh_2k {
+                    last = if idx_n < 15 { idx_n + 1 } else { 15 };
                     break;
                 }
             }
+        }
 
-            // we don't need to go inspect up to n = 16 coeffs. We can just go up
-            // to last + 1 (inclusive) without losing much.
-            if last < 15 {
-                last += 1;
-            }
-
-            // compute 'skip' score. This is the max score one can do.
-            cost = vp8_bit_cost(0, last_proba as u8) as ScoreT;
-            best_score = rd_score_trellis(lambda, cost, 0);
-
-            // initialize source node.
-            for m in -MIN_DELTA..=MAX_DELTA {
-                let rate = if ctx0 == 0 { vp8_bit_cost(1, last_proba as u8) as ScoreT } else { 0 };
-                (*ss_cur.wrapping_offset(m as isize)).score = rd_score_trellis(lambda, rate, 0);
-                (*ss_cur.wrapping_offset(m as isize)).costs =
-                    *(*costs).get_unchecked(first as usize).get_unchecked(ctx0 as usize);
+        // Fast exit for all-zero blocks where the only candidate position cannot
+        // produce a non-zero level (raw_level0 == 0 && !m1_alive).
+        if last == FIRST {
+            let j0 = *ZIGZAG.get_unchecked(FIRST) as usize;
+            let val0 = *in_.add(j0) as c_int;
+            let abs0 = if val0 < 0 { val0.wrapping_neg() } else { val0 };
+            let coeff0 = abs0.unchecked_add(*(*mtx).sharpen.get_unchecked(j0) as c_int);
+            let iq_first = if FIRST == 1 { iq1 } else { iq0 };
+            let prod0 = (coeff0 as u32).unchecked_mul(iq_first);
+            if (prod0 >> (QFIX - 1)) == 0 {
+                if !SKIP_ZERO_CLEAR {
+                    if FIRST == 1 {
+                        let in0 = *in_;
+                        let out0 = *out;
+                        ptr::write_bytes(in_, 0, 16);
+                        ptr::write_bytes(out, 0, 16);
+                        *in_ = in0;
+                        *out = out0;
+                    } else {
+                        ptr::write_bytes(in_, 0, 16);
+                        ptr::write_bytes(out, 0, 16);
+                    }
+                }
+                let skip_r = if COMPUTE_COST && FIRST == 1 {
+                    let p0 = (*enc)
+                        .proba
+                        .coeffs
+                        .get_unchecked(coeff_type as usize)
+                        .get_unchecked(FIRST)
+                        .get_unchecked(ctx0 as usize)[0];
+                    vp8_bit_cost(0, p0)
+                } else {
+                    0
+                };
+                return (0, skip_r);
             }
         }
 
-        // traverse trellis.
-        for n in first..=last {
-            let j = *ZIGZAG.get_unchecked(n as usize) as usize;
-            let q = (*mtx).q[j] as u32;
-            let i_q = (*mtx).iq[j] as u32;
-            let b = bias(0x00 as usize) as u32; // neutral bias
+        let probas = (*enc).proba.coeffs.get_unchecked(coeff_type as usize);
+        let costs = (*enc).proba.remapped_costs.get_unchecked(coeff_type as usize);
+        let mut nodes = mem::MaybeUninit::<[[Node; 2]; 16]>::uninit();
+        let nodes_ptr = nodes.as_mut_ptr().cast::<Node>();
+        let lambda64 = lambda as ScoreT;
+        let fixed_cost1_mul_lambda = (256 as ScoreT).unchecked_mul(lambda64);
 
-            // note: it's important to take sign of the _original_ coeff,
-            // so we don't have to consider level < 0 afterward.
-            let sign = (*in_.wrapping_add(j) < 0) as c_int;
-            let coeff0: i32 =
-                (*in_.wrapping_add(j) as i32).abs().unchecked_add((*mtx).sharpen[j] as i32);
-            let mut level0: c_int = quantdiv(coeff0 as u32, i_q, b);
-            let mut thresh_level: c_int = quantdiv(coeff0 as u32, i_q, bias(0x80 as usize) as u32);
-            if thresh_level > MAX_LEVEL as c_int {
-                thresh_level = MAX_LEVEL as c_int;
-            }
-            if level0 > MAX_LEVEL as c_int {
-                level0 = MAX_LEVEL as c_int;
-            }
+        let mut best_last: c_int = -1;
+        let mut best_node_idx: usize = 0;
 
-            {
-                // Swap current and previous score states
-                let tmp = ss_cur;
-                ss_cur = ss_prev;
-                ss_prev = tmp;
-            }
+        let last_proba: u8 = probas
+            .get_unchecked(*VP8_ENC_BANDS.get_unchecked(FIRST) as usize)
+            .get_unchecked(ctx0 as usize)[0];
 
-            // test all alternate level values around level0.
-            for m in -MIN_DELTA..=MAX_DELTA {
-                let cur = node(&mut nodes, n as usize, m as usize);
-                let level: c_int = level0.unchecked_add(m);
-                let ctx: c_int = if level > 2 { 2 } else { level };
-                let band = *VP8_ENC_BANDS.get_unchecked(n.unchecked_add(1) as usize) as c_int;
-                let mut base_score: ScoreT = 0;
-                let mut best_cur_score: ScoreT = 0;
-                let mut best_prev: c_int = 0;
-                let mut cost: ScoreT = 0;
-                let mut score: ScoreT = 0;
-                // costs is [16][NUM_CTX == 3] but ss_cur[m].costs is only read after
-                // being swapped with ss_prev: the last value can be NULL.
-                (*ss_cur.wrapping_offset(m as isize)).costs = if n.unchecked_add(1) < 16 {
-                    *(*costs).get_unchecked(n.unchecked_add(1) as usize).get_unchecked(ctx as usize)
-                } else {
-                    ptr::null_mut()
-                };
-                if level < 0 || level > thresh_level {
-                    (*ss_cur.wrapping_offset(m as isize)).score = MAX_COST;
-                    // Node is dead.
-                    continue;
-                }
+        // Compute 'skip' score. This is the max score one can do.
+        let skip_cost = vp8_bit_cost(0, last_proba) as ScoreT;
+        let mut best_score: ScoreT = skip_cost.unchecked_mul(lambda64);
 
-                {
-                    // Compute delta_error = how much coding this level will
-                    // subtract to max_error as distortion.
-                    // Here, distortion = sum of (|coeff_i| - level_i * Q_i)^2
-                    let new_error = coeff0.unchecked_sub(level.unchecked_mul(q as c_int));
-                    let delta_error = (*WEIGHT_TRELLIS.get_unchecked(j) as c_int).unchecked_mul(
-                        new_error
-                            .unchecked_mul(new_error)
-                            .unchecked_sub(coeff0.unchecked_mul(coeff0)),
+        // Initialize source node (kept in scalar registers; NUM_NODES == 2).
+        // Keeping prev_score1 = MAX_COST whenever m=1 is dead lets predecessor
+        // selection stay branchless (s1 >= MAX_COST > s0 is always false).
+        let init_rate: ScoreT =
+            if ctx0 == 0 { vp8_bit_cost(1, last_proba) as ScoreT } else { 0 };
+        let init_score: ScoreT = init_rate.unchecked_mul(lambda64);
+        let init_costs: *const u16 =
+            *costs.get_unchecked(FIRST).get_unchecked(ctx0 as usize) as *const u16;
+
+        let mut prev_score0: ScoreT = init_score;
+        let mut prev_costs0: *const u16 = init_costs;
+        let mut prev_score1: ScoreT = MAX_COST;
+        let mut prev_costs1: *const u16 = init_costs;
+
+        // Traverse trellis.
+        for n in FIRST..=last {
+            let j = *ZIGZAG.get_unchecked(n) as usize;
+            let q = if FIRST == 1 || n != 0 { q1 } else { q0 };
+            let i_q = if FIRST == 1 || n != 0 { iq1 } else { iq0 };
+
+            // Note: take sign of the _original_ coeff so level >= 0 afterward.
+            let val = *in_.add(j) as c_int;
+            let sign = (val < 0) as i8;
+            let abs_val = if val < 0 { val.wrapping_neg() } else { val };
+            let coeff0 = abs_val.unchecked_add(*(*mtx).sharpen.get_unchecked(j) as c_int);
+
+            // level0 = quantdiv(coeff0, i_q, bias(0x00)) = (coeff0 * i_q) >> QFIX
+            // thresh_level = quantdiv(coeff0, i_q, bias(0x80))
+            //              = (coeff0 * i_q + (1 << (QFIX - 1))) >> QFIX
+            let prod = (coeff0 as u32).unchecked_mul(i_q);
+            let raw_level0 = (prod >> QFIX) as c_int;
+            let m1_alive = ((prod >> (QFIX - 1)) & 1) != 0 && raw_level0 < MAX_LEVEL as c_int;
+
+            let cur_score0: ScoreT;
+            let cur_score1: ScoreT;
+            let ctx0_next: usize;
+            let ctx1_next: usize;
+
+            if raw_level0 == 0 {
+                // Fast path for level0 == 0 (most AC coefficients).
+                // m = 0 (level = 0): delta_error = 0, fixed_cost = 0, never terminal.
+                let s0 = prev_score0.unchecked_add((*prev_costs0 as ScoreT).unchecked_mul(lambda64));
+                let s1 = prev_score1.unchecked_add((*prev_costs1 as ScoreT).unchecked_mul(lambda64));
+                let (cs0, best_prev0) = if s1 < s0 { (s1, 1i8) } else { (s0, 0i8) };
+                cur_score0 = cs0;
+                nodes_ptr.add(n * 2).write(Node { prev: best_prev0, sign, level: 0 });
+                ctx0_next = 0;
+
+                if m1_alive {
+                    // m = 1 (level = 1): fixed_cost = VP8_LEVEL_FIXED_COSTS[1] = 256.
+                    let delta_error1 = (*WEIGHT_TRELLIS_ZZ.get_unchecked(n) as c_int).unchecked_mul(
+                        q.unchecked_mul(q.unchecked_sub(coeff0.unchecked_add(coeff0))),
                     );
-                    base_score = rd_score_trellis(lambda, 0, delta_error as i64);
-                }
+                    let base_score1 = (delta_error1 as ScoreT)
+                        .unchecked_mul(RD_DISTO_MULT as ScoreT)
+                        .unchecked_add(fixed_cost1_mul_lambda);
+                    let s0 = prev_score0
+                        .unchecked_add((*prev_costs0.add(1) as ScoreT).unchecked_mul(lambda64));
+                    let s1 = prev_score1
+                        .unchecked_add((*prev_costs1.add(1) as ScoreT).unchecked_mul(lambda64));
+                    let (best_s, best_prev1) = if s1 < s0 { (s1, 1i8) } else { (s0, 0i8) };
+                    let cs1 = best_s.unchecked_add(base_score1);
+                    nodes_ptr.add(n * 2 + 1).write(Node { prev: best_prev1, sign, level: 1 });
+                    cur_score1 = cs1;
+                    ctx1_next = 1;
 
-                // Inspect all possible non-dead predecessors. Retain only the best one.
-                // The base_score is added to all scores so it is only added for the final
-                // value after the loop.
-                cost = vp8_level_cost((*ss_prev.wrapping_offset(-MIN_DELTA as isize)).costs, level)
-                    as ScoreT;
-                best_cur_score = (*ss_prev.wrapping_offset(-MIN_DELTA as isize))
-                    .score
-                    .unchecked_add(rd_score_trellis(lambda, cost, 0));
-                best_prev = -MIN_DELTA;
-                for p in -MIN_DELTA + 1..=MAX_DELTA {
-                    // Dead nodes (with ss_prev[p].score >= MAX_COST) are automatically
-                    // eliminated since their score can't be better than the current best.
-                    cost = vp8_level_cost((*ss_prev.wrapping_offset(p as isize)).costs, level)
-                        as ScoreT;
-                    // Examine node assuming it's a non-terminal one.
-                    score = (*ss_prev.wrapping_offset(p as isize))
-                        .score
-                        .unchecked_add(rd_score_trellis(lambda, cost, 0));
-                    if score < best_cur_score {
-                        best_cur_score = score;
-                        best_prev = p;
+                    if cs1 < best_score {
+                        let last_pos_cost: ScoreT = if n < 15 {
+                            let band = *VP8_ENC_BANDS.get_unchecked(n + 1) as usize;
+                            vp8_bit_cost(0, probas.get_unchecked(band).get_unchecked(1)[0])
+                                as ScoreT
+                        } else {
+                            0
+                        };
+                        let score = cs1.unchecked_add(last_pos_cost.unchecked_mul(lambda64));
+                        if score < best_score {
+                            best_score = score;
+                            best_last = n as c_int;
+                            best_node_idx = 1;
+                        }
                     }
+                } else {
+                    cur_score1 = MAX_COST;
+                    ctx1_next = 0;
                 }
-                best_cur_score = best_cur_score.unchecked_add(base_score);
-                // Store best finding in current node.
-                (*cur).sign = sign as i8;
-                (*cur).level = level as i16;
-                (*cur).prev = best_prev as i8;
-                (*ss_cur.wrapping_offset(m as isize)).score = best_cur_score;
+            } else {
+                let level0 = if raw_level0 > MAX_LEVEL as c_int {
+                    MAX_LEVEL as c_int
+                } else {
+                    raw_level0
+                };
+                let weight = *WEIGHT_TRELLIS_ZZ.get_unchecked(n) as c_int;
+                let coeff0_sq = coeff0.unchecked_mul(coeff0);
 
-                // Now, record best terminal node (and thus best entry in the graph).
-                if level != 0 && best_cur_score < best_score {
+                // m = 0 (level = level0 >= 1)
+                let new_error0 = coeff0.unchecked_sub(level0.unchecked_mul(q));
+                let delta_error0 = weight
+                    .unchecked_mul(new_error0.unchecked_mul(new_error0).unchecked_sub(coeff0_sq));
+                let idx0 = if level0 > MAX_VARIABLE_LEVEL as c_int {
+                    MAX_VARIABLE_LEVEL
+                } else {
+                    level0 as usize
+                };
+                let fixed_cost0 = *VP8_LEVEL_FIXED_COSTS.get_unchecked(level0 as usize) as ScoreT;
+                let base_score0 = (delta_error0 as ScoreT)
+                    .unchecked_mul(RD_DISTO_MULT as ScoreT)
+                    .unchecked_add(fixed_cost0.unchecked_mul(lambda64));
+                let s0 = prev_score0
+                    .unchecked_add((*prev_costs0.add(idx0) as ScoreT).unchecked_mul(lambda64));
+                let s1 = prev_score1
+                    .unchecked_add((*prev_costs1.add(idx0) as ScoreT).unchecked_mul(lambda64));
+                let (best_s0, best_prev0) = if s1 < s0 { (s1, 1i8) } else { (s0, 0i8) };
+                let cs0 = best_s0.unchecked_add(base_score0);
+                nodes_ptr.add(n * 2).write(Node { prev: best_prev0, sign, level: level0 as i16 });
+                cur_score0 = cs0;
+                ctx0_next = if level0 > 2 { 2 } else { level0 as usize };
+
+                if cs0 < best_score {
                     let last_pos_cost: ScoreT = if n < 15 {
-                        vp8_bit_cost(
-                            0,
-                            (*probas).get_unchecked(band as usize).get_unchecked(ctx as usize)[0],
-                        ) as ScoreT
+                        let band = *VP8_ENC_BANDS.get_unchecked(n + 1) as usize;
+                        vp8_bit_cost(0, probas.get_unchecked(band).get_unchecked(ctx0_next)[0])
+                            as ScoreT
                     } else {
                         0
                     };
-                    let last_pos_score = rd_score_trellis(lambda, last_pos_cost, 0);
-                    score = best_cur_score.unchecked_add(last_pos_score);
+                    let score = cs0.unchecked_add(last_pos_cost.unchecked_mul(lambda64));
                     if score < best_score {
                         best_score = score;
-                        best_path[0] = n; // best eob position
-                        best_path[1] = m; // best node index
-                        best_path[2] = best_prev; // best predecessor
+                        best_last = n as c_int;
+                        best_node_idx = 0;
                     }
                 }
+
+                // m = 1 (level = level0 + 1 >= 2, ctx is always 2)
+                if m1_alive {
+                    let level1 = level0.unchecked_add(1);
+                    let new_error1 = new_error0.unchecked_sub(q);
+                    let delta_error1 = weight.unchecked_mul(
+                        new_error1.unchecked_mul(new_error1).unchecked_sub(coeff0_sq),
+                    );
+                    let idx1 = if level1 > MAX_VARIABLE_LEVEL as c_int {
+                        MAX_VARIABLE_LEVEL
+                    } else {
+                        level1 as usize
+                    };
+                    let fixed_cost1 =
+                        *VP8_LEVEL_FIXED_COSTS.get_unchecked(level1 as usize) as ScoreT;
+                    let base_score1 = (delta_error1 as ScoreT)
+                        .unchecked_mul(RD_DISTO_MULT as ScoreT)
+                        .unchecked_add(fixed_cost1.unchecked_mul(lambda64));
+                    let s0 = prev_score0
+                        .unchecked_add((*prev_costs0.add(idx1) as ScoreT).unchecked_mul(lambda64));
+                    let s1 = prev_score1
+                        .unchecked_add((*prev_costs1.add(idx1) as ScoreT).unchecked_mul(lambda64));
+                    let (best_s1, best_prev1) = if s1 < s0 { (s1, 1i8) } else { (s0, 0i8) };
+                    let cs1 = best_s1.unchecked_add(base_score1);
+                    nodes_ptr
+                        .add(n * 2 + 1)
+                        .write(Node { prev: best_prev1, sign, level: level1 as i16 });
+                    cur_score1 = cs1;
+                    ctx1_next = 2;
+
+                    if cs1 < best_score {
+                        let last_pos_cost: ScoreT = if n < 15 {
+                            let band = *VP8_ENC_BANDS.get_unchecked(n + 1) as usize;
+                            vp8_bit_cost(0, probas.get_unchecked(band).get_unchecked(2)[0])
+                                as ScoreT
+                        } else {
+                            0
+                        };
+                        let score = cs1.unchecked_add(last_pos_cost.unchecked_mul(lambda64));
+                        if score < best_score {
+                            best_score = score;
+                            best_last = n as c_int;
+                            best_node_idx = 1;
+                        }
+                    }
+                } else {
+                    cur_score1 = MAX_COST;
+                    ctx1_next = 2;
+                }
+            }
+
+            prev_score0 = cur_score0;
+            prev_score1 = cur_score1;
+            if n < last {
+                let next_costs = costs.get_unchecked(n + 1);
+                let nc0 = *next_costs.get_unchecked(ctx0_next) as *const u16;
+                prev_costs0 = nc0;
+                prev_costs1 = if m1_alive {
+                    *next_costs.get_unchecked(ctx1_next) as *const u16
+                } else {
+                    nc0
+                };
             }
         }
 
-        // Fresh start
-        // Beware! We must preserve in[0]/out[0] value for TYPE_I16_AC case.
-        if coeff_type == CoefficientType::TypeI16AC as c_int {
-            memset(in_.wrapping_add(1).cast(), 0, 15 * size_of::<i16>());
-            memset(out.wrapping_add(1).cast(), 0, 15 * size_of::<i16>());
+        if best_last == -1 {
+            if !SKIP_ZERO_CLEAR {
+                if FIRST == 1 {
+                    let in0 = *in_;
+                    let out0 = *out;
+                    ptr::write_bytes(in_, 0, 16);
+                    ptr::write_bytes(out, 0, 16);
+                    *in_ = in0;
+                    *out = out0;
+                } else {
+                    ptr::write_bytes(in_, 0, 16);
+                    ptr::write_bytes(out, 0, 16);
+                }
+            }
+            return (0, skip_cost as c_int); // skip!
+        }
+
+        // Fresh start.
+        // Beware! We must preserve in[0]/out[0] value for TYPE_I16_AC case (FIRST == 1).
+        if FIRST == 1 {
+            let in0 = *in_;
+            let out0 = *out;
+            ptr::write_bytes(in_, 0, 16);
+            ptr::write_bytes(out, 0, 16);
+            *in_ = in0;
+            *out = out0;
         } else {
-            memset(in_.cast(), 0, 16 * size_of::<i16>());
-            memset(out.cast(), 0, 16 * size_of::<i16>());
-        }
-        if (best_path[0] == -1) {
-            return 0; // skip!
+            ptr::write_bytes(in_, 0, 16);
+            ptr::write_bytes(out, 0, 16);
         }
 
-        {
-            // Unwind the best path.
-            // Note: best-prev on terminal node is not necessarily equal to the
-            // best_prev for non-terminal. So we patch best_path[2] in.
-            let mut nz: c_int = 0;
-            let mut best_node = best_path[1];
-            n = best_path[0];
-            (*node(&mut nodes, n as usize, best_node as usize)).prev = best_path[2] as i8; // force best-prev for terminal
-
-            while n >= first {
-                let node = node(&mut nodes, n as usize, best_node as usize);
-                let j = *ZIGZAG.get_unchecked(n as usize) as usize;
-                (*out.wrapping_add(n as usize)) =
-                    if (*node).sign != 0 { (*node).level.wrapping_neg() } else { (*node).level };
-                nz |= (*node).level as i32;
-                *in_.wrapping_add(j) =
-                    (*out.wrapping_add(n as usize)).wrapping_mul((*mtx).q[j] as i16);
-                best_node = (*node).prev as i32;
-                n -= 1;
+        // Unwind the best path. For FIRST == 0, also count non-zero AC coeffs
+        // so callers can test flatness without rescanning `out`. When COMPUTE_COST
+        // is true, accumulate the exact residual bit cost directly along the path.
+        let mut ac_nz: c_int = 0;
+        let mut n = best_last as usize;
+        let mut cur = nodes_ptr.add(n * 2 + best_node_idx).read();
+        let mut bit_cost: c_int = if COMPUTE_COST {
+            let v_last = cur.level as usize;
+            let eob = if n < 15 {
+                let b = *VP8_ENC_BANDS.get_unchecked(n + 1) as usize;
+                let ctx_end = if v_last == 1 { 1 } else { 2 };
+                vp8_bit_cost(0, probas.get_unchecked(b).get_unchecked(ctx_end)[0])
+            } else {
+                0
+            };
+            init_rate as c_int + eob
+        } else {
+            0
+        };
+        loop {
+            let j = *ZIGZAG.get_unchecked(n) as usize;
+            let level = cur.level;
+            let signed_level = if cur.sign != 0 { level.wrapping_neg() } else { level };
+            *out.add(n) = signed_level;
+            if FIRST == 0 {
+                ac_nz += ((n != 0) & (level != 0)) as c_int;
             }
-            return (nz != 0) as c_int;
+            let q_cur = if FIRST == 1 || n != 0 { q1 as i16 } else { q0 as i16 };
+            *in_.add(j) = signed_level.wrapping_mul(q_cur);
+            if n == FIRST {
+                if COMPUTE_COST {
+                    let v = level as usize;
+                    let clamped = if v > MAX_VARIABLE_LEVEL { MAX_VARIABLE_LEVEL } else { v };
+                    let t = *costs.get_unchecked(FIRST).get_unchecked(ctx0 as usize);
+                    bit_cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(v) as c_int
+                        + *t.add(clamped) as c_int;
+                }
+                break;
+            }
+            let prev = nodes_ptr.add((n - 1) * 2 + cur.prev as usize).read();
+            if COMPUTE_COST {
+                let v = level as usize;
+                let clamped = if v > MAX_VARIABLE_LEVEL { MAX_VARIABLE_LEVEL } else { v };
+                let prev_ctx = if prev.level > 2 { 2 } else { prev.level as usize };
+                let t = *costs.get_unchecked(n).get_unchecked(prev_ctx);
+                bit_cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(v) as c_int
+                    + *t.add(clamped) as c_int;
+            }
+            cur = prev;
+            n -= 1;
         }
+        (if FIRST == 0 { ac_nz + 1 } else { 1 }, bit_cost)
     }
-
-    0
 }
 
 //------------------------------------------------------------------------------
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(never)]
+unsafe fn trellis_quantize_block_neon<
+    const FIRST: usize,
+    const SKIP_ZERO_CLEAR: bool,
+    const COMPUTE_COST: bool,
+>(
+    enc: *const VP8Encoder,
+    in_: *mut i16,
+    out: *mut i16,
+    ctx0: c_int,
+    coeff_type: c_int,
+    mtx: *const VP8Matrix,
+    lambda: c_int,
+) -> (c_int, c_int) {
+    trellis_quantize_block::<FIRST, SKIP_ZERO_CLEAR, COMPUTE_COST>(
+        enc, in_, out, ctx0, coeff_type, mtx, lambda,
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,sse4.1,popcnt,bmi1,bmi2,lzcnt")]
+#[inline(never)]
+unsafe fn trellis_quantize_block_avx2<
+    const FIRST: usize,
+    const SKIP_ZERO_CLEAR: bool,
+    const COMPUTE_COST: bool,
+>(
+    enc: *const VP8Encoder,
+    in_: *mut i16,
+    out: *mut i16,
+    ctx0: c_int,
+    coeff_type: c_int,
+    mtx: *const VP8Matrix,
+    lambda: c_int,
+) -> (c_int, c_int) {
+    unsafe {
+        trellis_quantize_block::<FIRST, SKIP_ZERO_CLEAR, COMPUTE_COST>(
+            enc, in_, out, ctx0, coeff_type, mtx, lambda,
+        )
+    }
+}
+
 /// Performs: difference, transform, quantize, back-transform, add
 /// all at once. Output is the reconstructed block in *yuv_out, and the
 /// quantized levels in *levels.
-fn reconstruct_intra_16(
+fn reconstruct_intra_16<const COMPUTE_COST: bool>(
     it: *mut VP8EncIterator,
     rd: *mut VP8ModeScore,
     yuv_out: *mut u8,
     mode: c_int,
-) -> c_int {
+) -> (c_int, c_int) {
     let mut nz: c_int = 0;
+    let mut ac_cost: c_int = 0;
     unsafe {
         let enc = (*it).enc;
         let ref_ = (*it).yuv_p.add(VP8I16ModeOffsets[mode as usize] as usize);
@@ -836,19 +1108,22 @@ fn reconstruct_intra_16(
         // Keep as a raw pointer: callers hold a raw pointer to `(*enc).dqm` across
         // this call, and forming a whole-struct `&mut` here would invalidate it.
         let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
-        let mut tmp: [[i16; 16]; 16] = Default::default();
-        let mut dc_tmp: [i16; 16] = Default::default();
+        let mut tmp = mem::MaybeUninit::<[[i16; 16]; 16]>::uninit();
+        let tmp_ptr = tmp.as_mut_ptr().cast::<[i16; 16]>();
+        let mut dc_tmp = mem::MaybeUninit::<[i16; 16]>::uninit();
+        let dc_tmp_ptr = dc_tmp.as_mut_ptr().cast::<i16>();
 
+        let ftransform2 = VP8FTransform2.expect("VP8FTransform2 must be set");
         for n in (0..16).step_by(2) {
-            VP8FTransform2.expect("VP8FTransform2 must be set")(
-                src.add(VP8Scan[n] as usize),
-                ref_.add(VP8Scan[n] as usize),
-                &mut tmp[n][0],
-            );
+            let scan = *VP8Scan.get_unchecked(n) as usize;
+            ftransform2(src.add(scan), ref_.add(scan), tmp_ptr.add(n).cast::<i16>());
         }
-        VP8FTransformWHT.expect("VP8FTransformWHT must be set")(&tmp[0][0], &mut dc_tmp[0]);
+        VP8FTransformWHT.expect("VP8FTransformWHT must be set")(
+            tmp_ptr.cast::<i16>(),
+            dc_tmp_ptr,
+        );
         nz |= VP8EncQuantizeBlockWHT.expect("VP8EncQuantizeBlockWHT must be set")(
-            &mut dc_tmp[0],
+            dc_tmp_ptr,
             &mut (*rd).y_dc_levels[0],
             &(*dqm).y2,
         ) << 24;
@@ -859,9 +1134,9 @@ fn reconstruct_intra_16(
             for y in 0..4 {
                 for x in 0..4 {
                     let ctx: c_int = (*it).top_nz[x] + (*it).left_nz[y];
-                    let non_zero: c_int = trellis_quantize_block(
+                    let (non_zero, block_cost) = trellis_quantize_block::<1, false, COMPUTE_COST>(
                         enc,
-                        &mut tmp[n][0],
+                        tmp_ptr.add(n).cast::<i16>(),
                         &mut (*rd).y_ac_levels[n][0],
                         ctx,
                         CoefficientType::TypeI16AC as c_int,
@@ -872,17 +1147,21 @@ fn reconstruct_intra_16(
                     (*it).top_nz[x] = non_zero;
                     (*rd).y_ac_levels[n][0] = 0;
                     nz |= non_zero << n as c_int;
+                    if COMPUTE_COST {
+                        ac_cost += block_cost;
+                    }
                     n += 1;
                 }
             }
         } else {
+            let quantize_2blocks = VP8EncQuantize2Blocks.expect("VP8EncQuantize2Blocks must be set");
             for n in (0..16).step_by(2) {
                 // Zero-out the first coeff, so that: a) nz is correct below, and
                 // b) finding 'last' non-zero coeffs in SetResidualCoeffs() is simplified.
-                tmp[n][0] = 0;
-                tmp[n + 1][0] = 0;
-                nz |= VP8EncQuantize2Blocks.expect("VP8EncQuantize2Blocks must be set")(
-                    &mut tmp[n][0],
+                (*tmp_ptr.add(n))[0] = 0;
+                (*tmp_ptr.add(n + 1))[0] = 0;
+                nz |= quantize_2blocks(
+                    tmp_ptr.add(n).cast::<i16>(),
                     &mut (*rd).y_ac_levels[n][0],
                     &(*dqm).y1,
                 ) << n;
@@ -893,21 +1172,19 @@ fn reconstruct_intra_16(
 
         // Transform back
         (vp8_dec_dsp().transform_wht.expect("VP8TransformWHT must be set"))(
-            &mut dc_tmp[0],
-            &mut tmp[0][0],
+            dc_tmp_ptr,
+            tmp_ptr.cast::<i16>(),
         );
+        let itransform = VP8ITransform.expect("VP8ITransform must be set");
         for n in (0..16).step_by(2) {
-            VP8ITransform.expect("VP8ITransform must be set")(
-                ref_.add(VP8Scan[n] as usize),
-                &tmp[n][0],
-                yuv_out.add(VP8Scan[n] as usize),
-                1,
-            );
+            let scan = *VP8Scan.get_unchecked(n) as usize;
+            itransform(ref_.add(scan), tmp_ptr.add(n).cast::<i16>(), yuv_out.add(scan), 1);
         }
     }
-    nz
+    (nz, ac_cost)
 }
 
+#[inline]
 fn reconstruct_intra_4(
     it: *mut VP8EncIterator,
     levels: *mut i16,
@@ -918,34 +1195,36 @@ fn reconstruct_intra_4(
     let mut nz: c_int = 0;
     unsafe {
         let enc = (*it).enc;
-        let ref_ = (*it).yuv_p.add(VP8I4ModeOffsets[mode as usize] as usize);
+        let ref_ = (*it).yuv_p.add(*VP8I4ModeOffsets.get_unchecked(mode as usize) as usize);
         // Keep as a raw pointer: callers hold a raw pointer to `(*enc).dqm` across
         // this call, and forming a whole-struct `&mut` here would invalidate it.
         let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
-        let mut tmp: [i16; 16] = Default::default();
+        let mut tmp = mem::MaybeUninit::<[i16; 16]>::uninit();
+        let tmp_ptr = tmp.as_mut_ptr().cast::<i16>();
 
-        VP8FTransform.expect("VP8FTransform must be set")(src, ref_, &mut tmp[0]);
+        VP8FTransform.expect("VP8FTransform must be set")(src, ref_, tmp_ptr);
         if DO_TRELLIS_I4 && (*it).do_trellis != 0 {
-            let x: c_int = (*it).i4 & 3;
-            let y: c_int = (*it).i4 >> 2;
-            let ctx: c_int = (*it).top_nz[x as usize] + (*it).left_nz[y as usize];
-            nz = trellis_quantize_block(
+            let x = ((*it).i4 & 3) as usize;
+            let y = ((*it).i4 >> 2) as usize;
+            let ctx: c_int = *(*it).top_nz.get_unchecked(x) + *(*it).left_nz.get_unchecked(y);
+            nz = (trellis_quantize_block::<0, false, false>(
                 enc,
-                &mut tmp[0],
+                tmp_ptr,
                 levels,
                 ctx,
                 CoefficientType::TypeI4AC as c_int,
                 &mut (*dqm).y1,
                 (*dqm).lambda_trellis_i4,
-            );
+            )
+            .0 != 0) as c_int;
         } else {
             nz = VP8EncQuantizeBlock.expect("VP8EncQuantizeBlock must be set")(
-                &mut tmp[0],
+                tmp_ptr,
                 levels,
                 &mut (*dqm).y1,
             );
         }
-        VP8ITransform.expect("VP8ITransform must be set")(ref_, &mut tmp[0], yuv_out, 0);
+        VP8ITransform.expect("VP8ITransform must be set")(ref_, tmp_ptr, yuv_out, 0);
     }
     nz
 }
@@ -965,25 +1244,25 @@ const DSCALE: c_int = 1;
 
 /// Quantize as usual, but also compute and return the quantization error.
 /// Error is already divided by DSHIFT.
-fn quantize_single(v: *mut i16, mtx: *const VP8Matrix) -> c_int {
+#[inline(always)]
+fn quantize_single(v: *mut i16, zthresh0: c_int, iq0: u32, bias0: u32, q0: c_int) -> c_int {
     unsafe {
-        let mut val = *v;
+        let mut val = *v as c_int;
         let sign = val < 0;
         if sign {
             val = -val;
         }
-        if val as c_int > (*mtx).zthresh[0] as c_int {
-            let q_v: c_int =
-                quantdiv(val as u32, (*mtx).iq[0] as u32, (*mtx).bias[0]) * (*mtx).q[0] as c_int;
-            let err = val as c_int - q_v;
+        if val > zthresh0 {
+            let q_v: c_int = quantdiv(val as u32, iq0, bias0) * q0;
+            let err = val - q_v;
             *v = if sign { -q_v as i16 } else { q_v as i16 };
             return if sign { -err >> DSCALE } else { err >> DSCALE };
         }
         *v = 0;
         if sign {
-            -val as c_int >> DSCALE
+            -val >> DSCALE
         } else {
-            val as c_int >> DSCALE
+            val >> DSCALE
         }
     }
 }
@@ -1008,21 +1287,25 @@ fn correct_dc_values(
     // int16_t tmp[][16].
     const TMP_SUBARRAY_SIZE: usize = 16;
     unsafe {
-        for ch in (0..=1) {
+        let zthresh0 = (*mtx).zthresh[0] as c_int;
+        let iq0 = (*mtx).iq[0] as u32;
+        let bias0 = (*mtx).bias[0];
+        let q0 = (*mtx).q[0] as c_int;
+        for ch in 0..=1 {
             let top: *const i8 = &(*((*it).top_derr).add((*it).x as usize))[ch][0];
             let left: *const i8 = &(*it).left_derr[ch][0];
             let c: *mut i16 = tmp.add(ch * 4 * TMP_SUBARRAY_SIZE);
             *c.add(0 * TMP_SUBARRAY_SIZE) +=
                 ((C1 * *top as i32 + C2 * *left as i32) >> (DSHIFT - DSCALE)) as i16;
-            let err0 = quantize_single(&mut *c.add(0 * TMP_SUBARRAY_SIZE), mtx);
+            let err0 = quantize_single(&mut *c.add(0 * TMP_SUBARRAY_SIZE), zthresh0, iq0, bias0, q0);
             *c.add(1 * TMP_SUBARRAY_SIZE) +=
                 ((C1 * *top.add(1) as i32 + C2 * err0) >> (DSHIFT - DSCALE)) as i16;
-            let err1 = quantize_single(&mut *c.add(1 * TMP_SUBARRAY_SIZE), mtx);
+            let err1 = quantize_single(&mut *c.add(1 * TMP_SUBARRAY_SIZE), zthresh0, iq0, bias0, q0);
             *c.add(2 * TMP_SUBARRAY_SIZE) +=
                 ((C1 * err0 + C2 * *left.add(1) as i32) >> (DSHIFT - DSCALE)) as i16;
-            let err2 = quantize_single(&mut *c.add(2 * TMP_SUBARRAY_SIZE), mtx);
+            let err2 = quantize_single(&mut *c.add(2 * TMP_SUBARRAY_SIZE), zthresh0, iq0, bias0, q0);
             *c.add(3 * TMP_SUBARRAY_SIZE) += ((C1 * err1 + C2 * err2) >> (DSHIFT - DSCALE)) as i16;
-            let err3 = quantize_single(&mut *c.add(3 * TMP_SUBARRAY_SIZE), mtx);
+            let err3 = quantize_single(&mut *c.add(3 * TMP_SUBARRAY_SIZE), zthresh0, iq0, bias0, q0);
             // error 'err' is bounded by mtx->q[0] which is 132 at max. Hence
             // err >> DSCALE will fit in an int8_t type if DSCALE>=1.
             debug_assert!(err1.abs() <= 127 && err2.abs() <= 127 && err3.abs() <= 127);
@@ -1064,17 +1347,16 @@ fn reconstruct_uv(
         let ref_ = (*it).yuv_p.add(VP8UVModeOffsets[mode as usize] as usize);
         let src = (*it).yuv_in.add(U_OFF_ENC);
         let dqm = &mut (*enc).dqm[(*(*it).mb).segment() as usize];
-        let mut tmp: [[i16; 16]; 8] = Default::default();
+        let mut tmp = mem::MaybeUninit::<[[i16; 16]; 8]>::uninit();
+        let tmp_ptr = tmp.as_mut_ptr().cast::<[i16; 16]>();
 
+        let ftransform2 = VP8FTransform2.expect("VP8FTransform2 must be set");
         for n in (0..8).step_by(2) {
-            VP8FTransform2.expect("VP8FTransform2 must be set")(
-                src.add(VP8ScanUV[n] as usize),
-                ref_.add(VP8ScanUV[n] as usize),
-                &mut tmp[n][0],
-            );
+            let scan = *VP8ScanUV.get_unchecked(n) as usize;
+            ftransform2(src.add(scan), ref_.add(scan), tmp_ptr.add(n).cast::<i16>());
         }
         if !(*it).top_derr.is_null() {
-            correct_dc_values(it, &(*dqm).uv, &mut tmp[0][0], rd);
+            correct_dc_values(it, &(*dqm).uv, tmp_ptr.cast::<i16>(), rd);
         }
 
         if (DO_TRELLIS_UV && (*it).do_trellis != 0) {
@@ -1083,15 +1365,16 @@ fn reconstruct_uv(
                 for y in 0..2 {
                     for x in 0..2 {
                         let ctx = (*it).top_nz[4 + ch + x] + (*it).left_nz[4 + ch + y];
-                        let non_zero = trellis_quantize_block(
+                        let non_zero = (trellis_quantize_block::<0, false, false>(
                             enc,
-                            &mut tmp[n][0],
+                            tmp_ptr.add(n).cast::<i16>(),
                             &mut (*rd).uv_levels[n][0],
                             ctx,
                             CoefficientType::TypeChromaA as c_int,
                             &mut (*dqm).uv,
                             (*dqm).lambda_trellis_uv,
-                        );
+                        )
+                        .0 != 0) as c_int;
                         (*it).left_nz[4 + ch + y] = non_zero;
                         (*it).top_nz[4 + ch + x] = non_zero;
                         nz |= non_zero << n;
@@ -1100,22 +1383,20 @@ fn reconstruct_uv(
                 }
             }
         } else {
+            let quantize_2blocks = VP8EncQuantize2Blocks.expect("VP8EncQuantize2Blocks must be set");
             for n in (0..8).step_by(2) {
-                nz |= VP8EncQuantize2Blocks.expect("VP8EncQuantize2Blocks must be set")(
-                    &mut tmp[n][0],
+                nz |= quantize_2blocks(
+                    tmp_ptr.add(n).cast::<i16>(),
                     &mut (*rd).uv_levels[n][0],
                     &(*dqm).uv,
                 ) << n;
             }
         }
 
+        let itransform = VP8ITransform.expect("VP8ITransform must be set");
         for n in (0..8).step_by(2) {
-            VP8ITransform.expect("VP8ITransform must be set")(
-                ref_.add(VP8ScanUV[n] as usize),
-                &mut tmp[n][0],
-                yuv_out.add(VP8ScanUV[n] as usize),
-                1,
-            );
+            let scan = *VP8ScanUV.get_unchecked(n) as usize;
+            itransform(ref_.add(scan), tmp_ptr.add(n).cast::<i16>(), yuv_out.add(scan), 1);
         }
     }
     nz << 16
@@ -1144,19 +1425,586 @@ fn swap_out(it: *mut VP8EncIterator) {
     }
 }
 
-fn pick_best_intra_16(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
-    const NUM_BLOCKS: c_int = 16;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,sse4.1,popcnt,bmi1,bmi2,lzcnt")]
+unsafe fn pick_best_intra_16_avx2(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
+    use crate::dsp::{
+        do_quantize_block_regs_avx2, ftransform_dual_regs_avx2, ftransform_wht_dense_regs_avx2,
+        itransform_two_and_sse_avx2, load_4x4_u8_avx2, transform_wht_dense_regs_avx2,
+        wht_score_4x4_regs_avx2,
+    };
+    use crate::enc::cost_enc_impl::residual_cost_block_known_last;
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi16, _mm256_loadu_si256,
+        _mm256_movemask_epi8, _mm256_permute2x128_si256, _mm256_set_epi16, _mm256_setzero_si256,
+        _mm256_storeu_si256, _mm_cvtsi128_si32,
+    };
+
     unsafe {
-        // Keep as a raw pointer: helpers in this call stack access `(*enc).dqm`
-        // via `it`, so holding `&mut` across calls causes aliasing UB.
-        let dqm = &raw mut (*(*it).enc).dqm[(*(*it).mb).segment() as usize];
-        let lambda = (*dqm).lambda_i16;
+        let enc = (*it).enc;
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_i16 as ScoreT;
         let tlambda = (*dqm).tlambda;
         let src: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
-        let mut rd_tmp = VP8ModeScore::default();
-        let mut rd_cur: *mut VP8ModeScore = &mut rd_tmp;
+        let yuv_p = (*it).yuv_p;
+        let do_trellis = DO_TRELLIS_I16 && (*it).do_trellis != 0;
+        let y1_mtx = &raw const (*dqm).y1;
+        let y1_sharpen = (*y1_mtx).sharpen.as_ptr();
+        let y2_mtx = &raw const (*dqm).y2;
+        let lambda_trellis = (*dqm).lambda_trellis_i16;
+
+        let ac_prob = (*enc).proba.coeffs[0].as_ptr();
+        let ac_costs = (*enc).proba.remapped_costs[0].as_ptr();
+        let dc_prob = (*enc).proba.coeffs[1].as_ptr();
+        let dc_costs = (*enc).proba.remapped_costs[1].as_ptr();
+
+        let zero_256 = _mm256_setzero_si256();
+        let mask_no_dc = _mm256_set_epi16(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
+        let w_all = _mm256_loadu_si256(WEIGHT_Y.as_ptr() as *const __m256i);
+
+        let mut rd_tmp = mem::MaybeUninit::<VP8ModeScore>::uninit();
+        let mut rd_cur: *mut VP8ModeScore = rd_tmp.as_mut_ptr();
         let mut rd_best: *mut VP8ModeScore = rd;
-        let mut flat = is_flat_source_16((*it).yuv_in.add(Y_OFF_ENC));
+        let mut flat = is_flat_source_16(src);
+        let mut src_wht_valid = false;
+        let mut src_wht = [0i32; 16];
+
+        let mut tmp_buf = mem::MaybeUninit::<[[i16; 16]; 16]>::uninit();
+        let tmp_buf_ptr = tmp_buf.as_mut_ptr().cast::<[i16; 16]>();
+        let mut dc_in = [0i16; 16];
+
+        (*rd).mode_i16 = -1;
+        for mode in 0..NUM_PRED_MODES as c_int {
+            let tmp_dst: *mut u8 = (*it).yuv_out2.add(Y_OFF_ENC);
+            let ref_ = yuv_p.add(*VP8I16ModeOffsets.get_unchecked(mode as usize) as usize);
+            (*rd_cur).mode_i16 = mode;
+
+            vp8_iterator_nz_to_bytes(it);
+            let mut top_nz = [(*it).top_nz[0], (*it).top_nz[1], (*it).top_nz[2], (*it).top_nz[3]];
+            let mut left_nz =
+                [(*it).left_nz[0], (*it).left_nz[1], (*it).left_nz[2], (*it).left_nz[3]];
+            let dc_ctx = ((*it).top_nz[8] + (*it).left_nz[8]) as usize;
+
+            let mut nz: c_int = 0;
+            let mut ac_cost: c_int = 0;
+
+            if !do_trellis {
+                let mut n = 0usize;
+                for y in 0..4 {
+                    let mut left = left_nz[y];
+                    for pair in 0..2 {
+                        let x0 = pair * 2;
+                        let scan = *VP8Scan.get_unchecked(n) as usize;
+                        let (d0_g1, d2_f3) = ftransform_dual_regs_avx2(src.add(scan), ref_.add(scan));
+                        let blk0 = _mm256_permute2x128_si256(d0_g1, d2_f3, 0x20);
+                        let blk1 = _mm256_permute2x128_si256(d0_g1, d2_f3, 0x31);
+                        *dc_in.get_unchecked_mut(n) =
+                            _mm_cvtsi128_si32(_mm256_castsi256_si128(blk0)) as i16;
+                        *dc_in.get_unchecked_mut(n + 1) =
+                            _mm_cvtsi128_si32(_mm256_castsi256_si128(blk1)) as i16;
+
+                        let blk0_ac = _mm256_and_si256(blk0, mask_no_dc);
+                        let (deq0, lvl0, is_nz0) =
+                            do_quantize_block_regs_avx2(blk0_ac, y1_sharpen, y1_mtx);
+                        _mm256_storeu_si256(tmp_buf_ptr.add(n) as *mut __m256i, deq0);
+                        let lvl0_ptr = (*rd_cur).y_ac_levels[n].as_mut_ptr();
+                        _mm256_storeu_si256(lvl0_ptr as *mut __m256i, lvl0);
+                        let ctx0 = (top_nz[x0] + left) as usize;
+                        if is_nz0 {
+                            nz |= 1 << n;
+                            let eq = _mm256_cmpeq_epi16(lvl0, zero_256);
+                            let nz_bytes = !(_mm256_movemask_epi8(eq) as u32);
+                            let last = ((31 - nz_bytes.leading_zeros()) >> 1) as usize;
+                            ac_cost += residual_cost_block_known_last::<1>(
+                                ctx0, lvl0_ptr, last, ac_prob, ac_costs,
+                            );
+                            top_nz[x0] = 1;
+                            left = 1;
+                        } else {
+                            let p0 = *(*ac_prob.add(1)).get_unchecked(ctx0).get_unchecked(0);
+                            ac_cost += vp8_bit_cost(0, p0);
+                            top_nz[x0] = 0;
+                            left = 0;
+                        }
+
+                        let blk1_ac = _mm256_and_si256(blk1, mask_no_dc);
+                        let (deq1, lvl1, is_nz1) =
+                            do_quantize_block_regs_avx2(blk1_ac, y1_sharpen, y1_mtx);
+                        _mm256_storeu_si256(tmp_buf_ptr.add(n + 1) as *mut __m256i, deq1);
+                        let lvl1_ptr = (*rd_cur).y_ac_levels[n + 1].as_mut_ptr();
+                        _mm256_storeu_si256(lvl1_ptr as *mut __m256i, lvl1);
+                        let ctx1 = (top_nz[x0 + 1] + left) as usize;
+                        if is_nz1 {
+                            nz |= 1 << (n + 1);
+                            let eq = _mm256_cmpeq_epi16(lvl1, zero_256);
+                            let nz_bytes = !(_mm256_movemask_epi8(eq) as u32);
+                            let last = ((31 - nz_bytes.leading_zeros()) >> 1) as usize;
+                            ac_cost += residual_cost_block_known_last::<1>(
+                                ctx1, lvl1_ptr, last, ac_prob, ac_costs,
+                            );
+                            top_nz[x0 + 1] = 1;
+                            left = 1;
+                        } else {
+                            let p0 = *(*ac_prob.add(1)).get_unchecked(ctx1).get_unchecked(0);
+                            ac_cost += vp8_bit_cost(0, p0);
+                            top_nz[x0 + 1] = 0;
+                            left = 0;
+                        }
+                        n += 2;
+                    }
+                    left_nz[y] = left;
+                }
+            } else {
+                for n in (0..16).step_by(2) {
+                    let scan = *VP8Scan.get_unchecked(n) as usize;
+                    let (d0_g1, d2_f3) = ftransform_dual_regs_avx2(src.add(scan), ref_.add(scan));
+                    let blk0 = _mm256_permute2x128_si256(d0_g1, d2_f3, 0x20);
+                    let blk1 = _mm256_permute2x128_si256(d0_g1, d2_f3, 0x31);
+                    *dc_in.get_unchecked_mut(n) =
+                        _mm_cvtsi128_si32(_mm256_castsi256_si128(blk0)) as i16;
+                    *dc_in.get_unchecked_mut(n + 1) =
+                        _mm_cvtsi128_si32(_mm256_castsi256_si128(blk1)) as i16;
+                    _mm256_storeu_si256(tmp_buf_ptr.add(n) as *mut __m256i, blk0);
+                    _mm256_storeu_si256(tmp_buf_ptr.add(n + 1) as *mut __m256i, blk1);
+                }
+                let mut n = 0usize;
+                for y in 0..4 {
+                    let mut left = left_nz[y];
+                    for x in 0..4 {
+                        let ctx = top_nz[x] + left;
+                        let (non_zero, block_cost) = trellis_quantize_block_avx2::<1, false, true>(
+                            enc,
+                            tmp_buf_ptr.add(n).cast::<i16>(),
+                            &mut (*rd_cur).y_ac_levels[n][0],
+                            ctx,
+                            CoefficientType::TypeI16AC as c_int,
+                            y1_mtx,
+                            lambda_trellis,
+                        );
+                        (*rd_cur).y_ac_levels[n][0] = 0;
+                        top_nz[x] = non_zero;
+                        left = non_zero;
+                        nz |= non_zero << n as c_int;
+                        ac_cost += block_cost;
+                        n += 1;
+                    }
+                    left_nz[y] = left;
+                }
+            }
+
+            (*it).top_nz[0] = top_nz[0];
+            (*it).top_nz[1] = top_nz[1];
+            (*it).top_nz[2] = top_nz[2];
+            (*it).top_nz[3] = top_nz[3];
+            (*it).left_nz[0] = left_nz[0];
+            (*it).left_nz[1] = left_nz[1];
+            (*it).left_nz[2] = left_nz[2];
+            (*it).left_nz[3] = left_nz[3];
+
+            let dc_v = ftransform_wht_dense_regs_avx2(dc_in.as_ptr());
+            let (dc_deq, dc_lvl, dc_is_nz) =
+                do_quantize_block_regs_avx2(dc_v, ptr::null(), y2_mtx);
+            let dc_lvl_ptr = (*rd_cur).y_dc_levels.as_mut_ptr();
+            _mm256_storeu_si256(dc_lvl_ptr as *mut __m256i, dc_lvl);
+            let dc_cost = if dc_is_nz {
+                nz |= 1 << 24;
+                let eq = _mm256_cmpeq_epi16(dc_lvl, zero_256);
+                let nz_bytes = !(_mm256_movemask_epi8(eq) as u32);
+                let last = ((31 - nz_bytes.leading_zeros()) >> 1) as usize;
+                residual_cost_block_known_last::<0>(dc_ctx, dc_lvl_ptr, last, dc_prob, dc_costs)
+            } else {
+                let dc_p0 = *(*dc_prob).get_unchecked(dc_ctx).get_unchecked(0);
+                vp8_bit_cost(0, dc_p0)
+            };
+            (*rd_cur).nz = nz as u32;
+
+            // Update `flat` before any early-out so subsequent modes see identical state.
+            if flat {
+                flat = (nz & 0xffff) == 0;
+            }
+
+            let h = *VP8FixedCostsI16.get_unchecked(mode as usize) as i64;
+            let r = (ac_cost + dc_cost) as i64;
+            let rate_term = (r + h) * lambda;
+            if mode > 0 && rate_term >= (*rd_best).score {
+                continue;
+            }
+
+            let dc_out =
+                if dc_is_nz { transform_wht_dense_regs_avx2(dc_deq) } else { [0i16; 16] };
+            let mut d: i64 = 0;
+            for n in (0..16).step_by(2) {
+                let scan = *VP8Scan.get_unchecked(n) as usize;
+                d += itransform_two_and_sse_avx2(
+                    src.add(scan),
+                    ref_.add(scan),
+                    _mm256_loadu_si256(tmp_buf_ptr.add(n) as *const __m256i),
+                    _mm256_loadu_si256(tmp_buf_ptr.add(n + 1) as *const __m256i),
+                    true,
+                    *dc_out.get_unchecked(n),
+                    *dc_out.get_unchecked(n + 1),
+                    tmp_dst.add(scan),
+                ) as i64;
+            }
+            let d_eff = if flat { d * 2 } else { d };
+            let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d_eff;
+            if mode > 0 && score_no_sd >= (*rd_best).score {
+                continue;
+            }
+            let mut sd = if tlambda != 0 {
+                if !src_wht_valid {
+                    for i in 0..16 {
+                        let scan = *VP8Scan.get_unchecked(i) as usize;
+                        *src_wht.get_unchecked_mut(i) =
+                            wht_score_4x4_regs_avx2(load_4x4_u8_avx2(src.add(scan)), w_all);
+                    }
+                    src_wht_valid = true;
+                }
+                let mut disto_sum = 0i32;
+                for i in 0..16 {
+                    let scan = *VP8Scan.get_unchecked(i) as usize;
+                    let b_wht =
+                        wht_score_4x4_regs_avx2(load_4x4_u8_avx2(tmp_dst.add(scan)), w_all);
+                    disto_sum += (*src_wht.get_unchecked(i) - b_wht).abs() >> 5;
+                }
+                mult_8b(tlambda, disto_sum) as i64
+            } else {
+                0
+            };
+            if flat {
+                sd *= 2;
+            }
+            let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+
+            if mode == 0 || score < (*rd_best).score {
+                (*rd_cur).d = d_eff;
+                (*rd_cur).sd = sd;
+                (*rd_cur).h = h;
+                (*rd_cur).r = r;
+                (*rd_cur).score = score;
+                mem::swap(&mut rd_cur, &mut rd_best);
+                swap_out(it);
+            }
+        }
+        if rd_best != rd {
+            (*rd).d = (*rd_best).d;
+            (*rd).sd = (*rd_best).sd;
+            (*rd).h = (*rd_best).h;
+            (*rd).r = (*rd_best).r;
+            (*rd).score = (*rd_best).score;
+            (*rd).mode_i16 = (*rd_best).mode_i16;
+            (*rd).nz = (*rd_best).nz;
+            ptr::copy_nonoverlapping(
+                (*rd_best).y_dc_levels.as_ptr(),
+                (*rd).y_dc_levels.as_mut_ptr(),
+                16,
+            );
+            ptr::copy_nonoverlapping(
+                (*rd_best).y_ac_levels.as_ptr(),
+                (*rd).y_ac_levels.as_mut_ptr(),
+                16,
+            );
+        }
+        set_rd_score((*dqm).lambda_mode, rd);
+        vp8_set_intra16_mode(it, (*rd).mode_i16);
+
+        if ((*rd).nz & 0x100ffff) == 0x1000000 && (*rd).d > (*dqm).min_disto as i64 {
+            store_max_delta(&mut *dqm, &(*rd).y_dc_levels);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+unsafe fn pick_best_intra_16_neon(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
+    use crate::dsp::{
+        disto_load_w_pub_neon, do_quantize_block_regs_neon, ftransform_regs_neon,
+        ftransform_wht_dense_regs_neon, itransform_two_and_sse_neon, load_4x4_u8_neon,
+        transform_wht_dense_regs_neon, wht_score_4x4_regs_neon,
+    };
+    use crate::enc::cost_enc_impl::residual_cost_block_known_last;
+    use std::arch::aarch64::{vgetq_lane_s16, vld1q_s16, vsetq_lane_s16, vst1q_s16};
+
+    unsafe {
+        let enc = (*it).enc;
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_i16 as ScoreT;
+        let tlambda = (*dqm).tlambda;
+        let src: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
+        let yuv_p = (*it).yuv_p;
+        let do_trellis = DO_TRELLIS_I16 && (*it).do_trellis != 0;
+        let y1_mtx = &raw const (*dqm).y1;
+        let y2_mtx = &raw const (*dqm).y2;
+        let lambda_trellis = (*dqm).lambda_trellis_i16;
+        let ac_prob = (*enc).proba.coeffs[0].as_ptr();
+        let ac_costs = (*enc).proba.remapped_costs[0].as_ptr();
+        let dc_prob = (*enc).proba.coeffs[1].as_ptr();
+        let dc_costs = (*enc).proba.remapped_costs[1].as_ptr();
+        let d4_w = disto_load_w_pub_neon(WEIGHT_Y.as_ptr());
+
+        let mut rd_tmp = mem::MaybeUninit::<VP8ModeScore>::uninit();
+        let mut rd_cur: *mut VP8ModeScore = rd_tmp.as_mut_ptr();
+        let mut rd_best: *mut VP8ModeScore = rd;
+        let mut flat = is_flat_source_16(src);
+        let mut src_wht_valid = false;
+        let mut src_wht = [0i32; 16];
+
+        let mut tmp_buf = mem::MaybeUninit::<[[i16; 16]; 16]>::uninit();
+        let tmp_buf_ptr = tmp_buf.as_mut_ptr().cast::<[i16; 16]>();
+        let mut dc_in = [0i16; 16];
+
+        (*rd).mode_i16 = -1;
+        for mode in 0..NUM_PRED_MODES as c_int {
+            let tmp_dst: *mut u8 = (*it).yuv_out2.add(Y_OFF_ENC);
+            let ref_ = yuv_p.add(*VP8I16ModeOffsets.get_unchecked(mode as usize) as usize);
+            (*rd_cur).mode_i16 = mode;
+
+            vp8_iterator_nz_to_bytes(it);
+            let mut top_nz = [(*it).top_nz[0], (*it).top_nz[1], (*it).top_nz[2], (*it).top_nz[3]];
+            let mut left_nz =
+                [(*it).left_nz[0], (*it).left_nz[1], (*it).left_nz[2], (*it).left_nz[3]];
+            let dc_ctx = ((*it).top_nz[8] + (*it).left_nz[8]) as usize;
+
+            let mut nz: c_int = 0;
+            let mut ac_cost: c_int = 0;
+
+            if !do_trellis {
+                let mut n = 0usize;
+                for y in 0..4 {
+                    let mut left = left_nz[y];
+                    for x in 0..4 {
+                        let scan = *VP8Scan.get_unchecked(n) as usize;
+                        let (b0, b1) = ftransform_regs_neon(
+                            load_4x4_u8_neon(src.add(scan)),
+                            load_4x4_u8_neon(ref_.add(scan)),
+                        );
+                        *dc_in.get_unchecked_mut(n) = vgetq_lane_s16::<0>(b0);
+                        let b0_ac = vsetq_lane_s16::<0>(0, b0);
+                        let (deq0, deq1, zz0, zz1, nz_nib) =
+                            do_quantize_block_regs_neon::<true>(b0_ac, b1, y1_mtx);
+                        let tp = tmp_buf_ptr.add(n).cast::<i16>();
+                        vst1q_s16(tp, deq0);
+                        vst1q_s16(tp.add(8), deq1);
+                        let lvl_ptr = (*rd_cur).y_ac_levels[n].as_mut_ptr();
+                        vst1q_s16(lvl_ptr, zz0);
+                        vst1q_s16(lvl_ptr.add(8), zz1);
+                        let ctx = (top_nz[x] + left) as usize;
+                        if nz_nib != 0 {
+                            nz |= 1 << n;
+                            let last = ((63 - nz_nib.leading_zeros()) >> 2) as usize;
+                            ac_cost += residual_cost_block_known_last::<1>(
+                                ctx, lvl_ptr, last, ac_prob, ac_costs,
+                            );
+                            top_nz[x] = 1;
+                            left = 1;
+                        } else {
+                            let p0 = *(*ac_prob.add(1)).get_unchecked(ctx).get_unchecked(0);
+                            ac_cost += vp8_bit_cost(0, p0);
+                            top_nz[x] = 0;
+                            left = 0;
+                        }
+                        n += 1;
+                    }
+                    left_nz[y] = left;
+                }
+            } else {
+                for n in 0..16 {
+                    let scan = *VP8Scan.get_unchecked(n) as usize;
+                    let (b0, b1) = ftransform_regs_neon(
+                        load_4x4_u8_neon(src.add(scan)),
+                        load_4x4_u8_neon(ref_.add(scan)),
+                    );
+                    *dc_in.get_unchecked_mut(n) = vgetq_lane_s16::<0>(b0);
+                    let tp = tmp_buf_ptr.add(n).cast::<i16>();
+                    vst1q_s16(tp, b0);
+                    vst1q_s16(tp.add(8), b1);
+                }
+                let mut n = 0usize;
+                for y in 0..4 {
+                    let mut left = left_nz[y];
+                    for x in 0..4 {
+                        let ctx = top_nz[x] + left;
+                        let (non_zero, block_cost) = trellis_quantize_block_neon::<1, false, true>(
+                            enc,
+                            tmp_buf_ptr.add(n).cast::<i16>(),
+                            &mut (*rd_cur).y_ac_levels[n][0],
+                            ctx,
+                            CoefficientType::TypeI16AC as c_int,
+                            y1_mtx,
+                            lambda_trellis,
+                        );
+                        (*rd_cur).y_ac_levels[n][0] = 0;
+                        top_nz[x] = non_zero;
+                        left = non_zero;
+                        nz |= non_zero << n as c_int;
+                        ac_cost += block_cost;
+                        n += 1;
+                    }
+                    left_nz[y] = left;
+                }
+            }
+
+            (*it).top_nz[0] = top_nz[0];
+            (*it).top_nz[1] = top_nz[1];
+            (*it).top_nz[2] = top_nz[2];
+            (*it).top_nz[3] = top_nz[3];
+            (*it).left_nz[0] = left_nz[0];
+            (*it).left_nz[1] = left_nz[1];
+            (*it).left_nz[2] = left_nz[2];
+            (*it).left_nz[3] = left_nz[3];
+
+            let (dc_v0, dc_v1) = ftransform_wht_dense_regs_neon(dc_in.as_ptr());
+            let (dc_deq0, dc_deq1, dc_zz0, dc_zz1, dc_nz_nib) =
+                do_quantize_block_regs_neon::<false>(dc_v0, dc_v1, y2_mtx);
+            let dc_lvl_ptr = (*rd_cur).y_dc_levels.as_mut_ptr();
+            vst1q_s16(dc_lvl_ptr, dc_zz0);
+            vst1q_s16(dc_lvl_ptr.add(8), dc_zz1);
+            let dc_cost = if dc_nz_nib != 0 {
+                nz |= 1 << 24;
+                let last = ((63 - dc_nz_nib.leading_zeros()) >> 2) as usize;
+                residual_cost_block_known_last::<0>(dc_ctx, dc_lvl_ptr, last, dc_prob, dc_costs)
+            } else {
+                let dc_p0 = *(*dc_prob).get_unchecked(dc_ctx).get_unchecked(0);
+                vp8_bit_cost(0, dc_p0)
+            };
+            (*rd_cur).nz = nz as u32;
+
+            if flat {
+                flat = (nz & 0xffff) == 0;
+            }
+
+            let h = *VP8FixedCostsI16.get_unchecked(mode as usize) as i64;
+            let r = (ac_cost + dc_cost) as i64;
+            let rate_term = (r + h) * lambda;
+            if mode > 0 && rate_term >= (*rd_best).score {
+                continue;
+            }
+
+            let dc_out = if dc_nz_nib != 0 {
+                transform_wht_dense_regs_neon(dc_deq0, dc_deq1)
+            } else {
+                [0i16; 16]
+            };
+            let mut d: i64 = 0;
+            for n in (0..16).step_by(2) {
+                let scan = *VP8Scan.get_unchecked(n) as usize;
+                let p0 = tmp_buf_ptr.add(n).cast::<i16>();
+                let p1 = tmp_buf_ptr.add(n + 1).cast::<i16>();
+                d += itransform_two_and_sse_neon(
+                    src.add(scan),
+                    ref_.add(scan),
+                    vld1q_s16(p0),
+                    vld1q_s16(p0.add(8)),
+                    vld1q_s16(p1),
+                    vld1q_s16(p1.add(8)),
+                    true,
+                    *dc_out.get_unchecked(n),
+                    *dc_out.get_unchecked(n + 1),
+                    (nz & (1 << n)) == 0,
+                    (nz & (1 << (n + 1))) == 0,
+                    tmp_dst.add(scan),
+                ) as i64;
+            }
+            let d_eff = if flat { d * 2 } else { d };
+            let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d_eff;
+            if mode > 0 && score_no_sd >= (*rd_best).score {
+                continue;
+            }
+            let mut sd = if tlambda != 0 {
+                if !src_wht_valid {
+                    for i in 0..16 {
+                        let scan = *VP8Scan.get_unchecked(i) as usize;
+                        *src_wht.get_unchecked_mut(i) =
+                            wht_score_4x4_regs_neon(load_4x4_u8_neon(src.add(scan)), d4_w);
+                    }
+                    src_wht_valid = true;
+                }
+                let mut disto_sum = 0i32;
+                for i in 0..16 {
+                    let scan = *VP8Scan.get_unchecked(i) as usize;
+                    let b_wht =
+                        wht_score_4x4_regs_neon(load_4x4_u8_neon(tmp_dst.add(scan)), d4_w);
+                    disto_sum += (*src_wht.get_unchecked(i) - b_wht).abs() >> 5;
+                }
+                mult_8b(tlambda, disto_sum) as i64
+            } else {
+                0
+            };
+            if flat {
+                sd *= 2;
+            }
+            let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+
+            if mode == 0 || score < (*rd_best).score {
+                (*rd_cur).d = d_eff;
+                (*rd_cur).sd = sd;
+                (*rd_cur).h = h;
+                (*rd_cur).r = r;
+                (*rd_cur).score = score;
+                mem::swap(&mut rd_cur, &mut rd_best);
+                swap_out(it);
+            }
+        }
+        if rd_best != rd {
+            (*rd).d = (*rd_best).d;
+            (*rd).sd = (*rd_best).sd;
+            (*rd).h = (*rd_best).h;
+            (*rd).r = (*rd_best).r;
+            (*rd).score = (*rd_best).score;
+            (*rd).mode_i16 = (*rd_best).mode_i16;
+            (*rd).nz = (*rd_best).nz;
+            ptr::copy_nonoverlapping(
+                (*rd_best).y_dc_levels.as_ptr(),
+                (*rd).y_dc_levels.as_mut_ptr(),
+                16,
+            );
+            ptr::copy_nonoverlapping(
+                (*rd_best).y_ac_levels.as_ptr(),
+                (*rd).y_ac_levels.as_mut_ptr(),
+                16,
+            );
+        }
+        set_rd_score((*dqm).lambda_mode, rd);
+        vp8_set_intra16_mode(it, (*rd).mode_i16);
+
+        if ((*rd).nz & 0x100ffff) == 0x1000000 && (*rd).d > (*dqm).min_disto as i64 {
+            store_max_delta(&mut *dqm, &(*rd).y_dc_levels);
+        }
+    }
+}
+
+fn pick_best_intra_16(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        unsafe { pick_best_intra_16_neon(it, rd) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+        && std::arch::is_x86_feature_detected!("popcnt")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+    {
+        // SAFETY: Runtime CPU detection confirmed AVX2+SSE4.1+POPCNT+BMI1+BMI2+LZCNT.
+        unsafe { pick_best_intra_16_avx2(it, rd) };
+        return;
+    }
+    unsafe {
+        let enc = (*it).enc;
+        // Keep as a raw pointer: helpers in this call stack access `(*enc).dqm`
+        // via `it`, so holding `&mut` across calls causes aliasing UB.
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_i16 as ScoreT;
+        let tlambda = (*dqm).tlambda;
+        let src: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
+        let sse16x16 = VP8SSE16x16.expect("VP8SSE16x16 must be set");
+        let tdisto16x16 = VP8TDisto16x16.expect("VP8TDisto16x16 must be set");
+        let do_trellis = DO_TRELLIS_I16 && (*it).do_trellis != 0;
+        let mut rd_tmp = mem::MaybeUninit::<VP8ModeScore>::uninit();
+        let mut rd_cur: *mut VP8ModeScore = rd_tmp.as_mut_ptr();
+        let mut rd_best: *mut VP8ModeScore = rd;
+        let mut flat = is_flat_source_16(src);
 
         (*rd).mode_i16 = -1;
         for mode in 0..NUM_PRED_MODES as c_int {
@@ -1164,39 +2012,112 @@ fn pick_best_intra_16(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
             (*rd_cur).mode_i16 = mode;
 
             // Reconstruct
-            (*rd_cur).nz = reconstruct_intra_16(it, rd_cur, tmp_dst, mode) as u32;
+            let (nz, ac_cost) = reconstruct_intra_16::<true>(it, rd_cur, tmp_dst, mode);
+            (*rd_cur).nz = nz as u32;
 
             // Measure RD-score
-            (*rd_cur).d = VP8SSE16x16.expect("VP8SSE16x16 must be set")(src, tmp_dst) as i64;
-            (*rd_cur).sd = if tlambda != 0 {
-                mult_8b(
-                    tlambda,
-                    VP8TDisto16x16.expect("VP8TDisto16x16 must be set")(src, tmp_dst, &WEIGHT_Y[0]),
-                ) as i64
+            let d = sse16x16(src, tmp_dst) as i64;
+            let h = *VP8FixedCostsI16.get_unchecked(mode as usize) as i64;
+            let r = if do_trellis {
+                // AC cost was already accumulated during trellis quantization;
+                // only the single 4x4 DC block cost remains.
+                let dc_prob = (*enc).proba.coeffs[1].as_ptr();
+                let dc_costs = (*enc).proba.remapped_costs[1].as_ptr();
+                let dc_ctx = ((*it).top_nz[8] + (*it).left_nz[8]) as usize;
+                let dc_p0 = *(*dc_prob).get_unchecked(dc_ctx).get_unchecked(0);
+                let dc_cost = if (nz & (1 << 24)) == 0 {
+                    vp8_bit_cost(0, dc_p0)
+                } else {
+                    let coeffs = (*rd_cur).y_dc_levels.as_ptr();
+                    let mut last = 15usize;
+                    while last > 0 && *coeffs.add(last) == 0 {
+                        last -= 1;
+                    }
+                    let mut cost = if dc_ctx == 0 { vp8_bit_cost(1, dc_p0) } else { 0 };
+                    let mut t = *(*dc_costs).get_unchecked(dc_ctx);
+                    let mut n = 0usize;
+                    while n < last {
+                        let v = (*coeffs.add(n)).unsigned_abs() as usize;
+                        let clamped = if v > MAX_VARIABLE_LEVEL { MAX_VARIABLE_LEVEL } else { v };
+                        let flevel = if v > MAX_LEVEL { MAX_LEVEL } else { v };
+                        cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int
+                            + *t.add(clamped) as c_int;
+                        let ctx = if v > 2 { 2 } else { v };
+                        n += 1;
+                        t = *(*dc_costs.add(n)).get_unchecked(ctx);
+                    }
+                    let v = (*coeffs.add(last)).unsigned_abs() as usize;
+                    let clamped = if v > MAX_VARIABLE_LEVEL { MAX_VARIABLE_LEVEL } else { v };
+                    let flevel = if v > MAX_LEVEL { MAX_LEVEL } else { v };
+                    cost += *VP8_LEVEL_FIXED_COSTS.get_unchecked(flevel) as c_int
+                        + *t.add(clamped) as c_int;
+                    if last < 15 {
+                        let b = usize::from(*VP8_ENC_BANDS.get_unchecked(last + 1));
+                        let ctx = if v == 1 { 1 } else { 2 };
+                        cost += vp8_bit_cost(
+                            0,
+                            *(*dc_prob.add(b)).get_unchecked(ctx).get_unchecked(0),
+                        );
+                    }
+                    cost
+                };
+                (ac_cost + dc_cost) as i64
+            } else {
+                vp8_get_cost_luma16(it, rd_cur) as i64
+            };
+            let mut d_eff = d;
+            if flat {
+                // refine the first impression (which was in pixel space):
+                // FLATNESS_LIMIT_I16 == 0, so all 16 AC blocks are zero iff (nz & 0xffff) == 0.
+                flat = (nz & 0xffff) == 0;
+                if flat {
+                    // Block is very flat. We put emphasis on the distortion being very low!
+                    d_eff *= 2;
+                }
+            }
+            let score_no_sd = (r + h) * lambda + RD_DISTO_MULT as ScoreT * d_eff;
+            if mode > 0 && score_no_sd >= (*rd_best).score {
+                continue;
+            }
+            let mut sd = if tlambda != 0 {
+                mult_8b(tlambda, tdisto16x16(src, tmp_dst, &WEIGHT_Y[0])) as i64
             } else {
                 0
             };
-            (*rd_cur).h = VP8FixedCostsI16[mode as usize] as i64;
-            (*rd_cur).r = vp8_get_cost_luma16(it, rd_cur) as i64;
             if flat {
-                // refine the first impression (which was in pixel space)
-                flat = is_flat(&(*rd_cur).y_ac_levels[0][0], NUM_BLOCKS, FLATNESS_LIMIT_I16);
-                if flat {
-                    // Block is very flat. We put emphasis on the distortion being very low!
-                    (*rd_cur).d *= 2;
-                    (*rd_cur).sd *= 2;
-                }
+                sd *= 2;
             }
+            let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
 
             // Since we always examine Intra16 first, we can overwrite *rd directly.
-            set_rd_score(lambda, rd_cur);
-            if (mode == 0 || (*rd_cur).score < (*rd_best).score) {
+            if mode == 0 || score < (*rd_best).score {
+                (*rd_cur).d = d_eff;
+                (*rd_cur).sd = sd;
+                (*rd_cur).h = h;
+                (*rd_cur).r = r;
+                (*rd_cur).score = score;
                 mem::swap(&mut rd_cur, &mut rd_best);
                 swap_out(it);
             }
         }
-        if (rd_best != rd) {
-            libc::memcpy(rd.cast(), rd_best.cast(), size_of::<VP8ModeScore>());
+        if rd_best != rd {
+            (*rd).d = (*rd_best).d;
+            (*rd).sd = (*rd_best).sd;
+            (*rd).h = (*rd_best).h;
+            (*rd).r = (*rd_best).r;
+            (*rd).score = (*rd_best).score;
+            (*rd).mode_i16 = (*rd_best).mode_i16;
+            (*rd).nz = (*rd_best).nz;
+            ptr::copy_nonoverlapping(
+                (*rd_best).y_dc_levels.as_ptr(),
+                (*rd).y_dc_levels.as_mut_ptr(),
+                16,
+            );
+            ptr::copy_nonoverlapping(
+                (*rd_best).y_ac_levels.as_ptr(),
+                (*rd).y_ac_levels.as_mut_ptr(),
+                16,
+            );
         }
         set_rd_score((*dqm).lambda_mode, rd); // finalize score for mode decision.
         vp8_set_intra16_mode(it, (*rd).mode_i16);
@@ -1232,181 +2153,1418 @@ fn get_cost_mode_i4(it: *mut VP8EncIterator, modes: *const u8) -> *const u16 {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,sse4.1,popcnt,bmi1,bmi2,lzcnt")]
+unsafe fn pick_best_intra_4_avx2(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) -> c_int {
+    use crate::dsp::{
+        do_quantize_block_regs_avx2, ftransform_regs_avx2, itransform_one_regs_avx2,
+        load_4x4_u8_avx2, prep_ftransform_src_avx2, sse4x4_regs_avx2, store_4x4_u8_avx2,
+        wht_score_4x4_regs_avx2,
+    };
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi16, _mm256_cvtepu8_epi16, _mm256_loadu_si256,
+        _mm256_movemask_epi8, _mm256_setzero_si256, _mm256_storeu_si256, _mm_setzero_si128,
+    };
+
+    unsafe {
+        let enc = (*it).enc;
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_i4 as ScoreT;
+        let lambda_mode = (*dqm).lambda_mode as ScoreT;
+        let tlambda = (*dqm).tlambda;
+        let src0: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
+        let best_blocks: *mut u8 = (*it).yuv_out2.add(Y_OFF_ENC);
+        let mut total_header_bits = 0;
+
+        if (*enc).max_i4_header_bits == 0 {
+            return 0;
+        }
+
+        let do_trellis = DO_TRELLIS_I4 && (*it).do_trellis != 0;
+        let y1_mtx = &raw const (*dqm).y1;
+        let y1_sharpen = (*y1_mtx).sharpen.as_ptr();
+        let lambda_trellis = (*dqm).lambda_trellis_i4;
+        let yuv_p = (*it).yuv_p;
+        let i4_prob = (*enc).proba.coeffs[3].as_ptr();
+        let i4_costs = (*enc).proba.remapped_costs[3].as_ptr();
+        let i4_probas = (*enc).proba.coeffs.get_unchecked(3).get_unchecked(0);
+        let w_all = _mm256_loadu_si256(WEIGHT_Y.as_ptr() as *const __m256i);
+        let zero_256 = _mm256_setzero_si256();
+
+        let mut best_d: ScoreT = 0;
+        let mut best_sd: ScoreT = 0;
+        let mut best_r: ScoreT = 0;
+        let mut best_h: ScoreT = 211;
+        let mut best_nz: u32 = 0;
+        let mut best_score: ScoreT = best_h * lambda_mode;
+        let mut best_y_ac_levels = mem::MaybeUninit::<[[i16; 16]; 16]>::uninit();
+        let best_y_ac_ptr = best_y_ac_levels.as_mut_ptr().cast::<[i16; 16]>();
+        let mut tmp_levels = mem::MaybeUninit::<[i16; 16]>::uninit();
+        let tmp_levels_ptr = tmp_levels.as_mut_ptr().cast::<i16>();
+        let mut tmp_coeffs = mem::MaybeUninit::<[i16; 16]>::uninit();
+        let tmp_coeffs_ptr = tmp_coeffs.as_mut_ptr().cast::<i16>();
+
+        vp8_iterator_start_i4(it);
+        loop {
+            const NUM_BLOCKS: c_int = 1;
+            let i4 = (*it).i4 as usize;
+            let mut i4_d: ScoreT = 0;
+            let mut i4_sd: ScoreT = 0;
+            let mut i4_r: ScoreT = 0;
+            let mut i4_h: ScoreT = 0;
+            let mut i4_nz: u32 = 0;
+            let mut i4_score: ScoreT = MAX_COST;
+            let mut best_mode = -1;
+            let scan_off = *VP8Scan.get_unchecked(i4) as usize;
+            let src: *mut u8 = src0.add(scan_off);
+            let mode_costs: *const u16 = get_cost_mode_i4(it, &(*rd).modes_i4[0]);
+            let dst_slot: *mut u8 = best_blocks.add(scan_off);
+
+            let src_u8 = load_4x4_u8_avx2(src);
+            let src_16 = _mm256_cvtepu8_epi16(src_u8);
+            let (src_ft_01, src_ft_23) = prep_ftransform_src_avx2(src_u8);
+            let mut src_wht_valid = false;
+            let mut src_wht_score: i32 = 0;
+            let mut best_pixels = _mm_setzero_si128();
+            let mut best_levels = zero_256;
+
+            let x = i4 & 3;
+            let y = i4 >> 2;
+            let ctx: c_int = *(*it).top_nz.get_unchecked(x) + *(*it).left_nz.get_unchecked(y);
+            let p0 = *i4_probas.get_unchecked(ctx as usize).get_unchecked(0);
+            let skip_r = vp8_bit_cost(0, p0) as i64;
+            let nz_min_r = vp8_bit_cost(1, p0) as i64;
+            let min_r = if skip_r < nz_min_r { skip_r } else { nz_min_r };
+
+            make_intra_4_preds(it);
+            for mode in 0..NUM_BMODES as c_int {
+                let h = *mode_costs.add(mode as usize) as i64;
+                if best_mode >= 0 && (h + min_r) * lambda >= i4_score {
+                    continue;
+                }
+
+                let ref_ = yuv_p.add(*VP8I4ModeOffsets.get_unchecked(mode as usize) as usize);
+                let ref_u8 = load_4x4_u8_avx2(ref_);
+                let coeffs_v = ftransform_regs_avx2(src_ft_01, src_ft_23, ref_u8);
+
+                if do_trellis {
+                    _mm256_storeu_si256(tmp_coeffs_ptr as *mut __m256i, coeffs_v);
+                    let (nz_ret, trellis_r) = trellis_quantize_block_avx2::<0, true, true>(
+                        enc,
+                        tmp_coeffs_ptr,
+                        tmp_levels_ptr,
+                        ctx,
+                        CoefficientType::TypeI4AC as c_int,
+                        y1_mtx,
+                        lambda_trellis,
+                    );
+                    if nz_ret == 0 {
+                        let r = (if mode > 0 { FLATNESS_PENALTY as i64 } else { 0 }) + skip_r;
+                        let rate_term = (r + h) * lambda;
+                        if best_mode >= 0 && rate_term >= i4_score {
+                            continue;
+                        }
+                        let d = sse4x4_regs_avx2(src_16, ref_u8) as i64;
+                        let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d;
+                        if best_mode >= 0 && score_no_sd >= i4_score {
+                            continue;
+                        }
+                        let sd = if tlambda != 0 {
+                            if !src_wht_valid {
+                                src_wht_score = wht_score_4x4_regs_avx2(src_u8, w_all);
+                                src_wht_valid = true;
+                            }
+                            let b_wht = wht_score_4x4_regs_avx2(ref_u8, w_all);
+                            mult_8b(tlambda, (src_wht_score - b_wht).abs() >> 5) as i64
+                        } else {
+                            0
+                        };
+                        let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                        if best_mode < 0 || score < i4_score {
+                            i4_d = d;
+                            i4_sd = sd;
+                            i4_r = r;
+                            i4_h = h;
+                            i4_nz = 0;
+                            i4_score = score;
+                            best_mode = mode;
+                            best_pixels = ref_u8;
+                        }
+                    } else {
+                        let r_flat = if mode > 0 && nz_ret <= FLATNESS_LIMIT_I4 + 1 {
+                            (FLATNESS_PENALTY * NUM_BLOCKS) as i64
+                        } else {
+                            0
+                        };
+                        let r = r_flat + trellis_r as i64;
+                        let rate_term = (r + h) * lambda;
+                        if best_mode >= 0 && rate_term >= i4_score {
+                            continue;
+                        }
+                        let dequant_v = _mm256_loadu_si256(tmp_coeffs_ptr as *const __m256i);
+                        let recon_u8 = itransform_one_regs_avx2(ref_u8, dequant_v);
+                        let d = sse4x4_regs_avx2(src_16, recon_u8) as i64;
+                        let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d;
+                        if best_mode >= 0 && score_no_sd >= i4_score {
+                            continue;
+                        }
+                        let sd = if tlambda != 0 {
+                            if !src_wht_valid {
+                                src_wht_score = wht_score_4x4_regs_avx2(src_u8, w_all);
+                                src_wht_valid = true;
+                            }
+                            let b_wht = wht_score_4x4_regs_avx2(recon_u8, w_all);
+                            mult_8b(tlambda, (src_wht_score - b_wht).abs() >> 5) as i64
+                        } else {
+                            0
+                        };
+                        let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                        if best_mode < 0 || score < i4_score {
+                            i4_d = d;
+                            i4_sd = sd;
+                            i4_r = r;
+                            i4_h = h;
+                            i4_nz = 1u32 << i4;
+                            i4_score = score;
+                            best_mode = mode;
+                            best_pixels = recon_u8;
+                            best_levels = _mm256_loadu_si256(tmp_levels_ptr as *const __m256i);
+                        }
+                    }
+                } else {
+                    let (dequant_v, levels_z, is_nz) =
+                        do_quantize_block_regs_avx2(coeffs_v, y1_sharpen, y1_mtx);
+                    if !is_nz {
+                        let r = (if mode > 0 { FLATNESS_PENALTY as i64 } else { 0 }) + skip_r;
+                        let rate_term = (r + h) * lambda;
+                        if best_mode >= 0 && rate_term >= i4_score {
+                            continue;
+                        }
+                        let d = sse4x4_regs_avx2(src_16, ref_u8) as i64;
+                        let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d;
+                        if best_mode >= 0 && score_no_sd >= i4_score {
+                            continue;
+                        }
+                        let sd = if tlambda != 0 {
+                            if !src_wht_valid {
+                                src_wht_score = wht_score_4x4_regs_avx2(src_u8, w_all);
+                                src_wht_valid = true;
+                            }
+                            let b_wht = wht_score_4x4_regs_avx2(ref_u8, w_all);
+                            mult_8b(tlambda, (src_wht_score - b_wht).abs() >> 5) as i64
+                        } else {
+                            0
+                        };
+                        let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                        if best_mode < 0 || score < i4_score {
+                            i4_d = d;
+                            i4_sd = sd;
+                            i4_r = r;
+                            i4_h = h;
+                            i4_nz = 0;
+                            i4_score = score;
+                            best_mode = mode;
+                            best_pixels = ref_u8;
+                        }
+                    } else {
+                        let eq = _mm256_cmpeq_epi16(levels_z, zero_256);
+                        let nz_bytes = !(_mm256_movemask_epi8(eq) as u32);
+                        let r_flat = if mode > 0 {
+                            let nz_ac_bytes = nz_bytes & !0x3u32;
+                            if nz_ac_bytes.count_ones() <= (FLATNESS_LIMIT_I4 as u32) * 2 {
+                                (FLATNESS_PENALTY * NUM_BLOCKS) as i64
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        let min_rate_term = (r_flat + nz_min_r + h) * lambda;
+                        if best_mode >= 0 && min_rate_term >= i4_score {
+                            continue;
+                        }
+                        let recon_u8 = itransform_one_regs_avx2(ref_u8, dequant_v);
+                        let d = sse4x4_regs_avx2(src_16, recon_u8) as i64;
+                        let disto_d = RD_DISTO_MULT as ScoreT * d;
+                        if best_mode >= 0 && min_rate_term + disto_d >= i4_score {
+                            continue;
+                        }
+                        _mm256_storeu_si256(tmp_levels_ptr as *mut __m256i, levels_z);
+                        let last = ((31 - nz_bytes.leading_zeros()) >> 1) as usize;
+                        let r = r_flat
+                            + crate::enc::cost_enc_impl::residual_cost_block_known_last::<0>(
+                                ctx as usize,
+                                tmp_levels_ptr,
+                                last,
+                                i4_prob,
+                                i4_costs,
+                            ) as i64;
+                        let score_no_sd = (r + h) * lambda + disto_d;
+                        if best_mode >= 0 && score_no_sd >= i4_score {
+                            continue;
+                        }
+                        let sd = if tlambda != 0 {
+                            if !src_wht_valid {
+                                src_wht_score = wht_score_4x4_regs_avx2(src_u8, w_all);
+                                src_wht_valid = true;
+                            }
+                            let b_wht = wht_score_4x4_regs_avx2(recon_u8, w_all);
+                            mult_8b(tlambda, (src_wht_score - b_wht).abs() >> 5) as i64
+                        } else {
+                            0
+                        };
+                        let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                        if best_mode < 0 || score < i4_score {
+                            i4_d = d;
+                            i4_sd = sd;
+                            i4_r = r;
+                            i4_h = h;
+                            i4_nz = 1u32 << i4;
+                            i4_score = score;
+                            best_mode = mode;
+                            best_pixels = recon_u8;
+                            best_levels = levels_z;
+                        }
+                    }
+                }
+            }
+            let block_score =
+                (i4_r + i4_h) * lambda_mode + RD_DISTO_MULT as ScoreT * (i4_d + i4_sd);
+            best_d += i4_d;
+            best_sd += i4_sd;
+            best_r += i4_r;
+            best_h += i4_h;
+            best_nz |= i4_nz;
+            best_score += block_score;
+            if best_score >= (*rd).score {
+                return 0;
+            }
+            total_header_bits += i4_h as c_int;
+            if total_header_bits > (*enc).max_i4_header_bits {
+                return 0;
+            }
+            store_4x4_u8_avx2(dst_slot, best_pixels);
+            _mm256_storeu_si256(
+                best_y_ac_ptr.add(i4) as *mut __m256i,
+                if i4_nz != 0 { best_levels } else { zero_256 },
+            );
+            *(*rd).modes_i4.get_unchecked_mut(i4) = best_mode as u8;
+            let nz = if i4_nz != 0 { 1 } else { 0 };
+            *(*it).top_nz.get_unchecked_mut(x) = nz;
+            *(*it).left_nz.get_unchecked_mut(y) = nz;
+            if vp8_iterator_rotate_i4(it, best_blocks) == 0 {
+                break;
+            }
+        }
+
+        (*rd).d = best_d;
+        (*rd).sd = best_sd;
+        (*rd).r = best_r;
+        (*rd).h = best_h;
+        (*rd).nz = best_nz;
+        (*rd).score = best_score;
+        vp8_set_intra4_mode(it, &(*rd).modes_i4[0]);
+        swap_out(it);
+        ptr::copy_nonoverlapping(best_y_ac_ptr, (*rd).y_ac_levels.as_mut_ptr(), 16);
+    }
+    1
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+unsafe fn pick_best_intra_4_neon(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) -> c_int {
+    use crate::dsp::{
+        disto_load_w_pub_neon, do_quantize_block_regs_neon, ftransform_regs_neon,
+        itransform_one_regs_known_neon, itransform_one_regs_neon, load_4x4_u8_neon,
+        sse4x4_regs_neon, store_4x4_u8_neon, wht_score_4x4_regs_neon,
+    };
+    use std::arch::aarch64::{vdupq_n_s16, vdupq_n_u8, vld1q_s16, vst1q_s16};
+
+    unsafe {
+        let enc = (*it).enc;
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_i4 as ScoreT;
+        let lambda_mode = (*dqm).lambda_mode as ScoreT;
+        let tlambda = (*dqm).tlambda;
+        let src0: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
+        let best_blocks: *mut u8 = (*it).yuv_out2.add(Y_OFF_ENC);
+        let mut total_header_bits = 0;
+
+        if (*enc).max_i4_header_bits == 0 {
+            return 0;
+        }
+
+        let do_trellis = DO_TRELLIS_I4 && (*it).do_trellis != 0;
+        let y1_mtx = &raw const (*dqm).y1;
+        let lambda_trellis = (*dqm).lambda_trellis_i4;
+        let yuv_p = (*it).yuv_p;
+        let i4_prob = (*enc).proba.coeffs[3].as_ptr();
+        let i4_costs = (*enc).proba.remapped_costs[3].as_ptr();
+        let i4_probas = (*enc).proba.coeffs.get_unchecked(3).get_unchecked(0);
+        let d4_w = disto_load_w_pub_neon(WEIGHT_Y.as_ptr());
+        let zero_s16 = vdupq_n_s16(0);
+
+        let mut best_d: ScoreT = 0;
+        let mut best_sd: ScoreT = 0;
+        let mut best_r: ScoreT = 0;
+        let mut best_h: ScoreT = 211;
+        let mut best_nz: u32 = 0;
+        let mut best_score: ScoreT = best_h * lambda_mode;
+        let mut best_y_ac_levels = mem::MaybeUninit::<[[i16; 16]; 16]>::uninit();
+        let best_y_ac_ptr = best_y_ac_levels.as_mut_ptr().cast::<[i16; 16]>();
+        let mut tmp_levels = mem::MaybeUninit::<[i16; 16]>::uninit();
+        let tmp_levels_ptr = tmp_levels.as_mut_ptr().cast::<i16>();
+        let mut tmp_coeffs = mem::MaybeUninit::<[i16; 16]>::uninit();
+        let tmp_coeffs_ptr = tmp_coeffs.as_mut_ptr().cast::<i16>();
+
+        vp8_iterator_start_i4(it);
+        loop {
+            const NUM_BLOCKS: c_int = 1;
+            let i4 = (*it).i4 as usize;
+            let mut i4_d: ScoreT = 0;
+            let mut i4_sd: ScoreT = 0;
+            let mut i4_r: ScoreT = 0;
+            let mut i4_h: ScoreT = 0;
+            let mut i4_nz: u32 = 0;
+            let mut i4_score: ScoreT = MAX_COST;
+            let mut best_mode = -1;
+            let scan_off = *VP8Scan.get_unchecked(i4) as usize;
+            let src: *mut u8 = src0.add(scan_off);
+            let mode_costs: *const u16 = get_cost_mode_i4(it, &(*rd).modes_i4[0]);
+            let dst_slot: *mut u8 = best_blocks.add(scan_off);
+
+            let src_u8 = load_4x4_u8_neon(src);
+            let mut src_wht_valid = false;
+            let mut src_wht_score: i32 = 0;
+            let mut best_pixels = vdupq_n_u8(0);
+            let mut best_lvl0 = zero_s16;
+            let mut best_lvl1 = zero_s16;
+
+            let x = i4 & 3;
+            let y = i4 >> 2;
+            let ctx: c_int = *(*it).top_nz.get_unchecked(x) + *(*it).left_nz.get_unchecked(y);
+            let p0 = *i4_probas.get_unchecked(ctx as usize).get_unchecked(0);
+            let skip_r = vp8_bit_cost(0, p0) as i64;
+            let nz_min_r = vp8_bit_cost(1, p0) as i64;
+            let min_r = if skip_r < nz_min_r { skip_r } else { nz_min_r };
+
+            make_intra_4_preds(it);
+            for mode in 0..NUM_BMODES as c_int {
+                let h = *mode_costs.add(mode as usize) as i64;
+                if best_mode >= 0 && (h + min_r) * lambda >= i4_score {
+                    continue;
+                }
+
+                let ref_ = yuv_p.add(*VP8I4ModeOffsets.get_unchecked(mode as usize) as usize);
+                let ref_u8 = load_4x4_u8_neon(ref_);
+                let (c0, c1) = ftransform_regs_neon(src_u8, ref_u8);
+
+                if do_trellis {
+                    vst1q_s16(tmp_coeffs_ptr, c0);
+                    vst1q_s16(tmp_coeffs_ptr.add(8), c1);
+                    let (nz_ret, trellis_r) = trellis_quantize_block_neon::<0, true, true>(
+                        enc,
+                        tmp_coeffs_ptr,
+                        tmp_levels_ptr,
+                        ctx,
+                        CoefficientType::TypeI4AC as c_int,
+                        y1_mtx,
+                        lambda_trellis,
+                    );
+                    if nz_ret == 0 {
+                        let r = (if mode > 0 { FLATNESS_PENALTY as i64 } else { 0 }) + skip_r;
+                        let rate_term = (r + h) * lambda;
+                        if best_mode >= 0 && rate_term >= i4_score {
+                            continue;
+                        }
+                        let d = sse4x4_regs_neon(src_u8, ref_u8) as i64;
+                        let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d;
+                        if best_mode >= 0 && score_no_sd >= i4_score {
+                            continue;
+                        }
+                        let sd = if tlambda != 0 {
+                            if !src_wht_valid {
+                                src_wht_score = wht_score_4x4_regs_neon(src_u8, d4_w);
+                                src_wht_valid = true;
+                            }
+                            let b_wht = wht_score_4x4_regs_neon(ref_u8, d4_w);
+                            mult_8b(tlambda, (src_wht_score - b_wht).abs() >> 5) as i64
+                        } else {
+                            0
+                        };
+                        let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                        if best_mode < 0 || score < i4_score {
+                            i4_d = d;
+                            i4_sd = sd;
+                            i4_r = r;
+                            i4_h = h;
+                            i4_nz = 0;
+                            i4_score = score;
+                            best_mode = mode;
+                            best_pixels = ref_u8;
+                        }
+                    } else {
+                        let r_flat = if mode > 0 && nz_ret <= FLATNESS_LIMIT_I4 + 1 {
+                            (FLATNESS_PENALTY * NUM_BLOCKS) as i64
+                        } else {
+                            0
+                        };
+                        let r = r_flat + trellis_r as i64;
+                        let rate_term = (r + h) * lambda;
+                        if best_mode >= 0 && rate_term >= i4_score {
+                            continue;
+                        }
+                        let recon_u8 = itransform_one_regs_neon(
+                            ref_u8,
+                            vld1q_s16(tmp_coeffs_ptr),
+                            vld1q_s16(tmp_coeffs_ptr.add(8)),
+                        );
+                        let d = sse4x4_regs_neon(src_u8, recon_u8) as i64;
+                        let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d;
+                        if best_mode >= 0 && score_no_sd >= i4_score {
+                            continue;
+                        }
+                        let sd = if tlambda != 0 {
+                            if !src_wht_valid {
+                                src_wht_score = wht_score_4x4_regs_neon(src_u8, d4_w);
+                                src_wht_valid = true;
+                            }
+                            let b_wht = wht_score_4x4_regs_neon(recon_u8, d4_w);
+                            mult_8b(tlambda, (src_wht_score - b_wht).abs() >> 5) as i64
+                        } else {
+                            0
+                        };
+                        let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                        if best_mode < 0 || score < i4_score {
+                            i4_d = d;
+                            i4_sd = sd;
+                            i4_r = r;
+                            i4_h = h;
+                            i4_nz = 1u32 << i4;
+                            i4_score = score;
+                            best_mode = mode;
+                            best_pixels = recon_u8;
+                            best_lvl0 = vld1q_s16(tmp_levels_ptr);
+                            best_lvl1 = vld1q_s16(tmp_levels_ptr.add(8));
+                        }
+                    }
+                } else {
+                    let (deq0, deq1, zz0, zz1, nz_nib) =
+                        do_quantize_block_regs_neon::<true>(c0, c1, y1_mtx);
+                    if nz_nib == 0 {
+                        let r = (if mode > 0 { FLATNESS_PENALTY as i64 } else { 0 }) + skip_r;
+                        let rate_term = (r + h) * lambda;
+                        if best_mode >= 0 && rate_term >= i4_score {
+                            continue;
+                        }
+                        let d = sse4x4_regs_neon(src_u8, ref_u8) as i64;
+                        let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d;
+                        if best_mode >= 0 && score_no_sd >= i4_score {
+                            continue;
+                        }
+                        let sd = if tlambda != 0 {
+                            if !src_wht_valid {
+                                src_wht_score = wht_score_4x4_regs_neon(src_u8, d4_w);
+                                src_wht_valid = true;
+                            }
+                            let b_wht = wht_score_4x4_regs_neon(ref_u8, d4_w);
+                            mult_8b(tlambda, (src_wht_score - b_wht).abs() >> 5) as i64
+                        } else {
+                            0
+                        };
+                        let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                        if best_mode < 0 || score < i4_score {
+                            i4_d = d;
+                            i4_sd = sd;
+                            i4_r = r;
+                            i4_h = h;
+                            i4_nz = 0;
+                            i4_score = score;
+                            best_mode = mode;
+                            best_pixels = ref_u8;
+                        }
+                    } else {
+                        let ac_bits = nz_nib & 0x1111_1111_1111_1110u64;
+                        let ac_b1 = ac_bits & ac_bits.wrapping_sub(1);
+                        let ac_b2 = ac_b1 & ac_b1.wrapping_sub(1);
+                        let r_flat = if mode > 0 && (ac_b2 & ac_b2.wrapping_sub(1)) == 0 {
+                            (FLATNESS_PENALTY * NUM_BLOCKS) as i64
+                        } else {
+                            0
+                        };
+                        let min_rate_term = (r_flat + nz_min_r + h) * lambda;
+                        if best_mode >= 0 && min_rate_term >= i4_score {
+                            continue;
+                        }
+                        let recon_u8 =
+                            itransform_one_regs_known_neon(ref_u8, deq0, deq1, ac_bits == 0);
+                        let d = sse4x4_regs_neon(src_u8, recon_u8) as i64;
+                        let disto_d = RD_DISTO_MULT as ScoreT * d;
+                        if best_mode >= 0 && min_rate_term + disto_d >= i4_score {
+                            continue;
+                        }
+                        vst1q_s16(tmp_levels_ptr, zz0);
+                        vst1q_s16(tmp_levels_ptr.add(8), zz1);
+                        let last = ((63 - nz_nib.leading_zeros()) >> 2) as usize;
+                        let r = r_flat
+                            + crate::enc::cost_enc_impl::residual_cost_block_known_last::<0>(
+                                ctx as usize,
+                                tmp_levels_ptr,
+                                last,
+                                i4_prob,
+                                i4_costs,
+                            ) as i64;
+                        let score_no_sd = (r + h) * lambda + disto_d;
+                        if best_mode >= 0 && score_no_sd >= i4_score {
+                            continue;
+                        }
+                        let sd = if tlambda != 0 {
+                            if !src_wht_valid {
+                                src_wht_score = wht_score_4x4_regs_neon(src_u8, d4_w);
+                                src_wht_valid = true;
+                            }
+                            let b_wht = wht_score_4x4_regs_neon(recon_u8, d4_w);
+                            mult_8b(tlambda, (src_wht_score - b_wht).abs() >> 5) as i64
+                        } else {
+                            0
+                        };
+                        let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                        if best_mode < 0 || score < i4_score {
+                            i4_d = d;
+                            i4_sd = sd;
+                            i4_r = r;
+                            i4_h = h;
+                            i4_nz = 1u32 << i4;
+                            i4_score = score;
+                            best_mode = mode;
+                            best_pixels = recon_u8;
+                            best_lvl0 = zz0;
+                            best_lvl1 = zz1;
+                        }
+                    }
+                }
+            }
+            let block_score =
+                (i4_r + i4_h) * lambda_mode + RD_DISTO_MULT as ScoreT * (i4_d + i4_sd);
+            best_d += i4_d;
+            best_sd += i4_sd;
+            best_r += i4_r;
+            best_h += i4_h;
+            best_nz |= i4_nz;
+            best_score += block_score;
+            if best_score >= (*rd).score {
+                return 0;
+            }
+            total_header_bits += i4_h as c_int;
+            if total_header_bits > (*enc).max_i4_header_bits {
+                return 0;
+            }
+            store_4x4_u8_neon(dst_slot, best_pixels);
+            let dst_lvl = best_y_ac_ptr.add(i4).cast::<i16>();
+            if i4_nz != 0 {
+                vst1q_s16(dst_lvl, best_lvl0);
+                vst1q_s16(dst_lvl.add(8), best_lvl1);
+            } else {
+                vst1q_s16(dst_lvl, zero_s16);
+                vst1q_s16(dst_lvl.add(8), zero_s16);
+            }
+            *(*rd).modes_i4.get_unchecked_mut(i4) = best_mode as u8;
+            let nz = if i4_nz != 0 { 1 } else { 0 };
+            *(*it).top_nz.get_unchecked_mut(x) = nz;
+            *(*it).left_nz.get_unchecked_mut(y) = nz;
+            if vp8_iterator_rotate_i4(it, best_blocks) == 0 {
+                break;
+            }
+        }
+
+        (*rd).d = best_d;
+        (*rd).sd = best_sd;
+        (*rd).r = best_r;
+        (*rd).h = best_h;
+        (*rd).nz = best_nz;
+        (*rd).score = best_score;
+        vp8_set_intra4_mode(it, &(*rd).modes_i4[0]);
+        swap_out(it);
+        ptr::copy_nonoverlapping(best_y_ac_ptr, (*rd).y_ac_levels.as_mut_ptr(), 16);
+    }
+    1
+}
+
 fn pick_best_intra_4(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) -> c_int {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return unsafe { pick_best_intra_4_neon(it, rd) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+        && std::arch::is_x86_feature_detected!("popcnt")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+    {
+        // SAFETY: Runtime CPU detection confirmed AVX2+SSE4.1+POPCNT+BMI1+BMI2+LZCNT.
+        return unsafe { pick_best_intra_4_avx2(it, rd) };
+    }
     unsafe {
         let enc = (*it).enc;
         // Keep as a raw pointer: helpers in this call stack access `(*enc).dqm`
         // via `it`, so holding `&mut` across calls causes aliasing UB.
         let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
-        let lambda = (*dqm).lambda_i4;
+        let lambda = (*dqm).lambda_i4 as ScoreT;
+        let lambda_mode = (*dqm).lambda_mode as ScoreT;
         let tlambda = (*dqm).tlambda;
         let src0: *mut u8 = (*it).yuv_in.add(Y_OFF_ENC);
         let best_blocks: *mut u8 = (*it).yuv_out2.add(Y_OFF_ENC);
         let mut total_header_bits = 0;
-        let mut rd_best = VP8ModeScore::default();
 
-        if ((*enc).max_i4_header_bits == 0) {
+        if (*enc).max_i4_header_bits == 0 {
             return 0;
         }
 
-        init_score(&mut rd_best);
-        rd_best.h = 211; // '211' is the value of vp8_bit_cost(0, 145)
-        set_rd_score((*dqm).lambda_mode, &mut rd_best);
+        let ftransform = VP8FTransform.expect("VP8FTransform must be set");
+        let itransform = VP8ITransform.expect("VP8ITransform must be set");
+        let quantize_block = VP8EncQuantizeBlock.expect("VP8EncQuantizeBlock must be set");
+        let sse4x4 = VP8SSE4x4.expect("VP8SSE4x4 must be set");
+        let tdisto4x4 = VP8TDisto4x4.expect("VP8TDisto4x4 must be set");
+        let copy4x4 = VP8Copy4x4.expect("VP8Copy4x4 must be set");
+        let do_trellis = DO_TRELLIS_I4 && (*it).do_trellis != 0;
+        let y1_mtx = &raw const (*dqm).y1;
+        let lambda_trellis = (*dqm).lambda_trellis_i4;
+        let yuv_p = (*it).yuv_p;
+        let i4_prob = (*enc).proba.coeffs[3].as_ptr();
+        let i4_costs = (*enc).proba.remapped_costs[3].as_ptr();
+        let i4_probas = (*enc).proba.coeffs.get_unchecked(3).get_unchecked(0);
+
+        // Accumulate scalar score fields directly instead of zero-initializing
+        // full 880-byte VP8ModeScore structs 160+ times per macroblock.
+        let mut best_d: ScoreT = 0;
+        let mut best_sd: ScoreT = 0;
+        let mut best_r: ScoreT = 0;
+        let mut best_h: ScoreT = 211; // '211' is the value of vp8_bit_cost(0, 145)
+        let mut best_nz: u32 = 0;
+        let mut best_score: ScoreT = best_h * lambda_mode;
+        let mut best_y_ac_levels = mem::MaybeUninit::<[[i16; 16]; 16]>::uninit();
+        let best_y_ac_ptr = best_y_ac_levels.as_mut_ptr().cast::<[i16; 16]>();
+        let mut tmp_levels = mem::MaybeUninit::<[i16; 16]>::uninit();
+        let tmp_levels_ptr = tmp_levels.as_mut_ptr().cast::<i16>();
+        let mut tmp_coeffs = mem::MaybeUninit::<[i16; 16]>::uninit();
+        let tmp_coeffs_ptr = tmp_coeffs.as_mut_ptr().cast::<i16>();
+
         vp8_iterator_start_i4(it);
         loop {
             const NUM_BLOCKS: c_int = 1;
-            let mut rd_i4 = VP8ModeScore::default();
+            let i4 = (*it).i4 as usize;
+            let mut i4_d: ScoreT = 0;
+            let mut i4_sd: ScoreT = 0;
+            let mut i4_r: ScoreT = 0;
+            let mut i4_h: ScoreT = 0;
+            let mut i4_nz: u32 = 0;
+            let mut i4_score: ScoreT = MAX_COST;
             let mut best_mode = -1;
-            let src: *mut u8 = src0.add(VP8Scan[(*it).i4 as usize] as usize);
+            let scan_off = *VP8Scan.get_unchecked(i4) as usize;
+            let src: *mut u8 = src0.add(scan_off);
             let mode_costs: *const u16 = get_cost_mode_i4(it, &(*rd).modes_i4[0]);
-            let mut best_block: *mut u8 = best_blocks.add(VP8Scan[(*it).i4 as usize] as usize);
-            let mut tmp_dst: *mut u8 = (*it).yuv_p.add(I4TMP); // scratch buffer.
+            let dst_slot: *mut u8 = best_blocks.add(scan_off);
+            let scratch_slot: *mut u8 = yuv_p.add(I4TMP);
+            let mut best_src: *mut u8 = dst_slot;
+            let mut tmp_dst: *mut u8 = scratch_slot;
 
-            init_score(&mut rd_i4);
+            let x = i4 & 3;
+            let y = i4 >> 2;
+            let ctx: c_int = *(*it).top_nz.get_unchecked(x) + *(*it).left_nz.get_unchecked(y);
+            let p0 = *i4_probas.get_unchecked(ctx as usize).get_unchecked(0);
+            let skip_r = vp8_bit_cost(0, p0) as i64;
+            let nz_min_r = vp8_bit_cost(1, p0) as i64;
+            let min_r = if skip_r < nz_min_r { skip_r } else { nz_min_r };
+
             make_intra_4_preds(it);
             for mode in 0..NUM_BMODES as c_int {
-                let mut rd_tmp = VP8ModeScore::default();
-                let mut tmp_levels: [i16; 16] = Default::default();
-
-                // Reconstruct
-                rd_tmp.nz = (reconstruct_intra_4(it, &mut tmp_levels[0], src, tmp_dst, mode)
-                    << (*it).i4) as u32;
-
-                // Compute RD-score
-                rd_tmp.d = VP8SSE4x4.expect("VP8SSE4x4 must be set")(src, tmp_dst) as i64;
-                rd_tmp.sd = if tlambda != 0 {
-                    mult_8b(
-                        tlambda,
-                        VP8TDisto4x4.expect("VP8TDisto4x4 must be set")(src, tmp_dst, &WEIGHT_Y[0]),
-                    ) as i64
-                } else {
-                    0
-                };
-                rd_tmp.h = *mode_costs.add(mode as usize) as i64;
-
-                // Add flatness penalty, to avoid flat area to be mispredicted
-                // by a complex mode.
-                rd_tmp.r = if mode > 0 && is_flat(&tmp_levels[0], NUM_BLOCKS, FLATNESS_LIMIT_I4) {
-                    (FLATNESS_PENALTY * NUM_BLOCKS) as i64
-                } else {
-                    0
-                };
-
-                // early-out check
-                set_rd_score(lambda, &mut rd_tmp);
-                if best_mode >= 0 && rd_tmp.score >= rd_i4.score {
+                let h = *mode_costs.add(mode as usize) as i64;
+                // Exact lower-bound pruning before transform/quantize:
+                // d >= 0, sd >= 0, r >= min_r.
+                if best_mode >= 0 && (h + min_r) * lambda >= i4_score {
                     continue;
                 }
 
-                // finish computing score
-                rd_tmp.r += vp8_get_cost_luma4(it, tmp_levels.as_ptr()) as i64;
-                set_rd_score(lambda, &mut rd_tmp);
+                let ref_ = yuv_p.add(*VP8I4ModeOffsets.get_unchecked(mode as usize) as usize);
+                ftransform(src, ref_, tmp_coeffs_ptr);
+                let (nz_ret, trellis_r) = if do_trellis {
+                    trellis_quantize_block::<0, true, true>(
+                        enc,
+                        tmp_coeffs_ptr,
+                        tmp_levels_ptr,
+                        ctx,
+                        CoefficientType::TypeI4AC as c_int,
+                        y1_mtx,
+                        lambda_trellis,
+                    )
+                } else {
+                    (quantize_block(tmp_coeffs_ptr, tmp_levels_ptr, &*y1_mtx), 0)
+                };
 
-                if best_mode < 0 || rd_tmp.score < rd_i4.score {
-                    copy_score(&mut rd_i4, &rd_tmp);
-                    best_mode = mode;
-                    mem::swap(&mut tmp_dst, &mut best_block);
-                    libc::memcpy(
-                        ptr::from_mut(&mut rd_best.y_ac_levels[(*it).i4 as usize][0]).cast(),
-                        ptr::from_mut(&mut tmp_levels[0]).cast(),
-                        size_of::<[i16; 16]>(),
-                    );
+                if nz_ret == 0 {
+                    // All-zero block: IDCT(ref_, 0) == ref_, is_flat is always true,
+                    // and residual bit cost is the loop-invariant skip_r.
+                    let r = (if mode > 0 { FLATNESS_PENALTY as i64 } else { 0 }) + skip_r;
+                    let rate_term = (r + h) * lambda;
+                    if best_mode >= 0 && rate_term >= i4_score {
+                        continue;
+                    }
+                    let d = sse4x4(src, ref_) as i64;
+                    let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d;
+                    if best_mode >= 0 && score_no_sd >= i4_score {
+                        continue;
+                    }
+                    let sd = if tlambda != 0 {
+                        mult_8b(tlambda, tdisto4x4(src, ref_, &WEIGHT_Y[0])) as i64
+                    } else {
+                        0
+                    };
+                    let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                    if best_mode < 0 || score < i4_score {
+                        i4_d = d;
+                        i4_sd = sd;
+                        i4_r = r;
+                        i4_h = h;
+                        i4_nz = 0;
+                        i4_score = score;
+                        best_mode = mode;
+                        best_src = ref_;
+                    }
+                } else if do_trellis {
+                    // Exact residual bit cost `trellis_r` was already computed during trellis
+                    // unwind: prune BEFORE IDCT/SSE4x4/TDisto4x4 using the exact rate term
+                    // and bypass vp8_get_cost_luma4 completely.
+                    let r_flat = if mode > 0 && nz_ret <= FLATNESS_LIMIT_I4 + 1 {
+                        (FLATNESS_PENALTY * NUM_BLOCKS) as i64
+                    } else {
+                        0
+                    };
+                    let r = r_flat + trellis_r as i64;
+                    let rate_term = (r + h) * lambda;
+                    if best_mode >= 0 && rate_term >= i4_score {
+                        continue;
+                    }
+
+                    itransform(ref_, tmp_coeffs_ptr, tmp_dst, 0);
+                    let d = sse4x4(src, tmp_dst) as i64;
+                    let score_no_sd = rate_term + RD_DISTO_MULT as ScoreT * d;
+                    if best_mode >= 0 && score_no_sd >= i4_score {
+                        continue;
+                    }
+
+                    let sd = if tlambda != 0 {
+                        mult_8b(tlambda, tdisto4x4(src, tmp_dst, &WEIGHT_Y[0])) as i64
+                    } else {
+                        0
+                    };
+                    let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                    if best_mode < 0 || score < i4_score {
+                        i4_d = d;
+                        i4_sd = sd;
+                        i4_r = r;
+                        i4_h = h;
+                        i4_nz = 1u32 << i4;
+                        i4_score = score;
+                        best_mode = mode;
+                        best_src = tmp_dst;
+                        tmp_dst = if tmp_dst == scratch_slot { dst_slot } else { scratch_slot };
+                        ptr::copy_nonoverlapping(
+                            tmp_levels_ptr,
+                            best_y_ac_ptr.add(i4).cast::<i16>(),
+                            16,
+                        );
+                    }
+                } else {
+                    let r_flat =
+                        if mode > 0 && is_flat(tmp_levels_ptr, NUM_BLOCKS, FLATNESS_LIMIT_I4) {
+                            (FLATNESS_PENALTY * NUM_BLOCKS) as i64
+                        } else {
+                            0
+                        };
+                    let min_rate_term = (r_flat + nz_min_r + h) * lambda;
+                    if best_mode >= 0 && min_rate_term >= i4_score {
+                        continue;
+                    }
+
+                    itransform(ref_, tmp_coeffs_ptr, tmp_dst, 0);
+                    let d = sse4x4(src, tmp_dst) as i64;
+                    let disto_d = RD_DISTO_MULT as ScoreT * d;
+                    if best_mode >= 0 && min_rate_term + disto_d >= i4_score {
+                        continue;
+                    }
+
+                    let r = r_flat + vp8_get_cost_luma4(it, tmp_levels_ptr) as i64;
+                    let score_no_sd = (r + h) * lambda + disto_d;
+                    if best_mode >= 0 && score_no_sd >= i4_score {
+                        continue;
+                    }
+
+                    let sd = if tlambda != 0 {
+                        mult_8b(tlambda, tdisto4x4(src, tmp_dst, &WEIGHT_Y[0])) as i64
+                    } else {
+                        0
+                    };
+                    let score = score_no_sd + RD_DISTO_MULT as ScoreT * sd;
+                    if best_mode < 0 || score < i4_score {
+                        i4_d = d;
+                        i4_sd = sd;
+                        i4_r = r;
+                        i4_h = h;
+                        i4_nz = 1u32 << i4;
+                        i4_score = score;
+                        best_mode = mode;
+                        best_src = tmp_dst;
+                        tmp_dst = if tmp_dst == scratch_slot { dst_slot } else { scratch_slot };
+                        ptr::copy_nonoverlapping(
+                            tmp_levels_ptr,
+                            best_y_ac_ptr.add(i4).cast::<i16>(),
+                            16,
+                        );
+                    }
                 }
             }
-            set_rd_score((*dqm).lambda_mode, &mut rd_i4);
-            add_score(&mut rd_best, &rd_i4);
-            if (rd_best.score >= (*rd).score) {
+            let block_score =
+                (i4_r + i4_h) * lambda_mode + RD_DISTO_MULT as ScoreT * (i4_d + i4_sd);
+            best_d += i4_d;
+            best_sd += i4_sd;
+            best_r += i4_r;
+            best_h += i4_h;
+            best_nz |= i4_nz;
+            best_score += block_score;
+            if best_score >= (*rd).score {
                 return 0;
             }
-            total_header_bits += rd_i4.h as c_int; // <- equal to mode_costs[best_mode];
-            if (total_header_bits > (*enc).max_i4_header_bits) {
+            total_header_bits += i4_h as c_int; // <- equal to mode_costs[best_mode];
+            if total_header_bits > (*enc).max_i4_header_bits {
                 return 0;
             }
             // Copy selected samples if not in the right place already.
-            if (best_block != best_blocks.add(VP8Scan[(*it).i4 as usize] as usize)) {
-                VP8Copy4x4.expect("VP8Copy4x4 must be set")(
-                    best_block,
-                    best_blocks.add(VP8Scan[(*it).i4 as usize] as usize),
-                );
+            if best_src != dst_slot {
+                copy4x4(best_src, dst_slot);
             }
-            (*rd).modes_i4[(*it).i4 as usize] = best_mode as u8;
-            let nz = if rd_i4.nz != 0 { 1 } else { 0 };
-            (*it).top_nz[((*it).i4 & 3) as usize] = nz;
-            (*it).left_nz[((*it).i4 >> 2) as usize] = nz;
+            if i4_nz == 0 {
+                ptr::write_bytes(best_y_ac_ptr.add(i4).cast::<i16>(), 0, 16);
+            }
+            *(*rd).modes_i4.get_unchecked_mut(i4) = best_mode as u8;
+            let nz = if i4_nz != 0 { 1 } else { 0 };
+            *(*it).top_nz.get_unchecked_mut(x) = nz;
+            *(*it).left_nz.get_unchecked_mut(y) = nz;
             if vp8_iterator_rotate_i4(it, best_blocks) == 0 {
                 break;
             }
         }
 
         // finalize state
-        copy_score(rd, &rd_best);
+        (*rd).d = best_d;
+        (*rd).sd = best_sd;
+        (*rd).r = best_r;
+        (*rd).h = best_h;
+        (*rd).nz = best_nz;
+        (*rd).score = best_score;
         vp8_set_intra4_mode(it, &(*rd).modes_i4[0]);
         swap_out(it);
-        libc::memcpy(
-            ptr::from_mut(&mut (*rd).y_ac_levels[0][0]).cast(),
-            ptr::from_mut(&mut rd_best.y_ac_levels[0][0]).cast(),
-            size_of::<[[i16; 16]; 16]>(),
-        );
+        ptr::copy_nonoverlapping(best_y_ac_ptr, (*rd).y_ac_levels.as_mut_ptr(), 16);
     }
     1 // select intra4x4 over intra16x16
 }
 
 //------------------------------------------------------------------------------
 
-fn pick_best_uv(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,sse4.1,popcnt,bmi1,bmi2,lzcnt")]
+unsafe fn pick_best_uv_avx2(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
+    use crate::dsp::{
+        do_quantize_block_regs_avx2, ftransform_dual_regs_avx2, itransform_two_and_sse_avx2,
+    };
+    use crate::enc::cost_enc_impl::residual_cost_block_known_last;
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi16, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_permute2x128_si256, _mm256_setzero_si256, _mm256_storeu_si256,
+    };
+
     unsafe {
         const NUM_BLOCKS: c_int = 8;
-        let dqm = &mut (*(*it).enc).dqm[(*(*it).mb).segment() as usize];
-        let lambda = (*dqm).lambda_uv;
+        let enc = (*it).enc;
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_uv as ScoreT;
         let src: *const u8 = (*it).yuv_in.add(U_OFF_ENC);
-        let mut tmp_dst: *mut u8 = (*it).yuv_out2.add(U_OFF_ENC); // scratch buffer
+        let yuv_p = (*it).yuv_p;
+        let mut tmp_dst: *mut u8 = (*it).yuv_out2.add(U_OFF_ENC);
         let dst0: *mut u8 = (*it).yuv_out.add(U_OFF_ENC);
         let mut dst: *mut u8 = dst0;
-        let mut rd_best = VP8ModeScore::default();
+        let has_derr = !(*it).top_derr.is_null();
+        let uv_mtx = &raw const (*dqm).uv;
+        let uv_sharpen = (*uv_mtx).sharpen.as_ptr();
+        let uv_prob = (*enc).proba.coeffs[2].as_ptr();
+        let uv_costs = (*enc).proba.remapped_costs[2].as_ptr();
+        let zero_256 = _mm256_setzero_si256();
+
+        let mut best_d: ScoreT = 0;
+        let mut best_r: ScoreT = 0;
+        let mut best_h: ScoreT = 0;
+        let mut best_nz: u32 = 0;
+        let mut best_score: ScoreT = MAX_COST;
+        let mut rd_uv = mem::MaybeUninit::<VP8ModeScore>::uninit();
+        let rd_uv_ptr = rd_uv.as_mut_ptr();
+        let mut tmp_deq = [zero_256; 8];
+        let mut tmp_derr = mem::MaybeUninit::<[[i16; 16]; 8]>::uninit();
+        let tmp_derr_ptr = tmp_derr.as_mut_ptr().cast::<[i16; 16]>();
 
         (*rd).mode_uv = -1;
-        init_score(&mut rd_best);
         for mode in 0..NUM_PRED_MODES as c_int {
-            let mut rd_uv = VP8ModeScore::default();
+            let ref_ = yuv_p.add(*VP8UVModeOffsets.get_unchecked(mode as usize) as usize);
+            vp8_iterator_nz_to_bytes(it);
 
-            // Reconstruct
-            rd_uv.nz = reconstruct_uv(it, &mut rd_uv, tmp_dst, mode) as u32;
-
-            // Compute RD-score
-            rd_uv.d = VP8SSE16x8.expect("VP8SSE16x8 must be set")(src, tmp_dst) as i64;
-            rd_uv.sd = 0; // not calling TDisto here: it tends to flatten areas.
-            rd_uv.h = VP8FixedCostsUV[mode as usize] as i64;
-            rd_uv.r = vp8_get_cost_uv(it, &rd_uv) as i64;
-            if mode > 0 && is_flat(&rd_uv.uv_levels[0][0], NUM_BLOCKS, FLATNESS_LIMIT_UV) {
-                rd_uv.r += (FLATNESS_PENALTY * NUM_BLOCKS) as i64;
+            if has_derr {
+                for n in (0..8).step_by(2) {
+                    let scan = *VP8ScanUV.get_unchecked(n) as usize;
+                    let (d0_g1, d2_f3) = ftransform_dual_regs_avx2(src.add(scan), ref_.add(scan));
+                    let blk0 = _mm256_permute2x128_si256(d0_g1, d2_f3, 0x20);
+                    let blk1 = _mm256_permute2x128_si256(d0_g1, d2_f3, 0x31);
+                    _mm256_storeu_si256(tmp_derr_ptr.add(n) as *mut __m256i, blk0);
+                    _mm256_storeu_si256(tmp_derr_ptr.add(n + 1) as *mut __m256i, blk1);
+                }
+                correct_dc_values(it, uv_mtx, tmp_derr_ptr.cast::<i16>(), rd_uv_ptr);
             }
 
-            set_rd_score(lambda, &mut rd_uv);
-            if mode == 0 || rd_uv.score < rd_best.score {
-                copy_score(&mut rd_best, &rd_uv);
+            let mut nz: u32 = 0;
+            let mut r_cost: c_int = 0;
+            let mut nz_ac_x2: u32 = 0;
+
+            for ch in (0..=2).step_by(2) {
+                let mut top0 = (*it).top_nz[4 + ch];
+                let mut top1 = (*it).top_nz[4 + ch + 1];
+                for y in 0..2 {
+                    let mut left = (*it).left_nz[4 + ch + y];
+                    let base = ch * 2 + y * 2;
+                    let (blk0, blk1) = if has_derr {
+                        (
+                            _mm256_loadu_si256(tmp_derr_ptr.add(base) as *const __m256i),
+                            _mm256_loadu_si256(tmp_derr_ptr.add(base + 1) as *const __m256i),
+                        )
+                    } else {
+                        let scan = *VP8ScanUV.get_unchecked(base) as usize;
+                        let (d0_g1, d2_f3) =
+                            ftransform_dual_regs_avx2(src.add(scan), ref_.add(scan));
+                        (
+                            _mm256_permute2x128_si256(d0_g1, d2_f3, 0x20),
+                            _mm256_permute2x128_si256(d0_g1, d2_f3, 0x31),
+                        )
+                    };
+
+                    let (deq0, lvl0, is_nz0) =
+                        do_quantize_block_regs_avx2(blk0, uv_sharpen, uv_mtx);
+                    *tmp_deq.get_unchecked_mut(base) = deq0;
+                    let lvl0_ptr = (*rd_uv_ptr).uv_levels[base].as_mut_ptr();
+                    _mm256_storeu_si256(lvl0_ptr as *mut __m256i, lvl0);
+                    let ctx0 = (top0 + left) as usize;
+                    if is_nz0 {
+                        nz |= 1u32 << (16 + base);
+                        let eq = _mm256_cmpeq_epi16(lvl0, zero_256);
+                        let nz_bytes = !(_mm256_movemask_epi8(eq) as u32);
+                        nz_ac_x2 += (nz_bytes & !0x3u32).count_ones();
+                        let last = ((31 - nz_bytes.leading_zeros()) >> 1) as usize;
+                        r_cost += residual_cost_block_known_last::<0>(
+                            ctx0, lvl0_ptr, last, uv_prob, uv_costs,
+                        );
+                        top0 = 1;
+                        left = 1;
+                    } else {
+                        let p0 = *(*uv_prob).get_unchecked(ctx0).get_unchecked(0);
+                        r_cost += vp8_bit_cost(0, p0);
+                        top0 = 0;
+                        left = 0;
+                    }
+
+                    let (deq1, lvl1, is_nz1) =
+                        do_quantize_block_regs_avx2(blk1, uv_sharpen, uv_mtx);
+                    *tmp_deq.get_unchecked_mut(base + 1) = deq1;
+                    let lvl1_ptr = (*rd_uv_ptr).uv_levels[base + 1].as_mut_ptr();
+                    _mm256_storeu_si256(lvl1_ptr as *mut __m256i, lvl1);
+                    let ctx1 = (top1 + left) as usize;
+                    if is_nz1 {
+                        nz |= 1u32 << (16 + base + 1);
+                        let eq = _mm256_cmpeq_epi16(lvl1, zero_256);
+                        let nz_bytes = !(_mm256_movemask_epi8(eq) as u32);
+                        nz_ac_x2 += (nz_bytes & !0x3u32).count_ones();
+                        let last = ((31 - nz_bytes.leading_zeros()) >> 1) as usize;
+                        r_cost += residual_cost_block_known_last::<0>(
+                            ctx1, lvl1_ptr, last, uv_prob, uv_costs,
+                        );
+                        top1 = 1;
+                        (*it).left_nz[4 + ch + y] = 1;
+                    } else {
+                        let p0 = *(*uv_prob).get_unchecked(ctx1).get_unchecked(0);
+                        r_cost += vp8_bit_cost(0, p0);
+                        top1 = 0;
+                        (*it).left_nz[4 + ch + y] = 0;
+                    }
+                }
+                (*it).top_nz[4 + ch] = top0;
+                (*it).top_nz[4 + ch + 1] = top1;
+            }
+
+            let h = *VP8FixedCostsUV.get_unchecked(mode as usize) as i64;
+            let mut r = r_cost as i64;
+            if mode > 0 && nz_ac_x2 <= (FLATNESS_LIMIT_UV as u32) * 2 {
+                r += (FLATNESS_PENALTY * NUM_BLOCKS) as i64;
+            }
+            let rate_term = (r + h) * lambda;
+            if mode > 0 && rate_term >= best_score {
+                continue;
+            }
+
+            let mut d: i64 = 0;
+            for n in (0..8).step_by(2) {
+                let scan = *VP8ScanUV.get_unchecked(n) as usize;
+                d += itransform_two_and_sse_avx2(
+                    src.add(scan),
+                    ref_.add(scan),
+                    *tmp_deq.get_unchecked(n),
+                    *tmp_deq.get_unchecked(n + 1),
+                    false,
+                    0,
+                    0,
+                    tmp_dst.add(scan),
+                ) as i64;
+            }
+            let score = rate_term + RD_DISTO_MULT as ScoreT * d;
+            if mode == 0 || score < best_score {
+                best_d = d;
+                best_r = r;
+                best_h = h;
+                best_nz = nz;
+                best_score = score;
                 (*rd).mode_uv = mode;
-                libc::memcpy(
-                    ptr::from_mut(&mut (*rd).uv_levels[0][0]).cast(),
-                    ptr::from_mut(&mut rd_uv.uv_levels[0][0]).cast(),
-                    size_of::<[[i16; 16]; 4 + 4]>(),
+                ptr::copy_nonoverlapping(
+                    (*rd_uv_ptr).uv_levels.as_ptr(),
+                    (*rd).uv_levels.as_mut_ptr(),
+                    8,
                 );
-                if !(*it).top_derr.is_null() {
-                    libc::memcpy(
-                        ptr::from_mut(&mut (*rd).derr).cast(),
-                        ptr::from_mut(&mut rd_uv.derr).cast(),
-                        size_of::<[[i8; 3]; 2]>(),
-                    );
+                if has_derr {
+                    (*rd).derr = (*rd_uv_ptr).derr;
                 }
                 mem::swap(&mut dst, &mut tmp_dst);
             }
         }
         vp8_set_intra_uv_mode(it, (*rd).mode_uv);
-        add_score(rd, &rd_best);
-        if (dst != dst0) {
+        (*rd).d += best_d;
+        (*rd).r += best_r;
+        (*rd).h += best_h;
+        (*rd).nz |= best_nz;
+        (*rd).score += best_score;
+        if dst != dst0 {
+            VP8Copy16x8.expect("VP8Copy16x8 must be set")(dst, dst0);
+        }
+        if has_derr {
+            store_diffusion_errors(it, rd);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+unsafe fn pick_best_uv_neon(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
+    use crate::dsp::{
+        do_quantize_block_regs_neon, ftransform_regs_neon, itransform_two_and_sse_neon,
+        load_4x4_u8_neon,
+    };
+    use crate::enc::cost_enc_impl::residual_cost_block_known_last;
+    use std::arch::aarch64::{vdupq_n_s16, vld1q_s16, vst1q_s16};
+
+    unsafe {
+        const NUM_BLOCKS: c_int = 8;
+        let enc = (*it).enc;
+        let dqm = &raw mut (*enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_uv as ScoreT;
+        let src: *const u8 = (*it).yuv_in.add(U_OFF_ENC);
+        let yuv_p = (*it).yuv_p;
+        let mut tmp_dst: *mut u8 = (*it).yuv_out2.add(U_OFF_ENC);
+        let dst0: *mut u8 = (*it).yuv_out.add(U_OFF_ENC);
+        let mut dst: *mut u8 = dst0;
+        let has_derr = !(*it).top_derr.is_null();
+        let uv_mtx = &raw const (*dqm).uv;
+        let uv_prob = (*enc).proba.coeffs[2].as_ptr();
+        let uv_costs = (*enc).proba.remapped_costs[2].as_ptr();
+        let zero_s16 = vdupq_n_s16(0);
+
+        let mut best_d: ScoreT = 0;
+        let mut best_r: ScoreT = 0;
+        let mut best_h: ScoreT = 0;
+        let mut best_nz: u32 = 0;
+        let mut best_score: ScoreT = MAX_COST;
+        let mut rd_uv = mem::MaybeUninit::<VP8ModeScore>::uninit();
+        let rd_uv_ptr = rd_uv.as_mut_ptr();
+        let mut tmp_deq = [(zero_s16, zero_s16); 8];
+        let mut tmp_derr = mem::MaybeUninit::<[[i16; 16]; 8]>::uninit();
+        let tmp_derr_ptr = tmp_derr.as_mut_ptr().cast::<[i16; 16]>();
+
+        (*rd).mode_uv = -1;
+        for mode in 0..NUM_PRED_MODES as c_int {
+            let ref_ = yuv_p.add(*VP8UVModeOffsets.get_unchecked(mode as usize) as usize);
+            vp8_iterator_nz_to_bytes(it);
+
+            if has_derr {
+                for n in 0..8 {
+                    let scan = *VP8ScanUV.get_unchecked(n) as usize;
+                    let (b0, b1) = ftransform_regs_neon(
+                        load_4x4_u8_neon(src.add(scan)),
+                        load_4x4_u8_neon(ref_.add(scan)),
+                    );
+                    let dp = tmp_derr_ptr.add(n).cast::<i16>();
+                    vst1q_s16(dp, b0);
+                    vst1q_s16(dp.add(8), b1);
+                }
+                correct_dc_values(it, uv_mtx, tmp_derr_ptr.cast::<i16>(), rd_uv_ptr);
+            }
+
+            let mut nz: u32 = 0;
+            let mut ac_nz_mask: u8 = 0;
+            let mut r_cost: c_int = 0;
+            let mut nz_ac: u32 = 0;
+
+            for ch in (0..=2).step_by(2) {
+                let mut top0 = (*it).top_nz[4 + ch];
+                let mut top1 = (*it).top_nz[4 + ch + 1];
+                for y in 0..2 {
+                    let mut left = (*it).left_nz[4 + ch + y];
+                    let base = ch * 2 + y * 2;
+                    let (blk0_0, blk0_1) = if has_derr {
+                        let dp = tmp_derr_ptr.add(base).cast::<i16>();
+                        (vld1q_s16(dp), vld1q_s16(dp.add(8)))
+                    } else {
+                        let scan = *VP8ScanUV.get_unchecked(base) as usize;
+                        ftransform_regs_neon(
+                            load_4x4_u8_neon(src.add(scan)),
+                            load_4x4_u8_neon(ref_.add(scan)),
+                        )
+                    };
+                    let (deq0_0, deq0_1, zz0_0, zz0_1, nz_nib0) =
+                        do_quantize_block_regs_neon::<false>(blk0_0, blk0_1, uv_mtx);
+                    *tmp_deq.get_unchecked_mut(base) = (deq0_0, deq0_1);
+                    let lvl0_ptr = (*rd_uv_ptr).uv_levels[base].as_mut_ptr();
+                    vst1q_s16(lvl0_ptr, zz0_0);
+                    vst1q_s16(lvl0_ptr.add(8), zz0_1);
+                    let ctx0 = (top0 + left) as usize;
+                    if nz_nib0 != 0 {
+                        nz |= 1u32 << (16 + base);
+                        let mut ac_b = nz_nib0 & 0x1111_1111_1111_1110u64;
+                        if ac_b != 0 {
+                            ac_nz_mask |= 1u8 << base;
+                            if mode > 0 {
+                                while ac_b != 0 && nz_ac <= FLATNESS_LIMIT_UV as u32 {
+                                    nz_ac += 1;
+                                    ac_b &= ac_b.wrapping_sub(1);
+                                }
+                            }
+                        }
+                        let last = ((63 - nz_nib0.leading_zeros()) >> 2) as usize;
+                        r_cost += residual_cost_block_known_last::<0>(
+                            ctx0, lvl0_ptr, last, uv_prob, uv_costs,
+                        );
+                        top0 = 1;
+                        left = 1;
+                    } else {
+                        let p0 = *(*uv_prob).get_unchecked(ctx0).get_unchecked(0);
+                        r_cost += vp8_bit_cost(0, p0);
+                        top0 = 0;
+                        left = 0;
+                    }
+
+                    let (blk1_0, blk1_1) = if has_derr {
+                        let dp = tmp_derr_ptr.add(base + 1).cast::<i16>();
+                        (vld1q_s16(dp), vld1q_s16(dp.add(8)))
+                    } else {
+                        let scan = *VP8ScanUV.get_unchecked(base + 1) as usize;
+                        ftransform_regs_neon(
+                            load_4x4_u8_neon(src.add(scan)),
+                            load_4x4_u8_neon(ref_.add(scan)),
+                        )
+                    };
+                    let (deq1_0, deq1_1, zz1_0, zz1_1, nz_nib1) =
+                        do_quantize_block_regs_neon::<false>(blk1_0, blk1_1, uv_mtx);
+                    *tmp_deq.get_unchecked_mut(base + 1) = (deq1_0, deq1_1);
+                    let lvl1_ptr = (*rd_uv_ptr).uv_levels[base + 1].as_mut_ptr();
+                    vst1q_s16(lvl1_ptr, zz1_0);
+                    vst1q_s16(lvl1_ptr.add(8), zz1_1);
+                    let ctx1 = (top1 + left) as usize;
+                    if nz_nib1 != 0 {
+                        nz |= 1u32 << (16 + base + 1);
+                        let mut ac_b = nz_nib1 & 0x1111_1111_1111_1110u64;
+                        if ac_b != 0 {
+                            ac_nz_mask |= 1u8 << (base + 1);
+                            if mode > 0 {
+                                while ac_b != 0 && nz_ac <= FLATNESS_LIMIT_UV as u32 {
+                                    nz_ac += 1;
+                                    ac_b &= ac_b.wrapping_sub(1);
+                                }
+                            }
+                        }
+                        let last = ((63 - nz_nib1.leading_zeros()) >> 2) as usize;
+                        r_cost += residual_cost_block_known_last::<0>(
+                            ctx1, lvl1_ptr, last, uv_prob, uv_costs,
+                        );
+                        top1 = 1;
+                        (*it).left_nz[4 + ch + y] = 1;
+                    } else {
+                        let p0 = *(*uv_prob).get_unchecked(ctx1).get_unchecked(0);
+                        r_cost += vp8_bit_cost(0, p0);
+                        top1 = 0;
+                        (*it).left_nz[4 + ch + y] = 0;
+                    }
+                }
+                (*it).top_nz[4 + ch] = top0;
+                (*it).top_nz[4 + ch + 1] = top1;
+            }
+
+            let h = *VP8FixedCostsUV.get_unchecked(mode as usize) as i64;
+            let mut r = r_cost as i64;
+            if mode > 0 && nz_ac <= FLATNESS_LIMIT_UV as u32 {
+                r += (FLATNESS_PENALTY * NUM_BLOCKS) as i64;
+            }
+            let rate_term = (r + h) * lambda;
+            if mode > 0 && rate_term >= best_score {
+                continue;
+            }
+
+            let mut d: i64 = 0;
+            for n in (0..8).step_by(2) {
+                let scan = *VP8ScanUV.get_unchecked(n) as usize;
+                let (d0_0, d0_1) = *tmp_deq.get_unchecked(n);
+                let (d1_0, d1_1) = *tmp_deq.get_unchecked(n + 1);
+                d += itransform_two_and_sse_neon(
+                    src.add(scan),
+                    ref_.add(scan),
+                    d0_0,
+                    d0_1,
+                    d1_0,
+                    d1_1,
+                    false,
+                    0,
+                    0,
+                    (ac_nz_mask & (1u8 << n)) == 0,
+                    (ac_nz_mask & (1u8 << (n + 1))) == 0,
+                    tmp_dst.add(scan),
+                ) as i64;
+            }
+            let score = rate_term + RD_DISTO_MULT as ScoreT * d;
+            if mode == 0 || score < best_score {
+                best_d = d;
+                best_r = r;
+                best_h = h;
+                best_nz = nz;
+                best_score = score;
+                (*rd).mode_uv = mode;
+                ptr::copy_nonoverlapping(
+                    (*rd_uv_ptr).uv_levels.as_ptr(),
+                    (*rd).uv_levels.as_mut_ptr(),
+                    8,
+                );
+                if has_derr {
+                    (*rd).derr = (*rd_uv_ptr).derr;
+                }
+                mem::swap(&mut dst, &mut tmp_dst);
+            }
+        }
+        vp8_set_intra_uv_mode(it, (*rd).mode_uv);
+        (*rd).d += best_d;
+        (*rd).r += best_r;
+        (*rd).h += best_h;
+        (*rd).nz |= best_nz;
+        (*rd).score += best_score;
+        if dst != dst0 {
+            VP8Copy16x8.expect("VP8Copy16x8 must be set")(dst, dst0);
+        }
+        if has_derr {
+            store_diffusion_errors(it, rd);
+        }
+    }
+}
+
+fn pick_best_uv(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if !DO_TRELLIS_UV {
+        unsafe { pick_best_uv_neon(it, rd) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if !DO_TRELLIS_UV
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+        && std::arch::is_x86_feature_detected!("popcnt")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+    {
+        // SAFETY: Runtime CPU detection confirmed AVX2+SSE4.1+POPCNT+BMI1+BMI2+LZCNT.
+        unsafe { pick_best_uv_avx2(it, rd) };
+        return;
+    }
+    unsafe {
+        const NUM_BLOCKS: c_int = 8;
+        let dqm = &mut (*(*it).enc).dqm[(*(*it).mb).segment() as usize];
+        let lambda = (*dqm).lambda_uv as ScoreT;
+        let src: *const u8 = (*it).yuv_in.add(U_OFF_ENC);
+        let mut tmp_dst: *mut u8 = (*it).yuv_out2.add(U_OFF_ENC); // scratch buffer
+        let dst0: *mut u8 = (*it).yuv_out.add(U_OFF_ENC);
+        let mut dst: *mut u8 = dst0;
+        let sse16x8 = VP8SSE16x8.expect("VP8SSE16x8 must be set");
+        let has_derr = !(*it).top_derr.is_null();
+
+        let mut best_d: ScoreT = 0;
+        let mut best_r: ScoreT = 0;
+        let mut best_h: ScoreT = 0;
+        let mut best_nz: u32 = 0;
+        let mut best_score: ScoreT = MAX_COST;
+        let mut rd_uv = mem::MaybeUninit::<VP8ModeScore>::uninit();
+        let rd_uv_ptr = rd_uv.as_mut_ptr();
+
+        (*rd).mode_uv = -1;
+        for mode in 0..NUM_PRED_MODES as c_int {
+            // Reconstruct
+            let nz = reconstruct_uv(it, rd_uv_ptr, tmp_dst, mode) as u32;
+
+            // Compute RD-score
+            let d = sse16x8(src, tmp_dst) as i64;
+            let h = *VP8FixedCostsUV.get_unchecked(mode as usize) as i64;
+            let base_score = h * lambda + RD_DISTO_MULT as ScoreT * d;
+            if mode > 0 && base_score >= best_score {
+                continue;
+            }
+            let mut r = vp8_get_cost_uv(it, rd_uv_ptr) as i64;
+            if mode > 0 && is_flat(&(*rd_uv_ptr).uv_levels[0][0], NUM_BLOCKS, FLATNESS_LIMIT_UV) {
+                r += (FLATNESS_PENALTY * NUM_BLOCKS) as i64;
+            }
+            let score = base_score + r * lambda;
+            if mode == 0 || score < best_score {
+                best_d = d;
+                best_r = r;
+                best_h = h;
+                best_nz = nz;
+                best_score = score;
+                (*rd).mode_uv = mode;
+                ptr::copy_nonoverlapping(
+                    (*rd_uv_ptr).uv_levels.as_ptr(),
+                    (*rd).uv_levels.as_mut_ptr(),
+                    8,
+                );
+                if has_derr {
+                    (*rd).derr = (*rd_uv_ptr).derr;
+                }
+                mem::swap(&mut dst, &mut tmp_dst);
+            }
+        }
+        vp8_set_intra_uv_mode(it, (*rd).mode_uv);
+        (*rd).d += best_d;
+        (*rd).r += best_r;
+        (*rd).h += best_h;
+        (*rd).nz |= best_nz;
+        (*rd).score += best_score;
+        if dst != dst0 {
             // copy 16x8 block if needed
             VP8Copy16x8.expect("VP8Copy16x8 must be set")(dst, dst0);
         }
-        if !(*it).top_derr.is_null() {
+        if has_derr {
             // store diffusion errors for next block
             store_diffusion_errors(it, rd);
         }
@@ -1421,7 +3579,8 @@ fn simple_quantize(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
         let enc = (*it).enc;
         let is_i16 = (*(*it).mb).type_() == 1;
         let mut nz = if is_i16 {
-            reconstruct_intra_16(it, rd, (*it).yuv_out.add(Y_OFF_ENC), *(*it).preds as i32)
+            reconstruct_intra_16::<false>(it, rd, (*it).yuv_out.add(Y_OFF_ENC), *(*it).preds as i32)
+                .0
         } else {
             let mut nz = 0;
             vp8_iterator_start_i4(it);
@@ -1561,7 +3720,13 @@ fn refine_using_distortion(
             swap_out(it);
             best_score = score_i4;
         } else {
-            nz = reconstruct_intra_16(it, rd, (*it).yuv_out.add(Y_OFF_ENC), *(*it).preds as i32);
+            nz = reconstruct_intra_16::<false>(
+                it,
+                rd,
+                (*it).yuv_out.add(Y_OFF_ENC),
+                *(*it).preds as i32,
+            )
+            .0;
         }
 
         // ... and UV!

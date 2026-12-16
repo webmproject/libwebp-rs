@@ -7,7 +7,7 @@
 //
 //! SSE4 code common to several files.
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_or_si128, _mm_set_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_unpackhi_epi32,
     _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
@@ -17,8 +17,9 @@ use std::arch::x86_64::{
 
 /// Channel mixing.
 /// Shuffles the input buffer as A0 0 0 A1 0 0 A2 ...
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn webp_sse41_shuff(
     out0: &mut __m128i,
     out1: &mut __m128i,
@@ -45,8 +46,9 @@ unsafe fn webp_sse41_shuff(
 /// Pack the planar buffers
 /// rrrr... rrrr... gggg... gggg... bbbb... bbbb....
 /// triplet by triplet in the output buffer rgb as rgbrgbrgbrgb ...
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 pub unsafe fn vp8_planar_to24b_sse41(
     in0: &mut __m128i,
     in1: &mut __m128i,
@@ -135,8 +137,9 @@ pub unsafe fn vp8_planar_to24b_sse41(
 
 /// Convert four packed four-channel buffers like argbargbargbargb... into the
 /// split channels aaaaa ... rrrr ... gggg .... bbbbb ......
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 pub unsafe fn vp8l_32b_to_planar_sse41(
     in0: &mut __m128i,
     in1: &mut __m128i,
@@ -167,7 +170,7 @@ pub unsafe fn vp8l_32b_to_planar_sse41(
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 mod tests {
     use super::*;
     use googletest::prelude::*;
@@ -183,6 +186,9 @@ mod tests {
 
     #[gtest]
     fn test_vp8_planar_to24b_sse41() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         unsafe {
             // R: 0..31
             let r0_data: [u8; 16] = std::array::from_fn(|i| i as u8);
@@ -234,6 +240,9 @@ mod tests {
 
     #[gtest]
     fn test_vp8l_32b_to_planar_sse41() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         unsafe {
             // Let's create input where each byte is unique.
             let mut data = [0u8; 64];

@@ -19,13 +19,13 @@ use crate::webp::decode::WebpCspMode;
 use libc::{c_int, c_void, memcpy, memset};
 use std::ptr;
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_and_si128, _mm_avg_epu8, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi8,
     _mm_store_si128, _mm_sub_epi8, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm_xor_si128,
 };
 
-#[cfg(all(target_feature = "sse4.1", feature = "fancy_upsampling"))]
+#[cfg(all(target_arch = "x86_64", feature = "fancy_upsampling"))]
 use crate::dsp::{VP8YuvToBgr32_SSE41, VP8YuvToRgb32_SSE41};
 
 // We compute (9*a + 3*b + 3*c + d + 8) / 16 as follows
@@ -44,12 +44,13 @@ use crate::dsp::{VP8YuvToBgr32_SSE41, VP8YuvToRgb32_SSE41};
 // m = (k + t + 1) / 2 - (((b^c) & (s^t)) | (k^t)) & 1
 
 /// Computes out = (k + in + 1) / 2 - ((ij & (s^t)) | (k^in)) & 1
-#[inline(always)]
+#[inline]
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
+#[target_feature(enable = "sse4.1")]
 unsafe fn get_m(k: __m128i, st: __m128i, one: __m128i, ij: __m128i, in_: __m128i) -> __m128i {
     unsafe {
         let tmp0 = _mm_avg_epu8(k, in_); /* (k + in + 1) / 2 */
@@ -62,12 +63,13 @@ unsafe fn get_m(k: __m128i, st: __m128i, one: __m128i, ij: __m128i, in_: __m128i
 }
 
 /// pack and store two alternating pixel rows
-#[inline(always)]
+#[inline]
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
+#[target_feature(enable = "sse4.1")]
 unsafe fn pack_and_store(a: __m128i, b: __m128i, da: __m128i, db: __m128i, out: *mut u8) {
     unsafe {
         let t_a = _mm_avg_epu8(a, da); /* (9a + 3b + 3c +  d + 8) / 16 */
@@ -80,12 +82,13 @@ unsafe fn pack_and_store(a: __m128i, b: __m128i, da: __m128i, db: __m128i, out: 
 }
 
 /// Loads 17 pixels each from rows r1 and r2 and generates 32 pixels.
-#[inline(always)]
+#[inline]
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
+#[target_feature(enable = "sse4.1")]
 unsafe fn upsample_32_pixels(r1: *const u8, r2: *const u8, out: *mut u8) {
     unsafe {
         let one = _mm_set1_epi8(1);
@@ -118,10 +121,11 @@ unsafe fn upsample_32_pixels(r1: *const u8, r2: *const u8, out: *mut u8) {
 
 // Turn the macro into a function for reducing code-size when non-critical
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
+#[target_feature(enable = "sse4.1")]
 unsafe fn upsample_32_pixels_sse41(
     r1: *const u8, /* WEBP_RESTRICT */
     r2: *const u8, /* WEBP_RESTRICT */
@@ -132,12 +136,13 @@ unsafe fn upsample_32_pixels_sse41(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
+#[target_feature(enable = "sse4.1")]
 unsafe fn upsample_last_block(tb: *const u8, bb: *const u8, num_pixels: usize, out: *mut u8) {
     unsafe {
         let mut r1 = [0u8; 17];
@@ -161,12 +166,13 @@ unsafe fn upsample_last_block(tb: *const u8, bb: *const u8, num_pixels: usize, o
     }
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert2rgb_32(
     func_32_sse41: unsafe fn(*const u8, *const u8, *const u8, *mut u8),
     xstep: usize,
@@ -192,12 +198,13 @@ unsafe fn convert2rgb_32(
 }
 
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
 macro_rules! sse4_upsample_func {
     ($func_name:ident, $func:expr, $func_32_sse41:expr, $xstep:expr) => {
+        #[target_feature(enable = "sse4.1")]
         unsafe fn $func_name(
             top_y: *const u8,    /* WEBP_RESTRICT */
             bottom_y: *const u8, /* WEBP_RESTRICT */
@@ -294,14 +301,14 @@ macro_rules! sse4_upsample_func {
 
 /// SSE4 variants of the fancy upsampler.
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
 sse4_upsample_func!(UpsampleRgbLinePair_SSE41, vp8_yuv_to_rgb, VP8YuvToRgb32_SSE41, 3);
 
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
@@ -311,7 +318,7 @@ sse4_upsample_func!(UpsampleBgrLinePair_SSE41, vp8_yuv_to_bgr, VP8YuvToBgr32_SSE
 // Entry point
 
 #[cfg(all(
-    target_feature = "sse4.1",
+    target_arch = "x86_64",
     feature = "fancy_upsampling",
     not(feature = "webp_reduce_csp")
 ))]
@@ -322,16 +329,17 @@ pub unsafe fn WebPInitUpsamplersSSE41() {
     }
 }
 
-#[cfg(all(target_feature = "sse4.1", feature = "fancy_upsampling", feature = "webp_reduce_csp"))]
+#[cfg(all(target_arch = "x86_64", feature = "fancy_upsampling", feature = "webp_reduce_csp"))]
 pub unsafe fn WebPInitUpsamplersSSE41() {}
 
-#[cfg(not(all(target_feature = "sse4.1", feature = "fancy_upsampling")))]
+#[cfg(not(all(target_arch = "x86_64", feature = "fancy_upsampling")))]
 pub unsafe fn WebPInitUpsamplersSSE41() {}
 //------------------------------------------------------------------------------
 
-#[cfg(all(target_feature = "sse4.1", not(feature = "webp_reduce_csp")))]
+#[cfg(all(target_arch = "x86_64", not(feature = "webp_reduce_csp")))]
 macro_rules! yuv444_func {
     ($func_name:ident, $func:expr, $func_c:expr, $xstep:expr) => {
+        #[target_feature(enable = "sse4.1")]
         unsafe fn $func_name(
             y: *const u8,
             u: *const u8,
@@ -355,13 +363,13 @@ macro_rules! yuv444_func {
     };
 }
 
-#[cfg(all(target_feature = "sse4.1", not(feature = "webp_reduce_csp")))]
+#[cfg(all(target_arch = "x86_64", not(feature = "webp_reduce_csp")))]
 yuv444_func!(Yuv444ToRgb_SSE41, VP8YuvToRgb32_SSE41, WebPYuv444ToRgb_C, 3);
 
-#[cfg(all(target_feature = "sse4.1", not(feature = "webp_reduce_csp")))]
+#[cfg(all(target_arch = "x86_64", not(feature = "webp_reduce_csp")))]
 yuv444_func!(Yuv444ToBgr_SSE41, VP8YuvToBgr32_SSE41, WebPYuv444ToBgr_C, 3);
 
-#[cfg(all(target_feature = "sse4.1", not(feature = "webp_reduce_csp")))]
+#[cfg(all(target_arch = "x86_64", not(feature = "webp_reduce_csp")))]
 pub unsafe fn WebPInitYUV444ConvertersSSE41() {
     unsafe {
         WebPYUV444Converters[WebpCspMode::MODE_RGB as usize] = Some(Yuv444ToRgb_SSE41);
@@ -369,12 +377,12 @@ pub unsafe fn WebPInitYUV444ConvertersSSE41() {
     }
 }
 
-#[cfg(not(all(target_feature = "sse4.1", not(feature = "webp_reduce_csp"))))]
+#[cfg(not(all(target_arch = "x86_64", not(feature = "webp_reduce_csp"))))]
 pub unsafe fn WebPInitYUV444ConvertersSSE41() {}
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 mod tests {
     use super::*;
     #[cfg(all(feature = "fancy_upsampling", not(feature = "webp_reduce_csp")))]
@@ -384,6 +392,9 @@ mod tests {
     #[cfg(all(feature = "fancy_upsampling", not(feature = "webp_reduce_csp")))]
     #[gtest]
     fn test_upsample_line_pair_sse41() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         let len = 32 + 15; // > 32 to test loop and edge cases
         let width = len;
 
@@ -476,6 +487,9 @@ mod tests {
     #[cfg(not(feature = "webp_reduce_csp"))]
     #[gtest]
     fn test_yuv444_sse41() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         let len = 32 + 15;
         let width = len;
 

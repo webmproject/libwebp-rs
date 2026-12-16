@@ -1521,6 +1521,7 @@ unsafe fn transform_pass_neon(rows: &mut int16x8x2_t) {
 }
 
 #[cfg(target_feature = "neon")]
+#[inline(always)]
 unsafe fn transform_one_neon(
     in_: *const i16, // WEBP_RESTRICT
     dst: *mut u8,    // WEBP_RESTRICT
@@ -1674,6 +1675,27 @@ static void TransformOne_NEON(const int16_t* WEBP_RESTRICT in,
 */
 
 #[cfg(target_feature = "neon")]
+#[inline(always)]
+pub(crate) unsafe fn transform_one_inline_neon(in_: *const i16, dst: *mut u8) {
+    unsafe { transform_one_neon(in_, dst) };
+}
+
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+pub(crate) unsafe fn transform_dc_inline_neon(in_: *const i16, dst: *mut u8) {
+    unsafe {
+        let dc = vdupq_n_s16(*in_.offset(0));
+        add4x4_neon(dc, dc, dst);
+    }
+}
+
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+pub(crate) unsafe fn transform_ac3_inline_neon(in_: *const i16, dst: *mut u8) {
+    unsafe { transform_ac3_neon(in_, dst) };
+}
+
+#[cfg(target_feature = "neon")]
 unsafe fn transform_two_neon(
     in_: *const i16, // WEBP_RESTRICT
     dst: *mut u8,    // WEBP_RESTRICT
@@ -1771,6 +1793,7 @@ unsafe fn transform_wht_neon(
 //------------------------------------------------------------------------------
 
 #[cfg(target_feature = "neon")]
+#[inline(always)]
 unsafe fn transform_ac3_neon(
     in_: *const i16, // WEBP_RESTRICT
     dst: *mut u8,    // WEBP_RESTRICT

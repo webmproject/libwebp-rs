@@ -234,9 +234,10 @@ unsafe fn he16_rust(mut dst: *mut u8) {
 
 #[inline(always)]
 unsafe fn put16(v: c_int, mut dst: *mut u8) {
+    let val = (v as u8 as u128).wrapping_mul(0x0101_0101_0101_0101_0101_0101_0101_0101u128);
     unsafe {
         for j in 0..16 {
-            memset(dst.add(j * BPS as usize).cast(), v, 16);
+            std::ptr::write_unaligned(dst.add(j * BPS as usize).cast::<u128>(), val);
         }
     }
 }
@@ -299,15 +300,15 @@ fn avg2(a: c_int, b: c_int) -> u8 {
 unsafe fn ve4_rust(mut dst: *mut u8) {
     unsafe {
         let top = dst.offset(-(BPS as isize));
-        let vals = [
-            avg3(*top.offset(-1) as c_int, *top.add(0) as c_int, *top.add(1) as c_int),
-            avg3(*top.add(0) as c_int, *top.add(1) as c_int, *top.add(2) as c_int),
-            avg3(*top.add(1) as c_int, *top.add(2) as c_int, *top.add(3) as c_int),
-            avg3(*top.add(2) as c_int, *top.add(3) as c_int, *top.add(4) as c_int),
-        ];
-        for i in 0..4 {
-            memcpy(dst.add(i * BPS as usize).cast(), vals.as_ptr().cast(), size_of_val(&vals));
-        }
+        let v0 = avg3(*top.offset(-1) as c_int, *top.add(0) as c_int, *top.add(1) as c_int);
+        let v1 = avg3(*top.add(0) as c_int, *top.add(1) as c_int, *top.add(2) as c_int);
+        let v2 = avg3(*top.add(1) as c_int, *top.add(2) as c_int, *top.add(3) as c_int);
+        let v3 = avg3(*top.add(2) as c_int, *top.add(3) as c_int, *top.add(4) as c_int);
+        let word = u32::from_ne_bytes([v0, v1, v2, v3]);
+        webp_u32_to_mem(dst.add(0 * BPS as usize), word);
+        webp_u32_to_mem(dst.add(1 * BPS as usize), word);
+        webp_u32_to_mem(dst.add(2 * BPS as usize), word);
+        webp_u32_to_mem(dst.add(3 * BPS as usize), word);
     }
 }
 
@@ -329,15 +330,22 @@ unsafe fn he4_rust(dst: *mut u8) {
 /// DC
 unsafe fn dc4_rust(mut dst: *mut u8) {
     unsafe {
-        let mut dc = 4;
-        for i in 0..4 {
-            dc += *dst.offset(i - BPS as isize) as c_int
-                + *dst.offset(-1 + i * BPS as isize) as c_int;
-        }
-        dc >>= 3;
-        for i in 0..4 {
-            memset(dst.add(i * BPS as usize).cast(), dc, 4);
-        }
+        let top = dst.offset(-(BPS as isize));
+        let dc = (4
+            + *top.add(0) as c_int
+            + *top.add(1) as c_int
+            + *top.add(2) as c_int
+            + *top.add(3) as c_int
+            + *dst.offset(-1 + 0 * BPS as isize) as c_int
+            + *dst.offset(-1 + 1 * BPS as isize) as c_int
+            + *dst.offset(-1 + 2 * BPS as isize) as c_int
+            + *dst.offset(-1 + 3 * BPS as isize) as c_int)
+            >> 3;
+        let word = (dc as u8 as u32).wrapping_mul(0x0101_0101u32);
+        webp_u32_to_mem(dst.add(0 * BPS as usize), word);
+        webp_u32_to_mem(dst.add(1 * BPS as usize), word);
+        webp_u32_to_mem(dst.add(2 * BPS as usize), word);
+        webp_u32_to_mem(dst.add(3 * BPS as usize), word);
     }
 }
 

@@ -7,7 +7,7 @@
 //
 //! SSE4 version of some encoding functions.
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 use crate::dsp::vp8_transpose_2_4x4_16b;
 use crate::dsp::{
     vp8_set_histogram_data, VP8CollectHistogram, VP8DspScan, VP8EncQuantize2Blocks,
@@ -16,7 +16,7 @@ use crate::dsp::{
 };
 use crate::enc::{VP8Matrix, MAX_LEVEL, QFIX};
 use libc::c_int;
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_cmpeq_epi8, _mm_cvtepu8_epi16,
     _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16, _mm_min_epi16, _mm_movemask_epi8,
@@ -31,7 +31,8 @@ use std::ptr;
 //------------------------------------------------------------------------------
 // Compute susceptibility based on DCT-coeff histograms.
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn collect_histogram_sse41(
     ref_: *const u8, // WEBP_RESTRICT
     pred: *const u8, // WEBP_RESTRICT
@@ -88,7 +89,8 @@ unsafe fn collect_histogram_sse41(
 /// Hadamard transform
 /// Returns the weighted sum of the absolute value of transformed coefficients.
 /// w[] contains a row-major 4 by 4 symmetric matrix.
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn t_transform_sse41(in_a: *const u8, in_b: *const u8, w: *const u16) -> i32 {
     unsafe {
         let mut sum = [0i32; 4];
@@ -189,7 +191,8 @@ unsafe fn t_transform_sse41(in_a: *const u8, in_b: *const u8, w: *const u16) -> 
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn disto4x4_sse41(
     a: *const u8,  // WEBP_RESTRICT
     b: *const u8,  // WEBP_RESTRICT
@@ -201,7 +204,8 @@ unsafe fn disto4x4_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn disto16x16_sse41(
     a: *const u8,  // WEBP_RESTRICT
     b: *const u8,  // WEBP_RESTRICT
@@ -223,7 +227,8 @@ unsafe fn disto16x16_sse41(
 
 /// Generates a pshufb constant for shuffling 16b words.
 #[inline]
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn pshufb_cst(a: i8, b: i8, c: i8, d: i8, e: i8, f: i8, g: i8, h: i8) -> __m128i {
     unsafe {
         _mm_set_epi8(
@@ -247,7 +252,8 @@ unsafe fn pshufb_cst(a: i8, b: i8, c: i8, d: i8, e: i8, f: i8, g: i8, h: i8) -> 
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn do_quantize_block_sse41(
     in_: *mut i16, // int16_t in[16]
     out: *mut i16, // int16_t out[16]
@@ -353,7 +359,8 @@ unsafe fn do_quantize_block_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn quantize_block_sse41(
     in_: *mut i16,         // int16_t in[16]
     out: *mut i16,         // int16_t out[16]
@@ -362,7 +369,8 @@ unsafe fn quantize_block_sse41(
     unsafe { do_quantize_block_sse41(in_, out, (*mtx).sharpen.as_ptr(), mtx) }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn quantize_block_wht_sse41(
     in_: *mut i16,         // int16_t in[16]
     out: *mut i16,         // int16_t out[16]
@@ -371,7 +379,8 @@ unsafe fn quantize_block_wht_sse41(
     unsafe { do_quantize_block_sse41(in_, out, ptr::null(), mtx) }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn quantize_2_blocks_sse41(
     in_: *mut i16,         // int16_t in[32]
     out: *mut i16,         // int16_t out[32]
@@ -390,7 +399,7 @@ unsafe fn quantize_2_blocks_sse41(
 
 pub unsafe fn VP8EncDspInitSSE41() {
     unsafe {
-        #[cfg(target_feature = "sse4.1")]
+        #[cfg(target_arch = "x86_64")]
         {
             VP8CollectHistogram = Some(collect_histogram_sse41);
             VP8EncQuantizeBlock = Some(quantize_block_sse41);

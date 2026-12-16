@@ -111,8 +111,102 @@ unsafe fn do_transform(dsp: &Vp8DecDsp, bits: u32, src: *const i16, dst: *mut u8
 ///   - Any `Some(...)` kernel in `dsp.transform` (when `bits & 0xaa != 0`) or
 ///     `dsp.transform_dc` (when `bits & 0xaa == 0`) must be safe to invoke under these
 ///     buffer preconditions.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+unsafe fn do_transform_inline(bits: u32, src: *const i16, dst: *mut u8) {
+    if bits & 0xc000_0000 != 0 {
+        unsafe {
+            if bits & 0x8000_0000 != 0 {
+                if bits & 0x4000_0000 != 0 {
+                    crate::dsp::transform_one_inline_sse2(src, dst);
+                } else {
+                    crate::dsp::transform_ac3_inline_sse2(src, dst);
+                }
+            } else {
+                crate::dsp::transform_dc_inline_sse2(src, dst);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+unsafe fn do_transform_inline_neon(bits: u32, src: *const i16, dst: *mut u8) {
+    if bits & 0xc000_0000 != 0 {
+        unsafe {
+            if bits & 0x8000_0000 != 0 {
+                if bits & 0x4000_0000 != 0 {
+                    crate::dsp::transform_one_inline_neon(src, dst);
+                } else {
+                    crate::dsp::transform_ac3_inline_neon(src, dst);
+                }
+            } else {
+                crate::dsp::transform_dc_inline_neon(src, dst);
+            }
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn do_uv_transform(dsp: &Vp8DecDsp, bits: u32, src: *const i16, dst: *mut u8) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        let _ = dsp;
+        if bits & 0xff != 0 {
+            unsafe {
+                if bits & 0xaa != 0 {
+                    crate::dsp::transform_two_inline_sse2(src, dst);
+                    crate::dsp::transform_two_inline_sse2(src.add(2 * 16), dst.add(4 * (BPS as usize)));
+                } else {
+                    if *src != 0 {
+                        crate::dsp::transform_dc_inline_sse2(src, dst);
+                    }
+                    if *src.add(16) != 0 {
+                        crate::dsp::transform_dc_inline_sse2(src.add(16), dst.add(4));
+                    }
+                    if *src.add(2 * 16) != 0 {
+                        crate::dsp::transform_dc_inline_sse2(src.add(2 * 16), dst.add(4 * (BPS as usize)));
+                    }
+                    if *src.add(3 * 16) != 0 {
+                        crate::dsp::transform_dc_inline_sse2(src.add(3 * 16), dst.add(4 * (BPS as usize) + 4));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        let _ = dsp;
+        if bits & 0xff != 0 {
+            unsafe {
+                if bits & 0xaa != 0 {
+                    crate::dsp::transform_one_inline_neon(src, dst);
+                    crate::dsp::transform_one_inline_neon(src.add(16), dst.add(4));
+                    crate::dsp::transform_one_inline_neon(src.add(2 * 16), dst.add(4 * (BPS as usize)));
+                    crate::dsp::transform_one_inline_neon(src.add(3 * 16), dst.add(4 * (BPS as usize) + 4));
+                } else {
+                    if *src != 0 {
+                        crate::dsp::transform_dc_inline_neon(src, dst);
+                    }
+                    if *src.add(16) != 0 {
+                        crate::dsp::transform_dc_inline_neon(src.add(16), dst.add(4));
+                    }
+                    if *src.add(2 * 16) != 0 {
+                        crate::dsp::transform_dc_inline_neon(src.add(2 * 16), dst.add(4 * (BPS as usize)));
+                    }
+                    if *src.add(3 * 16) != 0 {
+                        crate::dsp::transform_dc_inline_neon(src.add(3 * 16), dst.add(4 * (BPS as usize) + 4));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     // any non-zero coeff at all?
     if bits & 0xff != 0 {
         // any non-zero AC coefficient?
@@ -253,20 +347,17 @@ unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
 
             if mb_y > 0 {
                 unsafe {
-                    memcpy(
-                        y_dst.offset(-(BPS as isize)) as *mut c_void,
-                        (*top_yuv).y.as_ptr() as *const c_void,
-                        16,
+                    ptr::write_unaligned(
+                        y_dst.offset(-(BPS as isize)).cast::<u128>(),
+                        ptr::read_unaligned((*top_yuv).y.as_ptr().cast::<u128>()),
                     );
-                    memcpy(
-                        u_dst.offset(-(BPS as isize)) as *mut c_void,
-                        (*top_yuv).u.as_ptr() as *const c_void,
-                        8,
+                    ptr::write_unaligned(
+                        u_dst.offset(-(BPS as isize)).cast::<u64>(),
+                        ptr::read_unaligned((*top_yuv).u.as_ptr().cast::<u64>()),
                     );
-                    memcpy(
-                        v_dst.offset(-(BPS as isize)) as *mut c_void,
-                        (*top_yuv).v.as_ptr() as *const c_void,
-                        8,
+                    ptr::write_unaligned(
+                        v_dst.offset(-(BPS as isize)).cast::<u64>(),
+                        ptr::read_unaligned((*top_yuv).v.as_ptr().cast::<u64>()),
                     );
                 }
             }
@@ -280,37 +371,54 @@ unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
                     unsafe {
                         if mb_x >= mb_w - 1 {
                             // on rightmost border
-                            memset(
-                                top_right as *mut c_void,
-                                (*top_yuv).y[15] as i32,
-                                size_of::<u32>(),
-                            );
+                            *top_right = ((*top_yuv).y[15] as u32).wrapping_mul(0x0101_0101u32);
                         } else {
-                            memcpy(
-                                top_right as *mut c_void,
-                                (*top_yuv.offset(1)).y.as_ptr() as *const c_void,
-                                size_of::<u32>(),
-                            );
+                            *top_right = ptr::read_unaligned((*top_yuv.offset(1)).y.as_ptr().cast::<u32>());
                         }
                     }
                 }
                 // replicate the top-right pixels below
                 unsafe {
-                    (*top_right.add(BPS as usize)) = *top_right;
-                    (*top_right.add(2 * BPS as usize)) = *top_right;
-                    (*top_right.add(3 * BPS as usize)) = *top_right;
+                    let tr = *top_right;
+                    (*top_right.add(BPS as usize)) = tr;
+                    (*top_right.add(2 * BPS as usize)) = tr;
+                    (*top_right.add(3 * BPS as usize)) = tr;
                 }
 
                 // predict and add residuals for all 4x4 blocks in turn.
                 for n in 0..16 {
-                    // SAFETY: `K_SCAN[n]` lies within the 16x16 luma block in `dec.yuv_b`; `coeffs`
-                    // holds `24 * 16` initialized `i16`s so `coeffs.add(n * 16)` provides 16
-                    // initialized elements disjoint from `dst`; and `dsp` comes from `vp8_dec_dsp()`.
                     unsafe {
-                        let dst = y_dst.add(K_SCAN[n]);
-                        dsp.pred_luma4[block.imodes[n] as usize].unwrap_or_else(|| {
-                            panic!("VP8PredLuma4 function not set for mode {}", block.imodes[n])
-                        })(dst);
+                        let dst = y_dst.add(*K_SCAN.get_unchecked(n));
+                        let mode = *block.imodes.get_unchecked(n) as usize;
+                        if mode == 0 {
+                            // Inline DC4 (most frequent Intra4 mode) without indirect call.
+                            let top = dst.offset(-(BPS as isize));
+                            let dc = (4
+                                + *top.add(0) as u32
+                                + *top.add(1) as u32
+                                + *top.add(2) as u32
+                                + *top.add(3) as u32
+                                + *dst.offset(-1 + 0 * BPS as isize) as u32
+                                + *dst.offset(-1 + 1 * BPS as isize) as u32
+                                + *dst.offset(-1 + 2 * BPS as isize) as u32
+                                + *dst.offset(-1 + 3 * BPS as isize) as u32)
+                                >> 3;
+                            let word = dc.wrapping_mul(0x0101_0101u32);
+                            ptr::write_unaligned(dst.add(0 * BPS as usize).cast::<u32>(), word);
+                            ptr::write_unaligned(dst.add(1 * BPS as usize).cast::<u32>(), word);
+                            ptr::write_unaligned(dst.add(2 * BPS as usize).cast::<u32>(), word);
+                            ptr::write_unaligned(dst.add(3 * BPS as usize).cast::<u32>(), word);
+                        } else {
+                            (*dsp.pred_luma4.get_unchecked(mode)).unwrap_unchecked()(dst);
+                        }
+                        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                        do_transform_inline(bits, coeffs.add(n * 16), dst);
+                        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                        do_transform_inline_neon(bits, coeffs.add(n * 16), dst);
+                        #[cfg(not(any(
+                            all(target_arch = "x86_64", target_feature = "sse2"),
+                            all(target_arch = "aarch64", target_feature = "neon")
+                        )))]
                         do_transform(dsp, bits, coeffs.add(n * 16), dst);
                     }
                     bits <<= 2;
@@ -319,16 +427,50 @@ unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
                 // 16x16
                 let pred_func = check_mode(mb_x, mb_y, block.imodes[0] as c_int);
                 unsafe {
-                    dsp.pred_luma16[pred_func as usize].unwrap_or_else(|| {
-                        panic!("VP8PredLuma16 function not set for pred_func {}", pred_func)
-                    })(y_dst)
+                    (*dsp.pred_luma16.get_unchecked(pred_func as usize)).unwrap_unchecked()(y_dst)
                 };
                 if bits != 0 {
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                    {
+                        for n in (0..16).step_by(2) {
+                            let pair_bits = bits >> 28;
+                            if pair_bits != 0 {
+                                unsafe {
+                                    let dst = y_dst.add(*K_SCAN.get_unchecked(n));
+                                    if pair_bits == 0xf {
+                                        crate::dsp::transform_two_inline_sse2(
+                                            coeffs.add(n * 16),
+                                            dst,
+                                        );
+                                    } else {
+                                        do_transform_inline(bits, coeffs.add(n * 16), dst);
+                                        do_transform_inline(
+                                            bits << 2,
+                                            coeffs.add((n + 1) * 16),
+                                            dst.add(4),
+                                        );
+                                    }
+                                }
+                            }
+                            bits <<= 4;
+                        }
+                    }
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
                     for n in 0..16 {
-                        // SAFETY: `coeffs.add(n * 16)` provides 16 initialized `i16`s in
-                        // `block.coeffs`, `y_dst.add(K_SCAN[n])` points to a disjoint 4x4 `u8`
-                        // sub-block in `dec.yuv_b` (stride `BPS`), and `dsp` comes from
-                        // `vp8_dec_dsp()`.
+                        unsafe {
+                            do_transform_inline_neon(
+                                bits,
+                                coeffs.add(n * 16),
+                                y_dst.add(*K_SCAN.get_unchecked(n)),
+                            );
+                        }
+                        bits <<= 2;
+                    }
+                    #[cfg(not(any(
+                        all(target_arch = "x86_64", target_feature = "sse2"),
+                        all(target_arch = "aarch64", target_feature = "neon")
+                    )))]
+                    for n in 0..16 {
                         unsafe {
                             do_transform(dsp, bits, coeffs.add(n * 16), y_dst.add(K_SCAN[n]));
                         }
@@ -342,17 +484,9 @@ unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
                 let bits_uv = block.non_zero_uv;
                 let pred_func = check_mode(mb_x, mb_y, block.uvmode as c_int);
                 unsafe {
-                    dsp.pred_chroma8[pred_func as usize].unwrap_or_else(|| {
-                        panic!("VP8PredChroma8 function not set for pred_func {}", pred_func)
-                    })(u_dst);
-                    dsp.pred_chroma8[pred_func as usize].unwrap_or_else(|| {
-                        panic!("VP8PredChroma8 function not set for pred_func {}", pred_func)
-                    })(v_dst);
-                    // SAFETY: `coeffs` points to `block.coeffs` (`24 * 16` initialized `i16`s),
-                    // so `coeffs.add(16 * 16)` (U) and `coeffs.add(20 * 16)` (V) each have `4 * 16`
-                    // initialized `i16` elements; `u_dst` and `v_dst` point to disjoint 8x8 `u8`
-                    // chroma blocks in `dec.yuv_b` (stride `BPS`) disjoint from `block.coeffs`;
-                    // and `dsp` comes from `vp8_dec_dsp()`.
+                    let pred = (*dsp.pred_chroma8.get_unchecked(pred_func as usize)).unwrap_unchecked();
+                    pred(u_dst);
+                    pred(v_dst);
                     do_uv_transform(dsp, bits_uv >> 0, coeffs.add(16 * 16), u_dst);
                     do_uv_transform(dsp, bits_uv >> 8, coeffs.add(20 * 16), v_dst);
                 }
@@ -361,20 +495,17 @@ unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
             // stash away top samples for next block
             if mb_y < mb_h - 1 {
                 unsafe {
-                    memcpy(
-                        (*top_yuv).y.as_mut_ptr() as *mut c_void,
-                        y_dst.offset(15 * BPS as isize) as *const c_void,
-                        16,
+                    ptr::write_unaligned(
+                        (*top_yuv).y.as_mut_ptr().cast::<u128>(),
+                        ptr::read_unaligned(y_dst.offset(15 * BPS as isize).cast::<u128>()),
                     );
-                    memcpy(
-                        (*top_yuv).u.as_mut_ptr() as *mut c_void,
-                        u_dst.offset(7 * BPS as isize) as *const c_void,
-                        8,
+                    ptr::write_unaligned(
+                        (*top_yuv).u.as_mut_ptr().cast::<u64>(),
+                        ptr::read_unaligned(u_dst.offset(7 * BPS as isize).cast::<u64>()),
                     );
-                    memcpy(
-                        (*top_yuv).v.as_mut_ptr() as *mut c_void,
-                        v_dst.offset(7 * BPS as isize) as *const c_void,
-                        8,
+                    ptr::write_unaligned(
+                        (*top_yuv).v.as_mut_ptr().cast::<u64>(),
+                        ptr::read_unaligned(v_dst.offset(7 * BPS as isize).cast::<u64>()),
                     );
                 }
             }
@@ -387,22 +518,19 @@ unsafe fn reconstruct_row(dec: *const VP8Decoder, ctx: &VP8ThreadContext) {
             let u_out = cache_u.offset((mb_x * 8 + uv_offset) as isize);
             let v_out = cache_v.offset((mb_x * 8 + uv_offset) as isize);
             for j in 0..16 {
-                memcpy(
-                    y_out.offset((j * cache_y_stride) as isize) as *mut c_void,
-                    y_dst.offset((j * BPS as c_int) as isize) as *const c_void,
-                    16,
+                ptr::write_unaligned(
+                    y_out.offset((j * cache_y_stride) as isize).cast::<u128>(),
+                    ptr::read_unaligned(y_dst.offset((j * BPS as c_int) as isize).cast::<u128>()),
                 );
             }
             for j in 0..8 {
-                memcpy(
-                    u_out.offset((j * cache_uv_stride) as isize) as *mut c_void,
-                    u_dst.offset((j * BPS as c_int) as isize) as *const c_void,
-                    8,
+                ptr::write_unaligned(
+                    u_out.offset((j * cache_uv_stride) as isize).cast::<u64>(),
+                    ptr::read_unaligned(u_dst.offset((j * BPS as c_int) as isize).cast::<u64>()),
                 );
-                memcpy(
-                    v_out.offset((j * cache_uv_stride) as isize) as *mut c_void,
-                    v_dst.offset((j * BPS as c_int) as isize) as *const c_void,
-                    8,
+                ptr::write_unaligned(
+                    v_out.offset((j * cache_uv_stride) as isize).cast::<u64>(),
+                    ptr::read_unaligned(v_dst.offset((j * BPS as c_int) as isize).cast::<u64>()),
                 );
             }
         }

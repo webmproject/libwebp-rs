@@ -18,7 +18,7 @@ const HASH_MUL: u32 = 0x1e35a7bd;
 
 #[inline(always)]
 pub fn vp8l_hash_pix(argb: u32, shift: c_int) -> c_int {
-    ((argb.wrapping_mul(HASH_MUL)) >> shift) as c_int
+    argb.wrapping_mul(HASH_MUL).wrapping_shr(shift as u32) as c_int
 }
 
 /// Main color cache struct.
@@ -79,7 +79,7 @@ pub unsafe fn vp8l_color_cache_copy(src: *const VP8LColorCache, dst: *mut VP8LCo
 #[inline(always)]
 pub fn vp8l_color_cache_lookup(cc: &VP8LColorCache, key: u32) -> u32 {
     debug_assert!((key >> cc.hash_bits) == 0u32);
-    unsafe { *cc.colors.offset(key as isize) }
+    unsafe { *cc.colors.add(key as usize) }
 }
 
 #[inline(always)]
@@ -92,9 +92,9 @@ pub fn vp8l_color_cache_set(cc: &VP8LColorCache, key: u32, argb: u32) {
 
 #[inline(always)]
 pub fn vp8l_color_cache_insert(cc: &VP8LColorCache, argb: u32) {
-    let key = vp8l_hash_pix(argb, cc.hash_shift);
+    let key = argb.wrapping_mul(HASH_MUL).wrapping_shr(cc.hash_shift as u32) as usize;
     unsafe {
-        *cc.colors.offset(key as isize) = argb;
+        *cc.colors.add(key) = argb;
     }
 }
 
@@ -106,9 +106,9 @@ pub fn vp8l_color_cache_get_index(cc: &VP8LColorCache, argb: u32) -> c_int {
 /// Return the key if cc contains argb, and -1 otherwise.
 #[inline(always)]
 pub fn vp8l_color_cache_contains(cc: &VP8LColorCache, argb: u32) -> c_int {
-    let key = vp8l_hash_pix(argb, cc.hash_shift);
-    if unsafe { *cc.colors.offset(key as isize) } == argb {
-        key
+    let key = argb.wrapping_mul(HASH_MUL).wrapping_shr(cc.hash_shift as u32);
+    if unsafe { *cc.colors.add(key as usize) } == argb {
+        key as c_int
     } else {
         -1
     }

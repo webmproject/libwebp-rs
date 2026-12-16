@@ -36,11 +36,49 @@ const USE_TRANSFORM_AC3: bool = false; // ALTERNATE_CODE
 // Transforms (Paragraph 14.4)
 
 #[cfg(target_feature = "sse2")]
-unsafe fn transform_sse2(
+#[inline(always)]
+pub(crate) unsafe fn transform_dc_inline_sse2(in_: *const i16, dst: *mut u8) {
+    unsafe {
+        let dc = _mm_set1_epi16((*in_ as c_int + 4) as i16 >> 3);
+        let zero = _mm_setzero_si128();
+        let d0 = _mm_cvtsi32_si128(WebPMemToInt32(dst.add(0 * BPS as usize)));
+        let d1 = _mm_cvtsi32_si128(WebPMemToInt32(dst.add(1 * BPS as usize)));
+        let d2 = _mm_cvtsi32_si128(WebPMemToInt32(dst.add(2 * BPS as usize)));
+        let d3 = _mm_cvtsi32_si128(WebPMemToInt32(dst.add(3 * BPS as usize)));
+        let d01 = _mm_unpacklo_epi8(_mm_unpacklo_epi32(d0, d1), zero);
+        let d23 = _mm_unpacklo_epi8(_mm_unpacklo_epi32(d2, d3), zero);
+        let p = _mm_packus_epi16(_mm_add_epi16(d01, dc), _mm_add_epi16(d23, dc));
+        WebPInt32ToMem(dst.add(0 * BPS as usize), _mm_cvtsi128_si32(p));
+        WebPInt32ToMem(dst.add(1 * BPS as usize), _mm_cvtsi128_si32(_mm_srli_si128(p, 4)));
+        WebPInt32ToMem(dst.add(2 * BPS as usize), _mm_cvtsi128_si32(_mm_srli_si128(p, 8)));
+        WebPInt32ToMem(dst.add(3 * BPS as usize), _mm_cvtsi128_si32(_mm_srli_si128(p, 12)));
+    }
+}
+
+#[cfg(target_feature = "sse2")]
+unsafe fn transform_dc_sse2(in_: *const i16, dst: *mut u8) {
+    unsafe { transform_dc_inline_sse2(in_, dst) };
+}
+
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
+pub(crate) unsafe fn transform_one_inline_sse2(in_: *const i16, dst: *mut u8) {
+    unsafe { transform_sse2_impl::<false>(in_, dst) };
+}
+
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
+pub(crate) unsafe fn transform_two_inline_sse2(in_: *const i16, dst: *mut u8) {
+    unsafe { transform_sse2_impl::<true>(in_, dst) };
+}
+
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
+unsafe fn transform_sse2_impl<const DO_TWO: bool>(
     in_: *const i16, /* WEBP_RESTRICT */
     dst: *mut u8,    /* WEBP_RESTRICT */
-    do_two: c_int,
 ) {
+    let do_two = i32::from(DO_TWO);
     unsafe {
         // This implementation makes use of 16-bit fixed point versions of two
         // multiply constants:
@@ -209,6 +247,31 @@ unsafe fn transform_sse2(
 }
 
 #[cfg(target_feature = "sse2")]
+unsafe fn transform_sse2(
+    in_: *const i16, /* WEBP_RESTRICT */
+    dst: *mut u8,    /* WEBP_RESTRICT */
+    do_two: c_int,
+) {
+    unsafe {
+        if do_two != 0 {
+            transform_sse2_impl::<true>(in_, dst);
+        } else {
+            transform_sse2_impl::<false>(in_, dst);
+        }
+    }
+}
+
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
+pub(crate) unsafe fn transform_ac3_inline_sse2(
+    in_: *const i16, /* WEBP_RESTRICT */
+    dst: *mut u8,    /* WEBP_RESTRICT */
+) {
+    unsafe { transform_ac3_sse2(in_, dst) };
+}
+
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
 unsafe fn transform_ac3_sse2(
     in_: *const i16, /* WEBP_RESTRICT */
     dst: *mut u8,    /* WEBP_RESTRICT */
@@ -1607,6 +1670,7 @@ unsafe fn dc8_uv_no_top_left_sse2(dst: *mut u8) {
 #[cfg(target_feature = "sse2")]
 pub(crate) fn VP8DspInitSSE2(dsp: &mut Vp8DecDsp) {
     dsp.transform = Some(transform_sse2);
+    dsp.transform_dc = Some(transform_dc_sse2);
     if USE_TRANSFORM_AC3 {
         dsp.transform_ac3 = Some(transform_ac3_sse2);
     }

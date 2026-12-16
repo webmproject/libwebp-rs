@@ -8,9 +8,9 @@
 //! Image transform methods for lossless encoder.
 
 use crate::dsp::{
-    div_round, vp8l_add_pixels, vp8l_near_lossless_bits, vp8l_sub_pixels, vp8l_sub_sample_size,
-    VP8LAddVectorEq, VP8LCollectColorBlueTransforms, VP8LCollectColorRedTransforms,
-    VP8LCombinedShannonEntropy, VP8LMultipliers, VP8LPredictors, VP8LPredictorsSub,
+    vp8l_add_pixels, vp8l_fast_s_log2, vp8l_near_lossless_bits, vp8l_sub_pixels,
+    vp8l_sub_sample_size, VP8LAddVectorEq, VP8LCollectColorBlueTransforms,
+    VP8LCollectColorRedTransforms, VP8LMultipliers, VP8LPredictors, VP8LPredictorsSub,
     VP8LShannonEntropy, VP8LTransformColor, LOG_2_PRECISION_BITS,
 };
 use crate::enc::{webp_encoding_set_error, webp_report_progress, MAX_TRANSFORM_BITS};
@@ -30,23 +30,279 @@ const NUM_PRED_MODES: usize = 14;
 //------------------------------------------------------------------------------
 // Methods to calculate Entropy (Shannon).
 
+const fn build_exp_vals(init_exp_val: u64) -> [u64; 15] {
+    let mut out = [0u64; 15];
+    let mut exp_val = init_exp_val << LOG_2_PRECISION_BITS;
+    let mut i = 0;
+    while i < 15 {
+        out[i] = exp_val;
+        exp_val = (6 * exp_val + 5) / 10;
+        i += 1;
+    }
+    out
+}
+
+const SPATIAL_EXP_VALS: [u64; 15] = build_exp_vals(94);
+const CROSS_COLOR_EXP_VALS: [u64; 15] = build_exp_vals(240);
+
+#[derive(Clone)]
+struct AccumulatedHisto {
+    counts: [u32; 256],
+    slog2: [u64; 256],
+    sum: u32,
+    slog2_sum: u64,
+}
+
+impl AccumulatedHisto {
+    fn zero() -> Self {
+        Self { counts: [0; 256], slog2: [0; 256], sum: 0, slog2_sum: 0 }
+    }
+
+    #[inline(always)]
+    fn shannon_entropy(&self) -> u64 {
+        vp8l_fast_s_log2(self.sum).wrapping_sub(self.slog2_sum)
+    }
+
+    #[inline(always)]
+    fn combined_base_term(&self, tile_pixels: u32) -> u64 {
+        vp8l_fast_s_log2(tile_pixels)
+            .wrapping_add(vp8l_fast_s_log2(tile_pixels.wrapping_add(self.sum)))
+            .wrapping_sub(self.slog2_sum)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn add_histo_avx2_bmi2(&mut self, histo: &[u32; 256]) {
+        use std::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
+            _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permutevar8x32_epi32, _mm256_set_epi32,
+            _mm256_setzero_si256,
+        };
+        let zero = _mm256_setzero_si256();
+        let perm = _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
+        let hp = histo.as_ptr();
+        let yp = self.counts.as_mut_ptr();
+        let sp = self.slog2.as_mut_ptr();
+        let mut sum = self.sum;
+        let mut slog2_sum = self.slog2_sum;
+        for i in (0..256).step_by(32) {
+            // SAFETY: `i + 32 <= 256` and `hp` points to `[u32; 256]`.
+            let (z0, z1, z2, z3) = unsafe {
+                let h0 = _mm256_loadu_si256(hp.add(i) as *const __m256i);
+                let h1 = _mm256_loadu_si256(hp.add(i + 8) as *const __m256i);
+                let h2 = _mm256_loadu_si256(hp.add(i + 16) as *const __m256i);
+                let h3 = _mm256_loadu_si256(hp.add(i + 24) as *const __m256i);
+                (
+                    _mm256_cmpeq_epi32(h0, zero),
+                    _mm256_cmpeq_epi32(h1, zero),
+                    _mm256_cmpeq_epi32(h2, zero),
+                    _mm256_cmpeq_epi32(h3, zero),
+                )
+            };
+            let p = _mm256_permutevar8x32_epi32(
+                _mm256_packs_epi16(_mm256_packs_epi32(z0, z1), _mm256_packs_epi32(z2, z3)),
+                perm,
+            );
+            let mut mask = !(_mm256_movemask_epi8(p) as u32);
+            while mask != 0 {
+                let idx = i + mask.trailing_zeros() as usize;
+                // SAFETY: `idx < 256` so all three 256-element arrays are in bounds.
+                unsafe {
+                    let v = *hp.add(idx);
+                    let new_count = (*yp.add(idx)).wrapping_add(v);
+                    *yp.add(idx) = new_count;
+                    sum = sum.wrapping_add(v);
+                    let old_s = *sp.add(idx);
+                    let new_s = vp8l_fast_s_log2(new_count);
+                    *sp.add(idx) = new_s;
+                    slog2_sum = slog2_sum.wrapping_sub(old_s).wrapping_add(new_s);
+                }
+                mask &= mask - 1;
+            }
+        }
+        self.sum = sum;
+        self.slog2_sum = slog2_sum;
+    }
+
+    #[inline(always)]
+    fn add_histo(&mut self, histo: &[u32; 256]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: Runtime CPU feature detection above confirmed AVX2+BMI1+BMI2+LZCNT.
+            unsafe {
+                self.add_histo_avx2_bmi2(histo);
+            }
+            return;
+        }
+        for ((hs, ys), sy) in histo
+            .chunks_exact(8)
+            .zip(self.counts.chunks_exact_mut(8))
+            .zip(self.slog2.chunks_exact_mut(8))
+        {
+            if (hs[0] | hs[1] | hs[2] | hs[3] | hs[4] | hs[5] | hs[6] | hs[7]) == 0 {
+                continue;
+            }
+            for j in 0..8 {
+                let v = hs[j];
+                if v != 0 {
+                    let new_count = ys[j].wrapping_add(v);
+                    ys[j] = new_count;
+                    self.sum = self.sum.wrapping_add(v);
+                    let old_s = sy[j];
+                    let new_s = vp8l_fast_s_log2(new_count);
+                    sy[j] = new_s;
+                    self.slog2_sum = self.slog2_sum.wrapping_sub(old_s).wrapping_add(new_s);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn combined_shannon_entropy_avx2_bmi2(&self, x: &[u32; 256], base_term: u64) -> u64 {
+        use std::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
+            _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permutevar8x32_epi32, _mm256_set_epi32,
+            _mm256_setzero_si256,
+        };
+        let zero = _mm256_setzero_si256();
+        let perm = _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
+        let xp = x.as_ptr();
+        let mut acc_x = 0u64;
+        if self.sum == 0 {
+            for i in (0..256).step_by(32) {
+                // SAFETY: `i + 32 <= 256` and `xp` points to `[u32; 256]`.
+                let (z0, z1, z2, z3) = unsafe {
+                    let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                    let x1 = _mm256_loadu_si256(xp.add(i + 8) as *const __m256i);
+                    let x2 = _mm256_loadu_si256(xp.add(i + 16) as *const __m256i);
+                    let x3 = _mm256_loadu_si256(xp.add(i + 24) as *const __m256i);
+                    (
+                        _mm256_cmpeq_epi32(x0, zero),
+                        _mm256_cmpeq_epi32(x1, zero),
+                        _mm256_cmpeq_epi32(x2, zero),
+                        _mm256_cmpeq_epi32(x3, zero),
+                    )
+                };
+                let p = _mm256_permutevar8x32_epi32(
+                    _mm256_packs_epi16(_mm256_packs_epi32(z0, z1), _mm256_packs_epi32(z2, z3)),
+                    perm,
+                );
+                let mut mask = !(_mm256_movemask_epi8(p) as u32);
+                while mask != 0 {
+                    let idx = i + mask.trailing_zeros() as usize;
+                    // SAFETY: `idx < 256` within `x`.
+                    let x_val = unsafe { *xp.add(idx) };
+                    acc_x = acc_x.wrapping_add(vp8l_fast_s_log2(x_val));
+                    mask &= mask - 1;
+                }
+            }
+            return base_term.wrapping_sub(acc_x.wrapping_add(acc_x));
+        }
+        let yp = self.counts.as_ptr();
+        let sp = self.slog2.as_ptr();
+        let mut acc_y_diff = 0u64;
+        for i in (0..256).step_by(32) {
+            // SAFETY: `i + 32 <= 256` and `xp` points to `[u32; 256]`.
+            let (z0, z1, z2, z3) = unsafe {
+                let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                let x1 = _mm256_loadu_si256(xp.add(i + 8) as *const __m256i);
+                let x2 = _mm256_loadu_si256(xp.add(i + 16) as *const __m256i);
+                let x3 = _mm256_loadu_si256(xp.add(i + 24) as *const __m256i);
+                (
+                    _mm256_cmpeq_epi32(x0, zero),
+                    _mm256_cmpeq_epi32(x1, zero),
+                    _mm256_cmpeq_epi32(x2, zero),
+                    _mm256_cmpeq_epi32(x3, zero),
+                )
+            };
+            let p = _mm256_permutevar8x32_epi32(
+                _mm256_packs_epi16(_mm256_packs_epi32(z0, z1), _mm256_packs_epi32(z2, z3)),
+                perm,
+            );
+            let mut mask = !(_mm256_movemask_epi8(p) as u32);
+            while mask != 0 {
+                let idx = i + mask.trailing_zeros() as usize;
+                // SAFETY: `idx < 256` so `xp`, `yp`, and `sp` are all in bounds.
+                unsafe {
+                    let x_val = *xp.add(idx);
+                    let xy = x_val.wrapping_add(*yp.add(idx));
+                    acc_x = acc_x.wrapping_add(vp8l_fast_s_log2(x_val));
+                    acc_y_diff = acc_y_diff.wrapping_add(vp8l_fast_s_log2(xy).wrapping_sub(*sp.add(idx)));
+                }
+                mask &= mask - 1;
+            }
+        }
+        base_term.wrapping_sub(acc_x.wrapping_add(acc_y_diff))
+    }
+
+    #[inline(always)]
+    fn combined_shannon_entropy(&self, x: &[u32; 256], base_term: u64) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: Runtime CPU feature detection above confirmed AVX2+BMI1+BMI2+LZCNT.
+            return unsafe { self.combined_shannon_entropy_avx2_bmi2(x, base_term) };
+        }
+        let mut acc_x = 0u64;
+        if self.sum == 0 {
+            for xs in x.chunks_exact(8) {
+                if (xs[0] | xs[1] | xs[2] | xs[3] | xs[4] | xs[5] | xs[6] | xs[7]) == 0 {
+                    continue;
+                }
+                for j in 0..8 {
+                    let x_val = xs[j];
+                    if x_val != 0 {
+                        acc_x = acc_x.wrapping_add(vp8l_fast_s_log2(x_val));
+                    }
+                }
+            }
+            return base_term.wrapping_sub(acc_x.wrapping_add(acc_x));
+        }
+        let mut acc_y_diff = 0u64;
+        for ((xs, ys), sy) in x
+            .chunks_exact(8)
+            .zip(self.counts.chunks_exact(8))
+            .zip(self.slog2.chunks_exact(8))
+        {
+            if (xs[0] | xs[1] | xs[2] | xs[3] | xs[4] | xs[5] | xs[6] | xs[7]) == 0 {
+                continue;
+            }
+            for j in 0..8 {
+                let x_val = xs[j];
+                if x_val != 0 {
+                    let xy = x_val.wrapping_add(ys[j]);
+                    acc_x = acc_x.wrapping_add(vp8l_fast_s_log2(x_val));
+                    acc_y_diff = acc_y_diff.wrapping_add(vp8l_fast_s_log2(xy).wrapping_sub(sy[j]));
+                }
+            }
+        }
+        base_term.wrapping_sub(acc_x.wrapping_add(acc_y_diff))
+    }
+}
+
 /// Compute a bias for prediction entropy using a global heuristic to favor
 /// values closer to 0. Hence the final negative sign.
-/// 'exp_val' has a scaling factor of 1/100.
-fn prediction_cost_bias(counts: &[u32; 256], weight_0: u64, mut exp_val: u64) -> i64 {
-    let significant_symbols = 256 >> 4;
-    let exp_decay_factor = 6; // has a scaling factor of 1/10
+#[inline(always)]
+fn prediction_cost_bias(counts: &[u32; 256], weight_0: u64, exp_vals: &[u64; 15]) -> i64 {
     let mut bits = (weight_0 * counts[0] as u64) << LOG_2_PRECISION_BITS;
-    exp_val <<= LOG_2_PRECISION_BITS;
-    for i in 1..significant_symbols {
-        bits += div_round(exp_val * (counts[i] as u64 + counts[256 - i] as u64), 100);
-        exp_val = div_round(exp_decay_factor * exp_val, 10);
+    for i in 1..16 {
+        let sum = counts[i] as u64 + counts[256 - i] as u64;
+        bits += (exp_vals[i - 1] * sum + 50) / 100;
     }
-    -(div_round(bits, 10) as i64)
+    -(((bits + 5) / 10) as i64)
 }
 
 fn prediction_cost_spatial_histogram(
-    accumulated: &[u32; HISTO_SIZE],
+    accumulated: &[AccumulatedHisto; 4],
+    base_terms: &[u64; 4],
     tile: &[u32; HISTO_SIZE],
     mode: c_int,
     left_mode: c_int,
@@ -56,27 +312,14 @@ fn prediction_cost_spatial_histogram(
     let mut retval: i64 = 0;
     for i in 0..4 {
         if ((diff_mask >> i) & 1) != 0 {
-            const EXP_VALUE: u64 = 94;
-            retval += prediction_cost_bias(
-                tile[i * 256..(i * 256 + 256)]
-                    .try_into()
-                    .expect("We should always have 256 elements"),
-                1,
-                EXP_VALUE,
-            );
-            unsafe {
-                // Compute the new cost if 'tile' is added to 'accumulate' but also add
-                // the cost of the current histogram to guide the spatial predictor
-                // selection. Basically, favor low entropy, locally and globally.
-                retval += VP8LCombinedShannonEntropy.expect("VP8LCombinedShannonEntropy not set")(
-                    tile[i * 256..(i * 256 + 256)]
-                        .try_into()
-                        .expect("We should always have 256 elements"),
-                    accumulated[i * 256..(i * 256 + 256)]
-                        .try_into()
-                        .expect("We should always have 256 elements"),
-                ) as i64;
-            }
+            let plane_tile: &[u32; 256] = tile[i * 256..(i * 256 + 256)]
+                .try_into()
+                .expect("We should always have 256 elements");
+            retval += prediction_cost_bias(plane_tile, 1, &SPATIAL_EXP_VALS);
+            // Compute the new cost if 'tile' is added to 'accumulate' but also add
+            // the cost of the current histogram to guide the spatial predictor
+            // selection. Basically, favor low entropy, locally and globally.
+            retval += accumulated[i].combined_shannon_entropy(plane_tile, base_terms[i]) as i64;
         }
     }
     // Favor keeping the areas locally similar.
@@ -92,13 +335,85 @@ fn prediction_cost_spatial_histogram(
 #[inline(always)]
 unsafe fn update_histo(histo_argb: *mut u32, residuals: *const u32, max_x: c_int, diff_mask: u32) {
     unsafe {
-        for plane in 0..4 {
-            if ((diff_mask >> plane) & 1) != 0 {
-                let histo = histo_argb.add(plane * 256);
-                let shift = (3 - plane) * 8;
-                for x in 0..max_x {
-                    let p = histo.add(((*residuals.add(x as usize) >> shift) & 0xff) as usize);
-                    *p = (*p).wrapping_add(1);
+        let len = max_x as usize;
+        if diff_mask == 0xe {
+            let hr = histo_argb.add(256);
+            let hg = histo_argb.add(512);
+            let hb = histo_argb.add(768);
+            let mut x = 0usize;
+            while x + 2 <= len {
+                let v0 = *residuals.add(x);
+                let v1 = *residuals.add(x + 1);
+                let pr0 = hr.add(((v0 >> 16) & 0xff) as usize);
+                *pr0 = (*pr0).wrapping_add(1);
+                let pg0 = hg.add(((v0 >> 8) & 0xff) as usize);
+                *pg0 = (*pg0).wrapping_add(1);
+                let pb0 = hb.add((v0 & 0xff) as usize);
+                *pb0 = (*pb0).wrapping_add(1);
+                let pr1 = hr.add(((v1 >> 16) & 0xff) as usize);
+                *pr1 = (*pr1).wrapping_add(1);
+                let pg1 = hg.add(((v1 >> 8) & 0xff) as usize);
+                *pg1 = (*pg1).wrapping_add(1);
+                let pb1 = hb.add((v1 & 0xff) as usize);
+                *pb1 = (*pb1).wrapping_add(1);
+                x += 2;
+            }
+            if x < len {
+                let v = *residuals.add(x);
+                let pr = hr.add(((v >> 16) & 0xff) as usize);
+                *pr = (*pr).wrapping_add(1);
+                let pg = hg.add(((v >> 8) & 0xff) as usize);
+                *pg = (*pg).wrapping_add(1);
+                let pb = hb.add((v & 0xff) as usize);
+                *pb = (*pb).wrapping_add(1);
+            }
+        } else if diff_mask == 0xf {
+            let ha = histo_argb;
+            let hr = histo_argb.add(256);
+            let hg = histo_argb.add(512);
+            let hb = histo_argb.add(768);
+            let mut x = 0usize;
+            while x + 2 <= len {
+                let v0 = *residuals.add(x);
+                let v1 = *residuals.add(x + 1);
+                let pa0 = ha.add((v0 >> 24) as usize);
+                *pa0 = (*pa0).wrapping_add(1);
+                let pr0 = hr.add(((v0 >> 16) & 0xff) as usize);
+                *pr0 = (*pr0).wrapping_add(1);
+                let pg0 = hg.add(((v0 >> 8) & 0xff) as usize);
+                *pg0 = (*pg0).wrapping_add(1);
+                let pb0 = hb.add((v0 & 0xff) as usize);
+                *pb0 = (*pb0).wrapping_add(1);
+                let pa1 = ha.add((v1 >> 24) as usize);
+                *pa1 = (*pa1).wrapping_add(1);
+                let pr1 = hr.add(((v1 >> 16) & 0xff) as usize);
+                *pr1 = (*pr1).wrapping_add(1);
+                let pg1 = hg.add(((v1 >> 8) & 0xff) as usize);
+                *pg1 = (*pg1).wrapping_add(1);
+                let pb1 = hb.add((v1 & 0xff) as usize);
+                *pb1 = (*pb1).wrapping_add(1);
+                x += 2;
+            }
+            if x < len {
+                let v = *residuals.add(x);
+                let pa = ha.add((v >> 24) as usize);
+                *pa = (*pa).wrapping_add(1);
+                let pr = hr.add(((v >> 16) & 0xff) as usize);
+                *pr = (*pr).wrapping_add(1);
+                let pg = hg.add(((v >> 8) & 0xff) as usize);
+                *pg = (*pg).wrapping_add(1);
+                let pb = hb.add((v & 0xff) as usize);
+                *pb = (*pb).wrapping_add(1);
+            }
+        } else {
+            for plane in 0..4 {
+                if ((diff_mask >> plane) & 1) != 0 {
+                    let histo = histo_argb.add(plane * 256);
+                    let shift = (3 - plane) * 8;
+                    for x in 0..len {
+                        let p = histo.add(((*residuals.add(x) >> shift) & 0xff) as usize);
+                        *p = (*p).wrapping_add(1);
+                    }
                 }
             }
         }
@@ -212,21 +527,23 @@ unsafe fn predict_batch(
             out = out.add(1);
             num_pixels -= 1;
         }
-        if y == 0 {
-            // Left one.
-            VP8LPredictorsSub[1].expect("VP8LPredictorsSub[1] not set")(
-                current.offset(x_start as isize),
-                ptr::null(),
-                num_pixels,
-                out,
-            );
-        } else {
-            VP8LPredictorsSub[mode as usize].expect("VP8LPredictorsSub[mode] not set")(
-                current.offset(x_start as isize),
-                upper.offset(x_start as isize),
-                num_pixels,
-                out,
-            );
+        if num_pixels > 0 {
+            if y == 0 {
+                // Left one.
+                VP8LPredictorsSub[1].expect("VP8LPredictorsSub[1] not set")(
+                    current.offset(x_start as isize),
+                    ptr::null(),
+                    num_pixels,
+                    out,
+                );
+            } else {
+                VP8LPredictorsSub[mode as usize].expect("VP8LPredictorsSub[mode] not set")(
+                    current.offset(x_start as isize),
+                    upper.offset(x_start as isize),
+                    num_pixels,
+                    out,
+                );
+            }
         }
     }
 }
@@ -421,7 +738,21 @@ unsafe fn get_residual(
     out: *mut u32,
 ) {
     unsafe {
-        if exact != 0 {
+        let use_batch = if exact != 0 {
+            true
+        } else if max_quantization == 1 {
+            let mut has_zero_alpha = false;
+            for x in x_start..x_end {
+                if (*current_row.offset(x as isize) & MASK_ALPHA) == 0 {
+                    has_zero_alpha = true;
+                    break;
+                }
+            }
+            !has_zero_alpha
+        } else {
+            false
+        };
+        if use_batch {
             predict_batch(
                 mode,
                 x_start,
@@ -516,12 +847,6 @@ unsafe fn get_histo_argb_const(
     }
 }
 
-/// Accessors to accumulated residual histogram.
-#[inline(always)]
-unsafe fn get_accumulated_histo(all_accumulated: *mut u32, subsampling_index: c_int) -> *mut u32 {
-    unsafe { all_accumulated.add(subsampling_index as usize * HISTO_SIZE) }
-}
-
 /// Find and store the best predictor for a tile at subsampling
 /// 'subsampling_index'.
 unsafe fn get_best_predictor_for_tile(
@@ -530,14 +855,14 @@ unsafe fn get_best_predictor_for_tile(
     tile_x: c_int,
     tile_y: c_int,
     tiles_per_row: c_int,
-    all_accumulated_argb: *mut u32,
+    tile_pixels: u32,
+    accumulated_argb: &mut [AccumulatedHisto; 4],
     all_modes: *mut *mut u32,
     all_pred_histos: *mut u32,
     min_mode: c_int,
     diff_mask: u32,
 ) {
     unsafe {
-        let accumulated_argb = get_accumulated_histo(all_accumulated_argb, subsampling_index);
         let modes = *all_modes.add(subsampling_index as usize);
         let pred_histos = all_pred_histos.add(subsampling_index as usize * NUM_PRED_MODES);
         // Prediction modes of the left and above neighbor tiles.
@@ -551,15 +876,20 @@ unsafe fn get_best_predictor_for_tile(
         } else {
             0xff
         };
+        let mut base_terms = [0u64; 4];
+        for plane in 0..4 {
+            if ((diff_mask >> plane) & 1) != 0 {
+                base_terms[plane] = accumulated_argb[plane].combined_base_term(tile_pixels);
+            }
+        }
         let mut best_diff = i64::MAX;
         let mut best_mode = min_mode as usize;
         let mut best_histo = get_histo_argb_const(all_argb, subsampling_index, best_mode as c_int);
         for mode in (min_mode as usize)..NUM_PRED_MODES {
             let histo_argb = get_histo_argb_const(all_argb, subsampling_index, mode as c_int);
             let cur_diff = prediction_cost_spatial_histogram(
-                std::slice::from_raw_parts(accumulated_argb, HISTO_SIZE)
-                    .try_into()
-                    .expect("Slize size is incorrect"),
+                accumulated_argb,
+                &base_terms,
                 std::slice::from_raw_parts(histo_argb, HISTO_SIZE)
                     .try_into()
                     .expect("Slize size is incorrect"),
@@ -576,13 +906,14 @@ unsafe fn get_best_predictor_for_tile(
             }
         }
         // Update the accumulated histogram.
+        let best_histo_slice = std::slice::from_raw_parts(best_histo, HISTO_SIZE);
         for plane in 0..4 {
             if ((diff_mask >> plane) & 1) != 0 {
-                VP8LAddVectorEq.expect("VP8LAddVectorEq not set")(
-                    best_histo.add(plane * 256),
-                    accumulated_argb.add(plane * 256),
-                    256,
-                );
+                let plane_histo: &[u32; 256] = best_histo_slice[plane * 256..(plane + 1) * 256]
+                    .try_into()
+                    .expect("Slice size is incorrect");
+                debug_assert_eq!(plane_histo.iter().copied().sum::<u32>(), tile_pixels);
+                accumulated_argb[plane].add_histo(plane_histo);
             }
         }
         *modes.offset((tile_y * tiles_per_row + tile_x) as isize) =
@@ -640,6 +971,44 @@ unsafe fn compute_residuals_for_tile(
         // Need pointers to be able to swap arrays.
         let mut residuals: MaybeUninit<[u32; 1 << MAX_TRANSFORM_BITS]> = MaybeUninit::uninit();
         debug_assert!(max_x <= (1 << MAX_TRANSFORM_BITS));
+        if exact != 0 {
+            let residuals_mut = residuals.as_mut_ptr() as *mut u32;
+            let residuals_ptr = residuals.as_ptr().cast::<u32>();
+            for mode in (min_mode as usize)..NUM_PRED_MODES {
+                let histo_argb =
+                    get_histo_argb(all_argb, /* subsampling_index= */ 0, mode as c_int);
+                for relative_y in 0..max_y as usize {
+                    let y = start_y.wrapping_add(relative_y as c_int);
+                    let cur_row = argb.add((y.wrapping_mul(width)) as usize);
+                    let up_row = if y > 0 {
+                        argb.add(((y.wrapping_sub(1)).wrapping_mul(width)) as usize)
+                    } else {
+                        ptr::null()
+                    };
+                    predict_batch(
+                        mode as c_int,
+                        start_x,
+                        y,
+                        max_x,
+                        cur_row,
+                        up_row,
+                        residuals_mut,
+                    );
+                    update_histo(histo_argb, residuals_ptr, max_x, diff_mask);
+                    if update_up_to_index > 0 {
+                        for subsampling_index in 1..=update_up_to_index {
+                            let super_histo = get_histo_argb(
+                                all_argb,
+                                subsampling_index as c_int,
+                                mode as c_int,
+                            );
+                            update_histo(super_histo, residuals_ptr, max_x, diff_mask);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for mode in (min_mode as usize)..NUM_PRED_MODES {
             let histo_argb =
                 get_histo_argb(all_argb, /* subsampling_index= */ 0, mode as c_int);
@@ -958,12 +1327,11 @@ unsafe fn get_best_predictors_and_sub_sampling(
         let tiles_per_row = vp8l_sub_sample_size(width as u32, min_bits as u32) as c_int;
         let tiles_per_col = vp8l_sub_sample_size(height as u32, min_bits as u32) as c_int;
         let max_subsampling_index = (max_bits - min_bits) as u32;
-        // Compute the needed memory size for residual histograms, accumulated
-        // residual histograms and predictor histograms.
+        // Compute the needed memory size for residual histograms and predictor histograms.
         let num_argb = (max_subsampling_index as usize + 1) * NUM_PRED_MODES * HISTO_SIZE;
-        let num_accumulated_rgb = (max_subsampling_index as usize + 1) * HISTO_SIZE;
         let num_predictors = (max_subsampling_index as usize + 1) * NUM_PRED_MODES;
-        let raw_data_size = num_argb + num_accumulated_rgb + num_predictors;
+        let raw_data_size = num_argb + num_predictors;
+        let num_accumulated_planes = (max_subsampling_index as usize + 1) * 4;
         let max_tile_size = 1 << max_subsampling_index; // in tile size
         let percent_start = *percent;
         // When using the residuals of a tile for its super-tiles, you can either:
@@ -990,9 +1358,14 @@ unsafe fn get_best_predictors_and_sub_sampling(
             webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
             return;
         };
+        let Some(mut all_accumulated) =
+            try_vec_filled(num_accumulated_planes, AccumulatedHisto::zero())
+        else {
+            webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
+            return;
+        };
         let all_argb = raw_data.as_mut_ptr();
-        let all_accumulated_argb = all_argb.add(num_argb);
-        let all_pred_histos = all_accumulated_argb.add(num_accumulated_rgb);
+        let all_pred_histos = all_argb.add(num_argb);
 
         while tile_y < tiles_per_col {
             compute_residuals_for_tile(
@@ -1015,19 +1388,28 @@ unsafe fn get_best_predictors_and_sub_sampling(
             // Update all the super-tiles that are complete.
             let mut subsampling_index = 0;
             loop {
+                let super_bits = min_bits + subsampling_index as c_int;
+                let super_tile_size = 1 << super_bits;
                 let super_tile_x = tile_x >> subsampling_index;
                 let super_tile_y = tile_y >> subsampling_index;
-                let super_tiles_per_row = vp8l_sub_sample_size(
-                    width as u32,
-                    (min_bits + subsampling_index as c_int) as u32,
-                ) as c_int;
+                let super_tiles_per_row =
+                    vp8l_sub_sample_size(width as u32, super_bits as u32) as c_int;
+                let tile_w = super_tile_size.min(width - super_tile_x * super_tile_size);
+                let tile_h = super_tile_size.min(height - super_tile_y * super_tile_size);
+                let tile_pixels = (tile_w * tile_h) as u32;
+                let acc_idx = subsampling_index as usize * 4;
+                let accumulated_argb: &mut [AccumulatedHisto; 4] =
+                    (&mut all_accumulated[acc_idx..acc_idx + 4])
+                        .try_into()
+                        .expect("Accumulated slice size is incorrect");
                 get_best_predictor_for_tile(
                     all_argb,
                     subsampling_index as c_int,
                     super_tile_x,
                     super_tile_y,
                     super_tiles_per_row,
-                    all_accumulated_argb,
+                    tile_pixels,
+                    accumulated_argb,
                     all_modes,
                     all_pred_histos,
                     min_mode,
@@ -1086,6 +1468,13 @@ unsafe fn get_best_predictors_and_sub_sampling(
                         * (subsampling_index as usize + 1)
                         * size_of::<u32>(),
                 );
+            } else if diff_mask == 0xe {
+                for s in 0..=subsampling_index {
+                    for mode in (min_mode as usize)..NUM_PRED_MODES {
+                        let histo = get_histo_argb(all_argb, s as c_int, mode as c_int);
+                        memset(histo.add(256).cast(), 0, 3 * 256 * size_of::<u32>());
+                    }
+                }
             } else {
                 for s in 0..=subsampling_index {
                     for mode in (min_mode as usize)..NUM_PRED_MODES {
@@ -1143,8 +1532,7 @@ unsafe fn get_best_predictors_and_sub_sampling(
         }
 
         // Figure out the best sampling.
-        let (_, tail) = raw_data.split_at(num_argb);
-        let (all_accumulated_slice, all_pred_slice) = tail.split_at(num_accumulated_rgb);
+        let (_, all_pred_slice) = raw_data.split_at(num_argb);
         // SAFETY: By `# Safety`, `VP8LEncDspInit()` has already initialized
         // `VP8LShannonEntropy` and no thread concurrently mutates or re-initializes DSP
         // pointers; copying the `Option<fn(...)>` by value avoids creating a reference to
@@ -1155,11 +1543,10 @@ unsafe fn get_best_predictors_and_sub_sampling(
             let pred_offset = subsampling_index as usize * NUM_PRED_MODES;
             let mut cost =
                 shannon_entropy(&all_pred_slice[pred_offset..pred_offset + NUM_PRED_MODES]) as i64;
-            let acc_offset = subsampling_index as usize * HISTO_SIZE;
-            let accumulated = &all_accumulated_slice[acc_offset..acc_offset + HISTO_SIZE];
+            let acc_offset = subsampling_index as usize * 4;
             for plane in 0..4 {
                 if ((diff_mask >> plane) & 1) != 0 {
-                    cost += shannon_entropy(&accumulated[plane * 256..(plane + 1) * 256]) as i64;
+                    cost += all_accumulated[acc_offset + plane].shannon_entropy() as i64;
                 }
             }
             if cost < best_cost {
@@ -1169,6 +1556,7 @@ unsafe fn get_best_predictors_and_sub_sampling(
             }
         }
 
+        drop(all_accumulated);
         drop(raw_data);
 
         vp8l_optimize_sampling(
@@ -1209,6 +1597,7 @@ pub unsafe fn vp8l_residual_image(
     unsafe {
         let percent_start = *percent;
         let max_quantization = 1 << vp8l_near_lossless_bits(near_lossless_quality);
+        let mut effective_exact = exact;
         if low_effort != 0 {
             let tiles_per_row = vp8l_sub_sample_size(width as u32, max_bits as u32) as c_int;
             let tiles_per_col = vp8l_sub_sample_size(height as u32, max_bits as u32) as c_int;
@@ -1225,6 +1614,13 @@ pub unsafe fn vp8l_residual_image(
             let mut num_pixels = [0u32; MAX_TRANSFORM_BITS + 1];
             let diff_mask =
                 get_plane_diff_mask(argb, width, height, max_quantization, exact, &mut min_mode);
+            if effective_exact == 0
+                && max_quantization == 1
+                && (diff_mask & 1) == 0
+                && (*argb & MASK_ALPHA) != 0
+            {
+                effective_exact = 1;
+            }
             for bits in min_bits..=max_bits {
                 let tiles_per_row = vp8l_sub_sample_size(width as u32, bits as u32) as c_int;
                 let tiles_per_col = vp8l_sub_sample_size(height as u32, bits as u32) as c_int;
@@ -1249,7 +1645,7 @@ pub unsafe fn vp8l_residual_image(
                 argb_scratch,
                 argb,
                 max_quantization,
-                exact,
+                effective_exact,
                 used_subtract_green,
                 min_mode,
                 diff_mask,
@@ -1283,7 +1679,7 @@ pub unsafe fn vp8l_residual_image(
             argb,
             low_effort,
             max_quantization,
-            exact,
+            effective_exact,
             used_subtract_green,
         );
         webp_report_progress(pic, percent_start + percent_range, percent)
@@ -1315,17 +1711,16 @@ fn multipliers_to_color_code(m: &VP8LMultipliers) -> u32 {
         | (m.green_to_red as u32)
 }
 
-fn prediction_cost_cross_color(accumulated: &[u32; 256], counts: &[u32; 256]) -> i64 {
+#[inline(always)]
+fn prediction_cost_cross_color(
+    accumulated: &AccumulatedHisto,
+    base_term: u64,
+    counts: &[u32; 256],
+) -> i64 {
     // Favor low entropy, locally and globally.
     // Favor small absolute values for PredictionCostSpatial
-    const EXP_VALUE: u64 = 240;
-    unsafe {
-        (VP8LCombinedShannonEntropy.expect("VP8LCombinedShannonEntropy not set")(
-            counts,
-            accumulated,
-        ) as i64)
-            + prediction_cost_bias(counts, 3, EXP_VALUE)
-    }
+    (accumulated.combined_shannon_entropy(counts, base_term) as i64)
+        + prediction_cost_bias(counts, 3, &CROSS_COLOR_EXP_VALS)
 }
 
 unsafe fn get_prediction_cost_cross_color_red(
@@ -1336,7 +1731,8 @@ unsafe fn get_prediction_cost_cross_color_red(
     prev_x: VP8LMultipliers,
     prev_y: VP8LMultipliers,
     green_to_red: c_int,
-    accumulated_red_histo: &[u32; 256],
+    accumulated_red_histo: &AccumulatedHisto,
+    base_term: u64,
 ) -> i64 {
     unsafe {
         let mut histo = [0u32; 256];
@@ -1350,7 +1746,7 @@ unsafe fn get_prediction_cost_cross_color_red(
             histo.as_mut_ptr(),
         );
 
-        let mut cur_diff = prediction_cost_cross_color(accumulated_red_histo, &histo);
+        let mut cur_diff = prediction_cost_cross_color(accumulated_red_histo, base_term, &histo);
         if green_to_red as u8 == prev_x.green_to_red {
             // favor keeping the areas locally similar
             cur_diff -= 3 << LOG_2_PRECISION_BITS;
@@ -1374,11 +1770,12 @@ unsafe fn get_best_green_to_red(
     prev_x: VP8LMultipliers,
     prev_y: VP8LMultipliers,
     quality: c_int,
-    accumulated_red_histo: &[u32; 256],
+    accumulated_red_histo: &AccumulatedHisto,
     best_tx: &mut VP8LMultipliers,
 ) {
     unsafe {
         let max_iters = 4 + ((7 * quality) >> 8); // in range [4..6]
+        let base_term = accumulated_red_histo.combined_base_term((tile_width * tile_height) as u32);
         let mut green_to_red_best = 0;
         let mut best_diff = get_prediction_cost_cross_color_red(
             argb,
@@ -1389,6 +1786,7 @@ unsafe fn get_best_green_to_red(
             prev_y,
             green_to_red_best,
             accumulated_red_histo,
+            base_term,
         );
         for iter in 0..max_iters {
             // ColorTransformDelta is a 3.5 bit fixed point, so 32 is equal to
@@ -1396,8 +1794,24 @@ unsafe fn get_best_green_to_red(
             // to explore the range of (-2, 2).
             let delta = (32 >> iter) as c_int;
             // Try a negative and a positive delta from the best known value.
-            for offset in (-delta..=delta).step_by(2 * delta as usize) {
-                let green_to_red_cur = offset + green_to_red_best;
+            let green_to_red_neg = green_to_red_best - delta;
+            let cur_diff = get_prediction_cost_cross_color_red(
+                argb,
+                stride,
+                tile_width,
+                tile_height,
+                prev_x,
+                prev_y,
+                green_to_red_neg,
+                accumulated_red_histo,
+                base_term,
+            );
+            if cur_diff < best_diff {
+                best_diff = cur_diff;
+                green_to_red_best = green_to_red_neg;
+                // A +delta probe from the new best would re-evaluate the previous best.
+            } else {
+                let green_to_red_pos = green_to_red_best + delta;
                 let cur_diff = get_prediction_cost_cross_color_red(
                     argb,
                     stride,
@@ -1405,12 +1819,13 @@ unsafe fn get_best_green_to_red(
                     tile_height,
                     prev_x,
                     prev_y,
-                    green_to_red_cur,
+                    green_to_red_pos,
                     accumulated_red_histo,
+                    base_term,
                 );
                 if cur_diff < best_diff {
                     best_diff = cur_diff;
-                    green_to_red_best = green_to_red_cur;
+                    green_to_red_best = green_to_red_pos;
                 }
             }
         }
@@ -1427,7 +1842,8 @@ unsafe fn get_prediction_cost_cross_color_blue(
     prev_y: VP8LMultipliers,
     green_to_blue: c_int,
     red_to_blue: c_int,
-    accumulated_blue_histo: &[u32; 256],
+    accumulated_blue_histo: &AccumulatedHisto,
+    base_term: u64,
 ) -> i64 {
     unsafe {
         let mut histo = [0u32; 256];
@@ -1442,7 +1858,7 @@ unsafe fn get_prediction_cost_cross_color_blue(
             histo.as_mut_ptr(),
         );
 
-        let mut cur_diff = prediction_cost_cross_color(accumulated_blue_histo, &histo);
+        let mut cur_diff = prediction_cost_cross_color(accumulated_blue_histo, base_term, &histo);
         if green_to_blue as u8 == prev_x.green_to_blue {
             // favor keeping the areas locally similar
             cur_diff -= 3 << LOG_2_PRECISION_BITS;
@@ -1477,7 +1893,7 @@ unsafe fn get_best_green_red_to_blue(
     prev_x: VP8LMultipliers,
     prev_y: VP8LMultipliers,
     quality: c_int,
-    accumulated_blue_histo: &[u32; 256],
+    accumulated_blue_histo: &AccumulatedHisto,
     best_tx: &mut VP8LMultipliers,
 ) {
     unsafe {
@@ -1496,12 +1912,32 @@ unsafe fn get_best_green_red_to_blue(
         } else {
             4
         };
+        let base_term =
+            accumulated_blue_histo.combined_base_term((tile_width * tile_height) as u32);
+        const SEEN_CAP: usize = 128; // power of 2, > 1 + 7 * 8 = 57
+        const SEEN_MASK: usize = SEEN_CAP - 1;
+        let mut seen = [(c_int::MIN, c_int::MIN); SEEN_CAP];
+        let mut mark_seen = |g: c_int, r: c_int| -> bool {
+            let mut idx = ((g.wrapping_mul(73) ^ r.wrapping_mul(31)) as usize) & SEEN_MASK;
+            loop {
+                let entry = seen[idx];
+                if entry == (g, r) {
+                    return false;
+                }
+                if entry.0 == c_int::MIN {
+                    seen[idx] = (g, r);
+                    return true;
+                }
+                idx = (idx + 1) & SEEN_MASK;
+            }
+        };
         let mut green_to_blue_best = 0;
         let mut red_to_blue_best = 0;
         // The delta that just found nothing, if any: repeating it would re-probe
         // the same eight points around the same centre for the same result.
         let mut skip_delta = -1;
         // Initial value at origin:
+        mark_seen(green_to_blue_best, red_to_blue_best);
         let mut best_diff = get_prediction_cost_cross_color_blue(
             argb,
             stride,
@@ -1512,6 +1948,7 @@ unsafe fn get_best_green_red_to_blue(
             green_to_blue_best,
             red_to_blue_best,
             accumulated_blue_histo,
+            base_term,
         );
         for iter in 0..iters {
             let delta = delta_lut[iter] as c_int;
@@ -1522,6 +1959,9 @@ unsafe fn get_best_green_red_to_blue(
             for axis in 0..K_GREEN_RED_TO_BLUE_NUM_AXIS {
                 let green_to_blue_cur = offset[axis][0] as c_int * delta + green_to_blue_best;
                 let red_to_blue_cur = offset[axis][1] as c_int * delta + red_to_blue_best;
+                if !mark_seen(green_to_blue_cur, red_to_blue_cur) {
+                    continue;
+                }
                 let cur_diff = get_prediction_cost_cross_color_blue(
                     argb,
                     stride,
@@ -1532,6 +1972,7 @@ unsafe fn get_best_green_red_to_blue(
                     green_to_blue_cur,
                     red_to_blue_cur,
                     accumulated_blue_histo,
+                    base_term,
                 );
                 if cur_diff < best_diff {
                     best_diff = cur_diff;
@@ -1559,9 +2000,10 @@ unsafe fn get_best_color_transform_for_tile(
     quality: c_int,
     xsize: c_int,
     ysize: c_int,
-    accumulated_red_histo: &[u32; 256],
-    accumulated_blue_histo: &[u32; 256],
+    accumulated_red_histo: &AccumulatedHisto,
+    accumulated_blue_histo: &AccumulatedHisto,
     argb: *const u32,
+    tile_buf: &mut Vec<u32>,
 ) -> VP8LMultipliers {
     unsafe {
         let max_tile_size = 1 << bits;
@@ -1575,11 +2017,29 @@ unsafe fn get_best_color_transform_for_tile(
         let mut best_tx = VP8LMultipliers { green_to_red: 0, green_to_blue: 0, red_to_blue: 0 };
         multipliers_clear(&mut best_tx);
 
+        // Pack the tile into a flat contiguous L1-resident buffer once so all ~30-70
+        // cross-color histogram probes run a single linear SIMD loop with no row stride.
+        let n_pix = (tile_width * tile_height) as usize;
+        let (eval_ptr, eval_stride, eval_w, eval_h) = if tile_height > 1 && n_pix <= 65536 {
+            tile_buf.clear();
+            tile_buf.reserve(n_pix);
+            let dst = tile_buf.as_mut_ptr();
+            let w = tile_width as usize;
+            let s = xsize as usize;
+            for y in 0..tile_height as usize {
+                ptr::copy_nonoverlapping(tile_argb.add(y * s), dst.add(y * w), w);
+            }
+            tile_buf.set_len(n_pix);
+            (tile_buf.as_ptr(), n_pix as c_int, n_pix as c_int, 1)
+        } else {
+            (tile_argb, xsize, tile_width, tile_height)
+        };
+
         get_best_green_to_red(
-            tile_argb,
-            xsize,
-            tile_width,
-            tile_height,
+            eval_ptr,
+            eval_stride,
+            eval_w,
+            eval_h,
             prev_x,
             prev_y,
             quality,
@@ -1587,10 +2047,10 @@ unsafe fn get_best_color_transform_for_tile(
             &mut best_tx,
         );
         get_best_green_red_to_blue(
-            tile_argb,
-            xsize,
-            tile_width,
-            tile_height,
+            eval_ptr,
+            eval_stride,
+            eval_w,
+            eval_h,
             prev_x,
             prev_y,
             quality,
@@ -1640,14 +2100,15 @@ pub unsafe fn vp8l_color_space_transform(
         let tile_xsize = vp8l_sub_sample_size(width as u32, bits as u32) as c_int;
         let tile_ysize = vp8l_sub_sample_size(height as u32, bits as u32) as c_int;
         let percent_start = *percent;
-        let mut accumulated_red_histo = [0u32; 256];
-        let mut accumulated_blue_histo = [0u32; 256];
+        let mut accumulated_red_histo = AccumulatedHisto::zero();
+        let mut accumulated_blue_histo = AccumulatedHisto::zero();
         let mut prev_x = MaybeUninit::<VP8LMultipliers>::zeroed();
         let mut prev_y = MaybeUninit::<VP8LMultipliers>::zeroed();
         multipliers_clear(&mut *prev_y.as_mut_ptr());
         multipliers_clear(&mut *prev_x.as_mut_ptr());
         let mut prev_x = prev_x.assume_init();
         let mut prev_y = prev_y.assume_init();
+        let mut tile_buf = Vec::<u32>::new();
         for tile_y in 0..tile_ysize {
             for tile_x in 0..tile_xsize {
                 let tile_x_offset = tile_x * max_tile_size;
@@ -1673,6 +2134,7 @@ pub unsafe fn vp8l_color_space_transform(
                     &accumulated_red_histo,
                     &accumulated_blue_histo,
                     argb,
+                    &mut tile_buf,
                 );
                 *image.offset(offset as isize) = multipliers_to_color_code(&prev_x);
                 copy_tile_with_color_transform(
@@ -1686,6 +2148,8 @@ pub unsafe fn vp8l_color_space_transform(
                 );
 
                 // Gather accumulated histogram data.
+                let mut tile_red = [0u32; 256];
+                let mut tile_blue = [0u32; 256];
                 for y in tile_y_offset..all_y_max {
                     let ix_start = y * width + tile_x_offset;
                     let ix_end = ix_start + all_x_max - tile_x_offset;
@@ -1706,10 +2170,12 @@ pub unsafe fn vp8l_color_space_transform(
                         {
                             continue; // repeated pixels are handled by backward references
                         }
-                        accumulated_red_histo[((pix >> 16) & 0xff) as usize] += 1;
-                        accumulated_blue_histo[((pix >> 0) & 0xff) as usize] += 1;
+                        tile_red[((pix >> 16) & 0xff) as usize] += 1;
+                        tile_blue[((pix >> 0) & 0xff) as usize] += 1;
                     }
                 }
+                accumulated_red_histo.add_histo(&tile_red);
+                accumulated_blue_histo.add_histo(&tile_blue);
             }
             if webp_report_progress(
                 pic,

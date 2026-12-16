@@ -6,26 +6,27 @@
 // -----------------------------------------------------------------------------
 //
 
-use crate::dsp::{vp8l_prefix_encode_bits, VP8LVectorMismatch};
+use crate::dsp::vp8l_prefix_encode_bits;
 use crate::enc::backward_references_cost_enc::vp8l_backward_references_trace_backwards;
 use crate::enc::{
     pix_or_copy_create_cache_idx, pix_or_copy_create_copy, pix_or_copy_create_literal,
-    pix_or_copy_is_copy, pix_or_copy_is_literal, pix_or_copy_length, vp8l_allocate_histogram,
-    vp8l_free_histogram, vp8l_hash_chain_find_copy, vp8l_hash_chain_find_length,
-    vp8l_hash_chain_find_offset, vp8l_histogram_create, vp8l_histogram_estimate_bits,
-    vp8l_histogram_init, vp8l_refs_cursor_next, vp8l_refs_cursor_ok, webp_encoding_set_error,
-    webp_report_progress, PixOrCopy, VP8LBackwardRefs, VP8LHashChain, VP8LHistogram, VP8LLZ77Type,
-    VP8LRefsCursor, HASH_BITS, HASH_SIZE, LZ77_WINDOW_SIZE, MAX_COLOR_CACHE_BITS, MAX_LENGTH,
-    MAX_LENGTH_BITS, MAX_REFS_BLOCK_PER_IMAGE,
+    pix_or_copy_is_copy, pix_or_copy_is_literal, vp8l_allocate_histogram, vp8l_free_histogram,
+    vp8l_hash_chain_find_copy, vp8l_hash_chain_find_length, vp8l_hash_chain_find_offset,
+    vp8l_histogram_create, vp8l_histogram_estimate_bits, vp8l_refs_cursor_next,
+    vp8l_refs_cursor_ok, webp_encoding_set_error, webp_report_progress, PixOrCopy,
+    VP8LBackwardRefs, VP8LHashChain, VP8LHistogram, VP8LLZ77Type, VP8LRefsCursor, HASH_BITS,
+    HASH_SIZE, LZ77_WINDOW_SIZE, MAX_COLOR_CACHE_BITS, MAX_LENGTH, MAX_LENGTH_BITS,
+    MAX_REFS_BLOCK_PER_IMAGE,
 };
 use crate::utils::{
-    try_vec_filled, vp8l_color_cache_clear, vp8l_color_cache_contains, vp8l_color_cache_get_index,
-    vp8l_color_cache_init, vp8l_color_cache_insert, vp8l_color_cache_lookup, vp8l_color_cache_set,
-    vp8l_hash_pix, webp_safe_free, webp_safe_malloc, VP8LColorCache,
+    try_vec_filled, vp8l_color_cache_clear, vp8l_color_cache_get_index, vp8l_color_cache_init,
+    vp8l_color_cache_insert, vp8l_color_cache_lookup, vp8l_color_cache_set, vp8l_hash_pix,
+    webp_safe_free, webp_safe_malloc, VP8LColorCache,
 };
 use crate::webp::encode::{WebPEncodingError, WebPPicture};
 use crate::webp::format_constants::{NUM_LENGTH_CODES, NUM_LITERAL_CODES};
-use libc::{c_int, c_void, memcpy, memset, size_t};
+use libc::{c_int, c_void, memcpy, size_t};
+use std::cell::RefCell;
 use std::{mem, ptr};
 
 /// minimum block size for backward references
@@ -46,7 +47,11 @@ static PLANE_TO_CODE_LUT: [u8; 128] = [
     111, 106, 97, 88, 84, 74, 72, 75, 85, 89, 98, 107, 112, 117,
 ];
 
+#[inline]
 pub fn vp8l_distance_to_plane_code(xsize: c_int, dist: c_int) -> c_int {
+    if dist > 7 * xsize + 8 {
+        return dist + 120;
+    }
     let yoffset = dist / xsize;
     let xoffset = dist - yoffset * xsize;
     if xoffset <= 8 && yoffset < 8 {
@@ -64,19 +69,104 @@ pub fn vp8l_distance_to_plane_code(xsize: c_int, dist: c_int) -> c_int {
 /// is best_len_match, and the index itself otherwise.
 /// If no two elements are the same, it returns max_limit.
 #[inline(always)]
-unsafe fn find_match_length(
+unsafe fn find_match_length<const CHECK_BEST: bool, const USE_AVX2: bool>(
     array1: *const u32,
     array2: *const u32,
     best_len_match: c_int,
     max_limit: c_int,
 ) -> c_int {
     unsafe {
-        // Before 'expensive' linear match, check if the two arrays match at the
-        // current best length index.
-        if *array1.offset(best_len_match as isize) != *array2.offset(best_len_match as isize) {
-            return 0;
+        if CHECK_BEST {
+            // Before 'expensive' linear match, check if the two arrays match at the
+            // current best length index.
+            if *array1.offset(best_len_match as isize) != *array2.offset(best_len_match as isize) {
+                return 0;
+            }
         }
-        VP8LVectorMismatch.expect("VP8LVectorMismatch not set")(array1, array2, max_limit)
+        let len = max_limit as usize;
+        let mut match_len = 0usize;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::{
+                vdupq_n_u32, veorq_u32, vget_lane_u64, vld1q_u32, vmaxvq_u32,
+                vreinterpret_u64_u16, vshrn_n_u32, vtstq_u32,
+            };
+            let all_ones = vdupq_n_u32(u32::MAX);
+            while match_len + 4 <= len {
+                let a = vld1q_u32(array1.add(match_len));
+                let b = vld1q_u32(array2.add(match_len));
+                let diff = veorq_u32(a, b);
+                if vmaxvq_u32(diff) != 0 {
+                    let nz = vtstq_u32(diff, all_ones);
+                    let mask64 = vget_lane_u64::<0>(vreinterpret_u64_u16(vshrn_n_u32::<16>(nz)));
+                    return (match_len + (mask64.trailing_zeros() >> 4) as usize) as c_int;
+                }
+                match_len += 4;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if USE_AVX2 {
+            // Check 4 pixels first (most matches are short), then widen to 8-pixel AVX2 chunks.
+            if match_len + 4 <= len {
+                let a = std::arch::x86_64::_mm_loadu_si128(array1.add(match_len).cast());
+                let b = std::arch::x86_64::_mm_loadu_si128(array2.add(match_len).cast());
+                let cmp = std::arch::x86_64::_mm_cmpeq_epi32(a, b);
+                let diff_mask = (std::arch::x86_64::_mm_movemask_epi8(cmp) ^ 0xffff) as u32;
+                if diff_mask != 0 {
+                    return (match_len + (diff_mask.trailing_zeros() >> 2) as usize) as c_int;
+                }
+                match_len += 4;
+            }
+            while match_len + 8 <= len {
+                let a = std::arch::x86_64::_mm256_loadu_si256(array1.add(match_len).cast());
+                let b = std::arch::x86_64::_mm256_loadu_si256(array2.add(match_len).cast());
+                let cmp = std::arch::x86_64::_mm256_cmpeq_epi32(a, b);
+                let diff_mask = !(std::arch::x86_64::_mm256_movemask_epi8(cmp) as u32);
+                if diff_mask != 0 {
+                    return (match_len + (diff_mask.trailing_zeros() >> 2) as usize) as c_int;
+                }
+                match_len += 8;
+            }
+            if match_len + 4 <= len {
+                let a = std::arch::x86_64::_mm_loadu_si128(array1.add(match_len).cast());
+                let b = std::arch::x86_64::_mm_loadu_si128(array2.add(match_len).cast());
+                let cmp = std::arch::x86_64::_mm_cmpeq_epi32(a, b);
+                let diff_mask = (std::arch::x86_64::_mm_movemask_epi8(cmp) ^ 0xffff) as u32;
+                if diff_mask != 0 {
+                    return (match_len + (diff_mask.trailing_zeros() >> 2) as usize) as c_int;
+                }
+                match_len += 4;
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if !USE_AVX2 {
+            while match_len + 4 <= len {
+                let a = std::arch::x86_64::_mm_loadu_si128(array1.add(match_len).cast());
+                let b = std::arch::x86_64::_mm_loadu_si128(array2.add(match_len).cast());
+                let cmp = std::arch::x86_64::_mm_cmpeq_epi32(a, b);
+                let diff_mask = (std::arch::x86_64::_mm_movemask_epi8(cmp) ^ 0xffff) as u32;
+                if diff_mask != 0 {
+                    return (match_len + (diff_mask.trailing_zeros() >> 2) as usize) as c_int;
+                }
+                match_len += 4;
+            }
+        }
+        #[cfg(all(not(all(target_arch = "x86_64", target_feature = "sse2")), target_endian = "little"))]
+        {
+            while match_len + 2 <= len {
+                let a = ptr::read_unaligned(array1.add(match_len) as *const u64);
+                let b = ptr::read_unaligned(array2.add(match_len) as *const u64);
+                let diff = a ^ b;
+                if diff != 0 {
+                    return (match_len + (diff.trailing_zeros() >> 5) as usize) as c_int;
+                }
+                match_len += 2;
+            }
+        }
+        while match_len < len && *array1.add(match_len) == *array2.add(match_len) {
+            match_len += 1;
+        }
+        match_len as c_int
     }
 }
 
@@ -179,6 +269,8 @@ pub unsafe fn vp8l_refs_cursor_next_block(c: *mut VP8LRefsCursor) {
 }
 
 /// Create a new block, either from the free list or allocated
+#[cold]
+#[inline(never)]
 #[must_use]
 unsafe fn backward_refs_new_block(refs: *mut VP8LBackwardRefs) -> *mut PixOrCopyBlock {
     unsafe {
@@ -230,6 +322,7 @@ unsafe fn backward_refs_clone(from: *const VP8LBackwardRefs, to: *mut VP8LBackwa
     }
 }
 
+#[inline(always)]
 pub unsafe fn vp8l_backward_refs_cursor_add(refs: *mut VP8LBackwardRefs, v: PixOrCopy) {
     unsafe {
         let mut b = (*refs).last_block;
@@ -240,8 +333,9 @@ pub unsafe fn vp8l_backward_refs_cursor_add(refs: *mut VP8LBackwardRefs, v: PixO
                 return;
             }
         }
-        *(*b).start.offset((*b).size as isize) = v;
-        (*b).size += 1;
+        let size = (*b).size;
+        *(*b).start.add(size as usize) = v;
+        (*b).size = size + 1;
     }
 }
 
@@ -279,15 +373,6 @@ pub unsafe fn vp8l_hash_chain_clear(p: *mut VP8LHashChain) {
 const HASH_MULTIPLIER_HI: u32 = 0xc6a4a793;
 const HASH_MULTIPLIER_LO: u32 = 0x5bd1e996;
 
-#[inline(always)]
-unsafe fn get_pix_pair_hash64(argb: *const u32) -> u32 {
-    unsafe {
-        let mut key = (*argb.offset(1)).wrapping_mul(HASH_MULTIPLIER_HI);
-        key = key.wrapping_add((*argb).wrapping_mul(HASH_MULTIPLIER_LO));
-        key >> (32 - HASH_BITS)
-    }
-}
-
 /// Returns the maximum number of hash chain lookups to do for a
 /// given compression quality. Return value in range [8, 86].
 fn get_max_iters_for_quality(quality: c_int) -> c_int {
@@ -313,6 +398,48 @@ fn max_find_copy_length(len: c_int) -> c_int {
     len.min(MAX_LENGTH as c_int)
 }
 
+struct HashChainScratch {
+    counts: Vec<u32>,
+    sorted_pos: Vec<i32>,
+}
+
+thread_local! {
+    static HASH_CHAIN_SCRATCH: RefCell<HashChainScratch> =
+        const { RefCell::new(HashChainScratch { counts: Vec::new(), sorted_pos: Vec::new() }) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+#[inline(never)]
+unsafe fn vp8l_hash_chain_fill_avx2_bmi2(
+    p: *mut VP8LHashChain,
+    quality: c_int,
+    argb: *const u32,
+    xsize: c_int,
+    ysize: c_int,
+    low_effort: c_int,
+    pic: *const WebPPicture,
+    percent_range: c_int,
+    percent: *mut c_int,
+    scratch: &mut HashChainScratch,
+) -> c_int {
+    // SAFETY: Caller upholds all `vp8l_hash_chain_fill` preconditions and verified AVX2+BMI1+BMI2+LZCNT.
+    unsafe {
+        vp8l_hash_chain_fill_impl::<true>(
+            p,
+            quality,
+            argb,
+            xsize,
+            ysize,
+            low_effort,
+            pic,
+            percent_range,
+            percent,
+            scratch,
+        )
+    }
+}
+
 /// Pre-compute the best matches for argb. pic and percent are for progress.
 #[must_use]
 pub unsafe fn vp8l_hash_chain_fill(
@@ -323,231 +450,419 @@ pub unsafe fn vp8l_hash_chain_fill(
     ysize: c_int,
     low_effort: c_int,
     pic: *const WebPPicture,
-    mut percent_range: c_int,
+    percent_range: c_int,
     percent: *mut c_int,
 ) -> c_int {
-    unsafe {
-        let size = xsize * ysize;
-        let iter_max = get_max_iters_for_quality(quality);
-        let window_size = get_window_size_for_hash_chain(quality, xsize);
-        let mut remaining_percent = percent_range;
-        let mut percent_start = *percent;
-        // Temporarily use the p->offset_length as a hash chain.
-        let chain = (*p).offset_length as *mut i32;
-        debug_assert!(size > 0);
-        debug_assert!((*p).size != 0);
-        debug_assert!(!(*p).offset_length.is_null());
-
-        if size <= 2 {
-            *(*p).offset_length.offset(0) = 0;
-            *(*p).offset_length.offset((size - 1) as isize) = 0;
-            return 1;
-        }
-
-        // Set the i32 array to -1.
-        let Some(mut hash_to_first_index) = try_vec_filled(HASH_SIZE, -1) else {
-            return webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
+    HASH_CHAIN_SCRATCH.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok();
+        let mut fallback = HashChainScratch { counts: Vec::new(), sorted_pos: Vec::new() };
+        let scratch = match guard.as_deref_mut() {
+            Some(s) => s,
+            None => &mut fallback,
         };
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+        {
+            // SAFETY: Runtime feature detection above confirmed AVX2+BMI1+BMI2+LZCNT support.
+            return unsafe {
+                vp8l_hash_chain_fill_avx2_bmi2(
+                    p,
+                    quality,
+                    argb,
+                    xsize,
+                    ysize,
+                    low_effort,
+                    pic,
+                    percent_range,
+                    percent,
+                    scratch,
+                )
+            };
+        }
+        unsafe {
+            vp8l_hash_chain_fill_impl::<false>(
+                p,
+                quality,
+                argb,
+                xsize,
+                ysize,
+                low_effort,
+                pic,
+                percent_range,
+                percent,
+                scratch,
+            )
+        }
+    })
+}
 
-        percent_range = remaining_percent / 2;
-        remaining_percent -= percent_range;
-        // Fill the chain linking pixels with the same hash.
-        let mut argb_comp = *argb.offset(0) == *argb.offset(1);
-        let mut pos = 0;
-        while pos < size - 2 {
-            let argb_comp_next =
-                *argb.offset((pos + 1) as isize) == *argb.offset((pos + 2) as isize);
-            if argb_comp && argb_comp_next {
-                // Consecutive pixels with the same color will share the same hash.
-                // We therefore use a different hash: the color and its repetition
-                // length.
-                let mut tmp = [0u32; 2];
-                let mut len = 1;
-                tmp[0] = *argb.offset(pos as isize);
-                // Figure out how far the pixels are the same.
-                // The last pixel has a different 64 bit hash, as its next pixel does
-                // not have the same color, so we just need to get to the last pixel equal
-                // to its follower.
-                while pos + len as c_int + 2 < size
-                    && *argb.offset((pos + len as c_int + 2) as isize) == *argb.offset(pos as isize)
-                {
-                    len += 1;
-                }
-                if len > MAX_LENGTH as u32 {
-                    // Skip the pixels that match for distance=1 and length>MAX_LENGTH
-                    // because they are linked to their predecessor and we automatically
-                    // check that in the main for loop below. Skipping means setting no
-                    // predecessor in the chain, hence -1.
-                    memset(
-                        chain.offset(pos as isize).cast(),
-                        0xff,
-                        ((len as size_t - MAX_LENGTH) * size_of::<i32>()) as size_t,
-                    );
-                    pos += (len - MAX_LENGTH as u32) as c_int;
-                    len = MAX_LENGTH as u32;
-                }
-                // Process the rest of the hash chain.
-                while len > 0 {
-                    tmp[1] = len;
-                    len -= 1;
-                    let hash_code = get_pix_pair_hash64(tmp.as_ptr());
-                    *chain.offset(pos as isize) = hash_to_first_index[hash_code as usize];
-                    hash_to_first_index[hash_code as usize] = pos;
-                    pos += 1;
-                }
-                argb_comp = false;
-            } else {
-                // Just move one pixel forward.
-                let hash_code = get_pix_pair_hash64(argb.offset(pos as isize));
-                *chain.offset(pos as isize) = hash_to_first_index[hash_code as usize];
-                hash_to_first_index[hash_code as usize] = pos;
-                pos += 1;
-                argb_comp = argb_comp_next;
+#[inline(always)]
+unsafe fn vp8l_hash_chain_fill_impl<const USE_AVX2: bool>(
+    p: *mut VP8LHashChain,
+    quality: c_int,
+    argb: *const u32,
+    xsize: c_int,
+    ysize: c_int,
+    low_effort: c_int,
+    pic: *const WebPPicture,
+    mut percent_range: c_int,
+    percent: *mut c_int,
+    scratch: &mut HashChainScratch,
+) -> c_int {
+    unsafe {
+            let size = xsize * ysize;
+            let iter_max = get_max_iters_for_quality(quality);
+            let window_size = get_window_size_for_hash_chain(quality, xsize);
+            let mut remaining_percent = percent_range;
+            let mut percent_start = *percent;
+            // Temporarily use p->offset_length to hold hash codes (Pass 1a) and then
+            // indices into the contiguous bucket-sorted position array (Pass 1c/2).
+            let chain = (*p).offset_length as *mut i32;
+            debug_assert!(size > 0);
+            debug_assert!((*p).size != 0);
+            debug_assert!(!(*p).offset_length.is_null());
+
+            if size <= 2 {
+                *(*p).offset_length.offset(0) = 0;
+                *(*p).offset_length.offset((size - 1) as isize) = 0;
+                return 1;
             }
 
-            if webp_report_progress(pic, percent_start + percent_range * pos / (size - 2), percent)
-                == 0
-            {
+            // Reuse per-thread bucket count buffer (extra slot at HASH_SIZE stays 0 for skipped pixels).
+            if scratch.counts.len() < HASH_SIZE + 1 {
+                if scratch.counts.try_reserve(HASH_SIZE + 1 - scratch.counts.len()).is_err() {
+                    return webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
+                }
+                scratch.counts.resize(HASH_SIZE + 1, 0);
+            } else {
+                scratch.counts[..HASH_SIZE + 1].fill(0);
+            }
+
+            let has_progress_hook =
+                !pic.is_null() && (*pic).progress_hook.is_some() && !percent.is_null();
+
+            percent_range = remaining_percent / 2;
+            remaining_percent -= percent_range;
+
+            // Pass 1a: Compute hash codes into `chain` and count occurrences per bucket.
+            let counts_ptr = scratch.counts.as_mut_ptr();
+            let mut pix_cur = *argb.offset(0);
+            let mut pix_next = *argb.offset(1);
+            let mut argb_comp = pix_cur == pix_next;
+            let mut pos = 0;
+            while pos < size - 2 {
+                let pix_next2 = *argb.add((pos + 2) as usize);
+                let argb_comp_next = pix_next == pix_next2;
+                if argb_comp && argb_comp_next {
+                    // Consecutive pixels with the same color will share the same hash.
+                    // We therefore use a different hash: the color and its repetition
+                    // length.
+                    let mut len: u32 = 1;
+                    let color = pix_cur;
+                    // Figure out how far the pixels are the same.
+                    // The last pixel has a different 64 bit hash, as its next pixel does
+                    // not have the same color, so we just need to get to the last pixel equal
+                    // to its follower.
+                    while pos + len as c_int + 2 < size
+                        && *argb.add((pos + len as c_int + 2) as usize) == color
+                    {
+                        len += 1;
+                    }
+                    if len > MAX_LENGTH as u32 {
+                        // Skip the pixels that match for distance=1 and length>MAX_LENGTH
+                        // because they are linked to their predecessor and we automatically
+                        // check that in the main loop below. Mark with HASH_SIZE so Pass 1c
+                        // maps them to 0 (no predecessor).
+                        let skip = (len - MAX_LENGTH as u32) as usize;
+                        for s in 0..skip {
+                            *chain.add(pos as usize + s) = HASH_SIZE as i32;
+                        }
+                        pos += skip as c_int;
+                        len = MAX_LENGTH as u32;
+                    }
+                    // Process the rest of the hash chain.
+                    let base_key = color.wrapping_mul(HASH_MULTIPLIER_LO);
+                    while len > 0 {
+                        let hash_code = (len
+                            .wrapping_mul(HASH_MULTIPLIER_HI)
+                            .wrapping_add(base_key))
+                            >> (32 - HASH_BITS);
+                        len -= 1;
+                        *chain.add(pos as usize) = hash_code as i32;
+                        *counts_ptr.add(hash_code as usize) += 1;
+                        pos += 1;
+                    }
+                    argb_comp = false;
+                    pix_cur = *argb.add(pos as usize);
+                    pix_next = *argb.add((pos + 1) as usize);
+                } else {
+                    // Just move one pixel forward.
+                    let hash_code = (pix_next
+                        .wrapping_mul(HASH_MULTIPLIER_HI)
+                        .wrapping_add(pix_cur.wrapping_mul(HASH_MULTIPLIER_LO)))
+                        >> (32 - HASH_BITS);
+                    *chain.add(pos as usize) = hash_code as i32;
+                    *counts_ptr.add(hash_code as usize) += 1;
+                    pos += 1;
+                    argb_comp = argb_comp_next;
+                    pix_cur = pix_next;
+                    pix_next = pix_next2;
+                }
+
+                if has_progress_hook
+                    && webp_report_progress(
+                        pic,
+                        percent_start + percent_range * pos / (size - 2),
+                        percent,
+                    ) == 0
+                {
+                    return 0;
+                }
+            }
+            // Process the penultimate pixel.
+            let last_hash = (pix_next
+                .wrapping_mul(HASH_MULTIPLIER_HI)
+                .wrapping_add(pix_cur.wrapping_mul(HASH_MULTIPLIER_LO)))
+                >> (32 - HASH_BITS);
+            *chain.add(pos as usize) = last_hash as i32;
+            *counts_ptr.add(last_hash as usize) += 1;
+
+            // Pass 1b: Prefix sum over buckets with >= 2 entries (filtering out singletons).
+            // Indices 0..4 hold -1 sentinels so 4-wide backward reads never underflow.
+            // High bit 0x8000_0000 marks the first element of each bucket so Pass 1c writes
+            // its leading -1 sentinel and sets chain[p] = 0 (no predecessor).
+            let mut offset: u32 = 4;
+            for c in &mut scratch.counts[..HASH_SIZE] {
+                let cnt = *c;
+                if cnt >= 2 {
+                    *c = (offset + 1) | 0x8000_0000;
+                    offset += cnt + 1;
+                } else if cnt != 0 {
+                    *c = 0;
+                }
+            }
+
+            let total_len = offset as usize;
+            if scratch.sorted_pos.len() < total_len {
+                if scratch.sorted_pos.try_reserve(total_len - scratch.sorted_pos.len()).is_err() {
+                    return webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
+                }
+                scratch.sorted_pos.resize(total_len, -1);
+            }
+            let sorted_ptr = scratch.sorted_pos.as_mut_ptr();
+            *sorted_ptr.add(0) = -1;
+            *sorted_ptr.add(1) = -1;
+            *sorted_ptr.add(2) = -1;
+            *sorted_ptr.add(3) = -1;
+
+            // Pass 1c: Scatter positions into contiguous per-bucket slices and store each
+            // position's sorted index in `chain`.
+            let counts_ptr = scratch.counts.as_mut_ptr();
+            let last_pos = (size - 1) as usize;
+            for p_idx in 0..last_pos {
+                let h = *chain.add(p_idx) as usize;
+                let slot = counts_ptr.add(h);
+                let idx = *slot;
+                if idx != 0 {
+                    let pos_idx = (idx & 0x7fff_ffff) as usize;
+                    if (idx as i32) < 0 {
+                        *sorted_ptr.add(pos_idx - 1) = -1;
+                        *chain.add(p_idx) = 0;
+                    } else {
+                        *chain.add(p_idx) = pos_idx as i32;
+                    }
+                    *sorted_ptr.add(pos_idx) = p_idx as i32;
+                    *slot = (pos_idx + 1) as u32;
+                } else {
+                    *chain.add(p_idx) = 0;
+                }
+            }
+
+            percent_start += percent_range;
+            if webp_report_progress(pic, percent_start, percent) == 0 {
                 return 0;
             }
-        }
-        // Process the penultimate pixel.
-        *chain.offset(pos as isize) =
-            hash_to_first_index[get_pix_pair_hash64(argb.offset(pos as isize)) as usize];
+            percent_range = remaining_percent;
 
-        drop(hash_to_first_index);
+            // Find the best match interval at each pixel, defined by an offset to the
+            // pixel and a length. The right-most pixel cannot match anything to the right
+            // (hence a best length of 0) and the left-most pixel nothing to the left
+            // (hence an offset of 0).
+            debug_assert!(size > 2);
+            *(*p).offset_length.offset(0) = 0;
+            *(*p).offset_length.offset((size - 1) as isize) = 0;
+            let mut base_position = size - 2;
+            while base_position > 0 {
+                let max_len = max_find_copy_length(size - 1 - base_position);
+                let argb_start = argb.add(base_position as usize);
+                let mut iter = iter_max;
+                let mut best_length = 0;
+                let mut best_distance = 0;
+                let min_pos =
+                    if base_position > window_size { base_position - window_size } else { 0 };
+                let length_max = max_len.min(256);
 
-        percent_start += percent_range;
-        if webp_report_progress(pic, percent_start, percent) == 0 {
-            return 0;
-        }
-        percent_range = remaining_percent;
-
-        // Find the best match interval at each pixel, defined by an offset to the
-        // pixel and a length. The right-most pixel cannot match anything to the right
-        // (hence a best length of 0) and the left-most pixel nothing to the left
-        // (hence an offset of 0).
-        debug_assert!(size > 2);
-        *(*p).offset_length.offset(0) = 0;
-        *(*p).offset_length.offset((size - 1) as isize) = 0;
-        let mut base_position = size - 2;
-        while base_position > 0 {
-            let max_len = max_find_copy_length(size - 1 - base_position);
-            let argb_start = argb.offset(base_position as isize);
-            let mut iter = iter_max;
-            let mut best_length = 0;
-            let mut best_distance = 0;
-            let min_pos = if base_position > window_size { base_position - window_size } else { 0 };
-            let length_max = max_len.min(256);
-
-            pos = *chain.offset(base_position as isize);
-            if low_effort == 0 {
-                // Heuristic: use the comparison with the above line as an initialization.
-                if base_position >= xsize {
-                    let curr_length = find_match_length(
-                        argb_start.offset(-(xsize as isize)),
+                let mut k = *chain.add(base_position as usize) as usize;
+                if low_effort == 0 {
+                    // Heuristic: use the comparison with the above line as an initialization.
+                    if base_position >= xsize {
+                        let curr_length = find_match_length::<true, USE_AVX2>(
+                            argb_start.offset(-(xsize as isize)),
+                            argb_start,
+                            best_length,
+                            max_len,
+                        );
+                        if curr_length > best_length {
+                            best_length = curr_length;
+                            best_distance = xsize;
+                        }
+                        iter -= 1;
+                    }
+                    // Heuristic: compare to the previous pixel.
+                    let curr_length = find_match_length::<true, USE_AVX2>(
+                        argb_start.offset(-1),
                         argb_start,
                         best_length,
                         max_len,
                     );
                     if curr_length > best_length {
                         best_length = curr_length;
-                        best_distance = xsize;
+                        best_distance = 1;
                     }
                     iter -= 1;
+                    // Skip the hash chain loop if we already have the maximum.
+                    if best_length == MAX_LENGTH as c_int {
+                        k = 0;
+                    }
                 }
-                // Heuristic: compare to the previous pixel.
-                let curr_length =
-                    find_match_length(argb_start.offset(-1), argb_start, best_length, max_len);
-                if curr_length > best_length {
-                    best_length = curr_length;
-                    best_distance = 1;
-                }
-                iter -= 1;
-                // Skip the for loop if we already have the maximum.
-                if best_length == MAX_LENGTH as c_int {
-                    pos = min_pos - 1;
-                }
-            }
-            let mut best_argb = *argb_start.offset(best_length as isize);
 
-            iter -= 1;
-            while pos >= min_pos && iter != 0 {
-                debug_assert!(base_position > pos);
-
-                if *argb.offset((pos + best_length) as isize) != best_argb {
-                    pos = *chain.offset(pos as isize);
+                if k != 0 {
+                    let mut best_argb = *argb_start.add(best_length as usize);
+                    let mut argb_best = argb.add(best_length as usize);
                     iter -= 1;
-                    continue;
+                    while iter >= 4 {
+                        let p0 = *sorted_ptr.add(k - 1);
+                        let p1 = *sorted_ptr.add(k - 2);
+                        let p2 = *sorted_ptr.add(k - 3);
+                        let p3 = *sorted_ptr.add(k - 4);
+                        if ((p0 - min_pos) | (p1 - min_pos) | (p2 - min_pos) | (p3 - min_pos)) < 0 {
+                            break;
+                        }
+                        let hit = ((*argb_best.add(p0 as usize) == best_argb) as u32)
+                            | (((*argb_best.add(p1 as usize) == best_argb) as u32) << 1)
+                            | (((*argb_best.add(p2 as usize) == best_argb) as u32) << 2)
+                            | (((*argb_best.add(p3 as usize) == best_argb) as u32) << 3);
+                        if hit == 0 {
+                            k -= 4;
+                            iter -= 4;
+                            continue;
+                        }
+                        let skip = hit.trailing_zeros() as usize;
+                        let cand = *sorted_ptr.add(k - 1 - skip);
+                        k -= skip + 1;
+                        iter -= (skip + 1) as c_int;
+                        debug_assert!(base_position > cand);
+                        let curr_length = find_match_length::<false, USE_AVX2>(
+                            argb.add(cand as usize),
+                            argb_start,
+                            0,
+                            max_len,
+                        );
+                        if best_length < curr_length {
+                            best_length = curr_length;
+                            best_distance = base_position - cand;
+                            best_argb = *argb_start.add(best_length as usize);
+                            argb_best = argb.add(best_length as usize);
+                            // Stop if we have reached a good enough length.
+                            if best_length >= length_max {
+                                iter = 0;
+                                break;
+                            }
+                        }
+                    }
+                    while iter > 0 {
+                        let cand = *sorted_ptr.add(k - 1);
+                        if cand < min_pos {
+                            break;
+                        }
+                        k -= 1;
+                        iter -= 1;
+                        debug_assert!(base_position > cand);
+                        if *argb_best.add(cand as usize) == best_argb {
+                            let curr_length = find_match_length::<false, USE_AVX2>(
+                                argb.add(cand as usize),
+                                argb_start,
+                                0,
+                                max_len,
+                            );
+                            if best_length < curr_length {
+                                best_length = curr_length;
+                                best_distance = base_position - cand;
+                                best_argb = *argb_start.add(best_length as usize);
+                                argb_best = argb.add(best_length as usize);
+                                // Stop if we have reached a good enough length.
+                                if best_length >= length_max {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
-
-                let curr_length = VP8LVectorMismatch.expect("VP8LVectorMismatch not set")(
-                    argb.offset(pos as isize),
-                    argb_start,
-                    max_len,
-                );
-                if best_length < curr_length {
-                    best_length = curr_length;
-                    best_distance = base_position - pos;
-                    best_argb = *argb_start.offset(best_length as isize);
-                    // Stop if we have reached a good enough length.
-                    if best_length >= length_max {
+                // We have the best match but in case the two intervals continue matching
+                // to the left, we have the best matches for the left-extended pixels.
+                let mut max_base_position = base_position;
+                loop {
+                    debug_assert!(best_length <= MAX_LENGTH as c_int);
+                    debug_assert!(best_distance <= LZ77_WINDOW_SIZE);
+                    *(*p).offset_length.add(base_position as usize) =
+                        ((best_distance as u32) << MAX_LENGTH_BITS) | (best_length as u32);
+                    base_position -= 1;
+                    // Stop if we don't have a match or if we are out of bounds.
+                    if best_distance == 0 || base_position == 0 {
                         break;
                     }
+                    // Stop if we cannot extend the matching intervals to the left.
+                    if base_position < best_distance
+                        || *argb.add((base_position - best_distance) as usize)
+                            != *argb.add(base_position as usize)
+                    {
+                        break;
+                    }
+                    // Stop if we are matching at its limit because there could be a closer
+                    // matching interval with the same maximum length. Then again, if the
+                    // matching interval is as close as possible (best_distance == 1), we will
+                    // never find anything better so let's continue.
+                    if best_length == MAX_LENGTH as c_int
+                        && best_distance != 1
+                        && base_position + (MAX_LENGTH as c_int) < max_base_position
+                    {
+                        break;
+                    }
+                    if best_length < MAX_LENGTH as c_int {
+                        best_length += 1;
+                        max_base_position = base_position;
+                    }
                 }
-                pos = *chain.offset(pos as isize);
-                iter -= 1;
-            }
-            // We have the best match but in case the two intervals continue matching
-            // to the left, we have the best matches for the left-extended pixels.
-            let mut max_base_position = base_position;
-            loop {
-                debug_assert!(best_length <= MAX_LENGTH as c_int);
-                debug_assert!(best_distance <= LZ77_WINDOW_SIZE);
-                *(*p).offset_length.offset(base_position as isize) =
-                    ((best_distance as u32) << MAX_LENGTH_BITS) | (best_length as u32);
-                base_position -= 1;
-                // Stop if we don't have a match or if we are out of bounds.
-                if best_distance == 0 || base_position == 0 {
-                    break;
-                }
-                // Stop if we cannot extend the matching intervals to the left.
-                if base_position < best_distance
-                    || *argb.offset((base_position - best_distance) as isize)
-                        != *argb.offset(base_position as isize)
+
+                if has_progress_hook
+                    && webp_report_progress(
+                        pic,
+                        percent_start + percent_range * (size - 2 - base_position) / (size - 2),
+                        percent,
+                    ) == 0
                 {
-                    break;
-                }
-                // Stop if we are matching at its limit because there could be a closer
-                // matching interval with the same maximum length. Then again, if the
-                // matching interval is as close as possible (best_distance == 1), we will
-                // never find anything better so let's continue.
-                if best_length == MAX_LENGTH as c_int
-                    && best_distance != 1
-                    && base_position + (MAX_LENGTH as c_int) < max_base_position
-                {
-                    break;
-                }
-                if best_length < MAX_LENGTH as c_int {
-                    best_length += 1;
-                    max_base_position = base_position;
+                    return 0;
                 }
             }
 
-            if webp_report_progress(
-                pic,
-                percent_start + percent_range * (size - 2 - base_position) / (size - 2),
-                percent,
-            ) == 0
-            {
-                return 0;
-            }
+            webp_report_progress(pic, percent_start + percent_range, percent)
         }
-
-        webp_report_progress(pic, percent_start + percent_range, percent)
-    }
 }
 
+#[inline(always)]
 unsafe fn add_single_literal(
     pixel: u32,
     use_color_cache: bool,
@@ -592,7 +907,7 @@ unsafe fn backward_references_rle(
         let mut i = 1;
         while i < pix_count {
             let max_len = max_find_copy_length(pix_count - i);
-            let rle_len = find_match_length(
+            let rle_len = find_match_length::<true, false>(
                 argb.offset(i as isize),
                 argb.offset((i - 1) as isize),
                 0,
@@ -601,7 +916,7 @@ unsafe fn backward_references_rle(
             let prev_row_len = if i < xsize {
                 0
             } else {
-                find_match_length(
+                find_match_length::<true, false>(
                     argb.offset(i as isize),
                     argb.offset((i - xsize) as isize),
                     0,
@@ -929,14 +1244,6 @@ unsafe fn calculate_best_cache_size(
 ) -> bool {
     unsafe {
         let cache_bits_max = if quality <= 25 { 0 } else { *best_cache_bits };
-        let mut entropy_min = u64::MAX;
-        let mut cc_init = [0; (MAX_COLOR_CACHE_BITS + 1) as usize];
-        let mut hashers: [VP8LColorCache; (MAX_COLOR_CACHE_BITS + 1) as usize] = std::mem::zeroed();
-        let mut c = vp8l_refs_cursor_init(refs);
-        let mut histos: [*mut VP8LHistogram; (MAX_COLOR_CACHE_BITS + 1) as usize] =
-            [ptr::null_mut(); (MAX_COLOR_CACHE_BITS + 1) as usize];
-        let mut ok = false;
-
         debug_assert!(cache_bits_max >= 0 && cache_bits_max <= MAX_COLOR_CACHE_BITS);
 
         if cache_bits_max == 0 {
@@ -945,162 +1252,199 @@ unsafe fn calculate_best_cache_size(
             return true;
         }
 
-        // Allocate data.
-        for i in 0..=cache_bits_max {
-            histos[i as usize] = vp8l_allocate_histogram(i);
-            if histos[i as usize].is_null() {
-                return goto_error(cache_bits_max, &cc_init, &mut hashers, &mut histos, ok);
-            }
-            vp8l_histogram_init(histos[i as usize], i, /* init_arrays= */ 1);
-            if i == 0 {
-                continue;
-            }
-            cc_init[i as usize] = vp8l_color_cache_init(&mut hashers[i as usize], i);
-            if cc_init[i as usize] == 0 {
-                return goto_error(cache_bits_max, &cc_init, &mut hashers, &mut histos, ok);
-            }
-        }
+        let cache_bits_max_usize = (cache_bits_max as usize).min(MAX_COLOR_CACHE_BITS as usize);
+        let base = 1usize << cache_bits_max_usize;
+        let hash_shift = 32 - cache_bits_max_usize as c_int;
+        let cache_offset = NUM_LITERAL_CODES as usize + NUM_LENGTH_CODES as usize;
 
-        /// Find the cache_bits giving the lowest entropy. The search is done in a
-        /// brute-force way as the function (entropy w.r.t cache_bits) can be
-        /// anything in practice.
-        while vp8l_refs_cursor_ok(&c) {
-            let v = c.cur_pos;
-            if pix_or_copy_is_literal(v) {
-                let pix = *argb;
-                argb = argb.offset(1);
-                let a = (pix >> 24) & 0xff;
-                let r = (pix >> 16) & 0xff;
-                let g = (pix >> 8) & 0xff;
-                let b = (pix >> 0) & 0xff;
-                // The keys of the caches can be derived from the longest one.
-                let mut key = vp8l_hash_pix(pix, 32 - cache_bits_max);
-                // Do not use the color cache for cache_bits = 0.
-                *(*histos[0]).blue.as_mut_ptr().offset(b as isize) += 1;
-                *(*histos[0]).literal.offset(g as isize) += 1;
-                *(*histos[0]).red.as_mut_ptr().offset(r as isize) += 1;
-                *(*histos[0]).alpha.as_mut_ptr().offset(a as isize) += 1;
-                for i in (1..=cache_bits_max).rev() {
-                    if vp8l_color_cache_lookup(&mut hashers[i as usize], key as u32) == pix {
-                        *(*histos[i as usize]).literal.offset(
-                            (NUM_LITERAL_CODES as i32 + NUM_LENGTH_CODES + key as i32) as isize,
-                        ) += 1;
-                    } else {
-                        vp8l_color_cache_set(&mut hashers[i as usize], key as u32, pix);
+        // Binary-heap layout for all color caches 1..=cache_bits_max:
+        // level m occupies indices [(1 << m)..(2 << m)], so shifting `idx >>= 1`
+        // moves directly from level m to level m - 1. Indices 0 and 1 are unused
+        // sentinels so unrolled writes for `idx >> k` stay safely in bounds.
+        let mut colors = [0u32; 1 << (MAX_COLOR_CACHE_BITS + 1)];
+        let mut cache_counts = [0u32; 1 << (MAX_COLOR_CACHE_BITS + 1)];
+        // Per-level literal channel histograms: [G: 256, R: 256, B: 256, A: 256].
+        let mut lit_histos = [0u32; (MAX_COLOR_CACHE_BITS as usize + 1) * 1024];
+        let mut len_counts = [0u32; NUM_LENGTH_CODES as usize];
 
-                        *(*histos[i as usize]).blue.as_mut_ptr().offset(b as isize) += 1;
-                        *(*histos[i as usize]).literal.offset(g as isize) += 1;
-                        *(*histos[i as usize]).red.as_mut_ptr().offset(r as isize) += 1;
-                        *(*histos[i as usize]).alpha.as_mut_ptr().offset(a as isize) += 1;
-                    }
-                    key >>= 1;
-                }
-            } else {
-                // We should compute the contribution of the (distance,length)
-                // histograms but those are the same independently from the cache size.
-                // As those constant contributions are in the end added to the other
-                // histogram contributions, we can ignore them, except for the length
-                // prefix that is part of the 'literal' histogram.
-                let mut len = pix_or_copy_length(v);
-                let mut argb_prev = *argb ^ 0xffffffff;
-                let code = vp8l_prefix_encode_bits(len as c_int).code;
-                for i in 0..=cache_bits_max {
-                    *(*histos[i as usize])
-                        .literal
-                        .offset((NUM_LITERAL_CODES as i32 + code) as isize) += 1;
-                }
-                // Update the color caches.
-                loop {
-                    if *argb != argb_prev {
-                        // Efficiency: insert only if the color changes.
-                        let mut key = vp8l_hash_pix(*argb, 32 - cache_bits_max);
-                        for i in (1..=cache_bits_max).rev() {
-                            *hashers[i as usize].colors.offset(key as isize) = *argb;
-                            key >>= 1;
+        let colors_ptr = colors.as_mut_ptr();
+        let cache_counts_ptr = cache_counts.as_mut_ptr();
+        let lit_histos_ptr = lit_histos.as_mut_ptr();
+
+        // Find the cache_bits giving the lowest entropy. Walk each block's contiguous
+        // buffer directly to avoid per-element cursor boundary checks.
+        let mut block = (*refs).refs;
+        while !block.is_null() {
+            let mut cur = (*block).start;
+            let end = cur.add((*block).size as usize);
+            while cur != end {
+                let v = cur;
+                cur = cur.add(1);
+                if pix_or_copy_is_literal(v) {
+                    let pix = *argb;
+                    argb = argb.add(1);
+                    // Walk from largest cache down while hitting. By key prefix
+                    // monotonicity, once a pixel misses at `miss_level`, it is
+                    // guaranteed to miss at all smaller levels 1..=miss_level.
+                    let mut idx = base + vp8l_hash_pix(pix, hash_shift) as usize;
+                    let mut miss_level = cache_bits_max_usize;
+                    if *colors_ptr.add(idx) == pix {
+                        loop {
+                            *cache_counts_ptr.add(idx) += 1;
+                            idx >>= 1;
+                            miss_level -= 1;
+                            if idx <= 1 || *colors_ptr.add(idx) != pix {
+                                break;
+                            }
                         }
-                        argb_prev = *argb;
                     }
-                    argb = argb.offset(1);
-                    len -= 1;
-                    if len == 0 {
-                        break;
+                    if idx > 1 {
+                        *colors_ptr.add(idx) = pix;
+                        *colors_ptr.add(idx >> 1) = pix;
+                        *colors_ptr.add(idx >> 2) = pix;
+                        *colors_ptr.add(idx >> 3) = pix;
+                        if idx >= 32 {
+                            *colors_ptr.add(idx >> 4) = pix;
+                            *colors_ptr.add(idx >> 5) = pix;
+                            *colors_ptr.add(idx >> 6) = pix;
+                            *colors_ptr.add(idx >> 7) = pix;
+                            *colors_ptr.add(idx >> 8) = pix;
+                            *colors_ptr.add(idx >> 9) = pix;
+                        }
+                    }
+                    // Accumulate literal counts only at `miss_level`; a single
+                    // suffix-sum pass below propagates them to 0..=miss_level.
+                    let base_h = lit_histos_ptr.add(miss_level << 10);
+                    *base_h.add(((pix >> 8) & 0xff) as usize) += 1;
+                    *base_h.add(256 + ((pix >> 16) & 0xff) as usize) += 1;
+                    *base_h.add(512 + (pix & 0xff) as usize) += 1;
+                    *base_h.add(768 + (pix >> 24) as usize) += 1;
+                } else {
+                    // Constant (distance, length) contributions are shared across
+                    // cache sizes except for the length prefix in the literal table.
+                    let mut len = (*v).len as usize;
+                    let code = vp8l_prefix_encode_bits(len as c_int).code as usize;
+                    len_counts[code] += 1;
+                    if len > 0 {
+                        let mut argb_prev = *argb ^ 0xffffffff;
+                        while len > 0 {
+                            let pix = *argb;
+                            argb = argb.add(1);
+                            if pix != argb_prev {
+                                // Efficiency: insert only if the color changes.
+                                let idx = base + vp8l_hash_pix(pix, hash_shift) as usize;
+                                *colors_ptr.add(idx) = pix;
+                                *colors_ptr.add(idx >> 1) = pix;
+                                *colors_ptr.add(idx >> 2) = pix;
+                                *colors_ptr.add(idx >> 3) = pix;
+                                if base >= 32 {
+                                    *colors_ptr.add(idx >> 4) = pix;
+                                    *colors_ptr.add(idx >> 5) = pix;
+                                    *colors_ptr.add(idx >> 6) = pix;
+                                    *colors_ptr.add(idx >> 7) = pix;
+                                    *colors_ptr.add(idx >> 8) = pix;
+                                    *colors_ptr.add(idx >> 9) = pix;
+                                }
+                                argb_prev = pix;
+                            }
+                            len -= 1;
+                        }
                     }
                 }
             }
-            vp8l_refs_cursor_next(&mut c);
+            block = (*block).next;
         }
 
-        for i in 0..=cache_bits_max {
-            let entropy = vp8l_histogram_estimate_bits(histos[i as usize]);
-            if i == 0 || entropy < entropy_min {
+        // Reuse a single stack VP8LHistogram, accumulating the suffix sum of
+        // literal channel counts from cache_bits_max down to 0.
+        let mut literal_buf = [0u32; NUM_LITERAL_CODES as usize
+            + NUM_LENGTH_CODES as usize
+            + (1 << MAX_COLOR_CACHE_BITS)];
+        literal_buf[NUM_LITERAL_CODES as usize..cache_offset].copy_from_slice(&len_counts);
+        let mut histo = VP8LHistogram::default();
+        let mut entropy_min = u64::MAX;
+
+        for i in (0..=cache_bits_max_usize).rev() {
+            let base_off = i << 10;
+            let src_g = &lit_histos[base_off..base_off + 256];
+            let src_r = &lit_histos[base_off + 256..base_off + 512];
+            let src_b = &lit_histos[base_off + 512..base_off + 768];
+            let src_a = &lit_histos[base_off + 768..base_off + 1024];
+            for k in 0..(NUM_LITERAL_CODES as usize) {
+                literal_buf[k] += src_g[k];
+                histo.red[k] += src_r[k];
+                histo.blue[k] += src_b[k];
+                histo.alpha[k] += src_a[k];
+            }
+            if i > 0 {
+                let cache_len = 1usize << i;
+                literal_buf[cache_offset..cache_offset + cache_len]
+                    .copy_from_slice(&cache_counts[cache_len..cache_len * 2]);
+            }
+            histo.palette_code_bits = i as c_int;
+            histo.literal = literal_buf.as_mut_ptr();
+            let entropy = vp8l_histogram_estimate_bits(&histo);
+            // Use `<=` in reverse order so ties prefer the smaller cache_bits.
+            if entropy <= entropy_min {
                 entropy_min = entropy;
-                *best_cache_bits = i;
+                *best_cache_bits = i as c_int;
             }
         }
-        ok = true;
-
-        fn goto_error(
-            cache_bits_max: c_int,
-            cc_init: &[c_int],
-            hashers: &mut [VP8LColorCache],
-            histos: &mut [*mut VP8LHistogram],
-            ok: bool,
-        ) -> bool {
-            for i in 0..=cache_bits_max {
-                if cc_init[i as usize] != 0 {
-                    unsafe {
-                        vp8l_color_cache_clear(&mut hashers[i as usize]);
-                    }
-                }
-                unsafe {
-                    vp8l_free_histogram(histos[i as usize]);
-                }
-            }
-            ok
-        }
-
-        goto_error(cache_bits_max, &cc_init, &mut hashers, &mut histos, ok)
+        true
     }
 }
 
 /// Update (in-place) backward references for specified cache_bits.
 #[must_use]
 unsafe fn backward_refs_with_local_cache(
-    argb: *const u32,
+    mut argb: *const u32,
     cache_bits: c_int,
     refs: *mut VP8LBackwardRefs,
 ) -> bool {
     unsafe {
-        let mut pixel_index = 0;
-        let mut hashers: VP8LColorCache = std::mem::zeroed();
-        let mut c = vp8l_refs_cursor_init(refs);
-        if vp8l_color_cache_init(&mut hashers, cache_bits) == 0 {
-            return false;
-        }
+        debug_assert!(cache_bits > 0 && cache_bits <= MAX_COLOR_CACHE_BITS);
+        let mut colors = [0u32; 1 << MAX_COLOR_CACHE_BITS];
+        let colors_ptr = colors.as_mut_ptr();
+        let hash_shift = 32 - cache_bits;
 
-        while vp8l_refs_cursor_ok(&c) {
-            let v = c.cur_pos;
-            if pix_or_copy_is_literal(v) {
-                let argb_literal = (*v).argb_or_distance;
-                let ix = vp8l_color_cache_contains(&hashers, argb_literal);
-                if ix >= 0 {
-                    // hashers contains argb_literal
-                    *v = pix_or_copy_create_cache_idx(ix);
+        let mut block = (*refs).refs;
+        while !block.is_null() {
+            let mut cur = (*block).start;
+            let end = cur.add((*block).size as usize);
+            while cur != end {
+                let v = cur;
+                cur = cur.add(1);
+                if pix_or_copy_is_literal(v) {
+                    let pix = (*v).argb_or_distance;
+                    let key = vp8l_hash_pix(pix, hash_shift) as usize;
+                    let slot = colors_ptr.add(key);
+                    if *slot == pix {
+                        *v = pix_or_copy_create_cache_idx(key as c_int);
+                    } else {
+                        *slot = pix;
+                    }
+                    argb = argb.add(1);
                 } else {
-                    vp8l_color_cache_insert(&mut hashers, argb_literal);
-                }
-                pixel_index += 1;
-            } else {
-                // refs was created without local cache, so it can not have cache indexes.
-                debug_assert!(pix_or_copy_is_copy(v));
-                for k in 0..(*v).len {
-                    vp8l_color_cache_insert(&mut hashers, *argb.offset(pixel_index as isize));
-                    pixel_index += 1;
+                    // refs was created without local cache, so it can not have cache indexes.
+                    debug_assert!(pix_or_copy_is_copy(v));
+                    let mut len = (*v).len as usize;
+                    if len > 0 {
+                        let mut argb_prev = *argb ^ 0xffffffff;
+                        while len > 0 {
+                            let pix = *argb;
+                            argb = argb.add(1);
+                            if pix != argb_prev {
+                                let key = vp8l_hash_pix(pix, hash_shift) as usize;
+                                *colors_ptr.add(key) = pix;
+                                argb_prev = pix;
+                            }
+                            len -= 1;
+                        }
+                    }
                 }
             }
-            vp8l_refs_cursor_next(&mut c);
+            block = (*block).next;
         }
-        vp8l_color_cache_clear(&mut hashers);
         true
     }
 }

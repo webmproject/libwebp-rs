@@ -14,7 +14,7 @@ use crate::dsp::{
     VP8LTransformColorInverse_SSE,
 };
 use libc::c_int;
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_add_epi8, _mm_blend_epi16, _mm_blendv_epi8, _mm_loadu_si128, _mm_mulhi_epi16,
     _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi32, _mm_shuffle_epi8, _mm_storeu_si128,
@@ -23,7 +23,8 @@ use std::arch::x86_64::{
 //------------------------------------------------------------------------------
 // Color-space conversion functions
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn transform_color_inverse_sse41(
     m: *const VP8LMultipliers,
     src: *const u32,
@@ -33,7 +34,7 @@ unsafe fn transform_color_inverse_sse41(
     unsafe {
         /// sign-extended multiplying constants, pre-shifted by 5.
         /// sign-extend
-        #[inline(always)]
+        #[inline]
         fn cst(x: u8) -> i16 {
             ((x as i16) << 8) >> 5
         }
@@ -72,8 +73,9 @@ unsafe fn transform_color_inverse_sse41(
 
 //------------------------------------------------------------------------------
 
-#[inline(always)]
-#[cfg(target_feature = "sse4.1")]
+#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn argb_to_rgb_sse41(
     src: &mut *const u32,
     dst: &mut *mut u8,
@@ -106,7 +108,8 @@ unsafe fn argb_to_rgb_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_bgra_to_rgb_sse41(
     mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
@@ -127,7 +130,8 @@ unsafe fn convert_bgra_to_rgb_sse41(
     }
 }
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn convert_bgra_to_bgr_sse41(
     mut src: *const u32, // WEBP_RESTRICT
     mut num_pixels: c_int,
@@ -151,7 +155,7 @@ unsafe fn convert_bgra_to_bgr_sse41(
 //------------------------------------------------------------------------------
 // Entry point
 
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn VP8LDspInitSSE41() {
     unsafe {
         VP8LTransformColorInverse = Some(transform_color_inverse_sse41);
@@ -165,12 +169,12 @@ pub unsafe fn VP8LDspInitSSE41() {
     }
 }
 
-#[cfg(not(target_feature = "sse4.1"))]
+#[cfg(not(target_arch = "x86_64"))]
 pub unsafe fn VP8LDspInitSSE41() {}
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
-#[cfg(target_feature = "sse4.1")]
+#[cfg(target_arch = "x86_64")]
 mod tests {
     use super::*;
     use googletest::prelude::*;
@@ -187,6 +191,9 @@ mod tests {
 
     #[gtest]
     fn test_transform_color_inverse_sse41() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         let width = 64;
         let num_pixels = width;
         let mut src_data = vec![0u32; num_pixels as usize];
@@ -226,6 +233,9 @@ mod tests {
 
     #[gtest]
     fn test_convert_bgra_to_rgb_sse41() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         let width = 64;
         let num_pixels = width;
         let mut src_data = vec![0u32; num_pixels as usize];
@@ -253,6 +263,9 @@ mod tests {
 
     #[gtest]
     fn test_convert_bgra_to_bgr_sse41() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         let width = 64;
         let num_pixels = width;
         let mut src_data = vec![0u32; num_pixels as usize];
@@ -280,6 +293,9 @@ mod tests {
 
     #[gtest]
     fn test_vp8l_dsp_init_sse41() -> Result<()> {
+        if !std::arch::is_x86_feature_detected!("sse4.1") {
+            return Ok(());
+        }
         unsafe {
             VP8LTransformColorInverse = None;
             VP8LConvertBGRAToRGB = None;

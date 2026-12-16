@@ -19,6 +19,7 @@ use std::arch::x86_64::{
 //------------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
 unsafe fn extract_alpha_sse41(
     mut argb: *const u8, /* WEBP_RESTRICT */
     argb_stride: c_int,
