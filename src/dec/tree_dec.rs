@@ -14,14 +14,14 @@ use crate::dec::{
     B_LD_PRED, B_RD_PRED, B_TM_PRED, B_VE_PRED, B_VL_PRED, B_VR_PRED, DC_PRED, H_PRED,
     MB_FEATURE_TREE_PROBS, NUM_BANDS, NUM_BMODES, NUM_CTX, NUM_PROBAS, NUM_TYPES, TM_PRED, V_PRED,
 };
-use crate::utils::{vp8_get, vp8_get_bit, vp8_get_value, VP8BitReader};
+use crate::utils::{vp8_get, vp8_get_bit, vp8_get_value, VP8BitReader, VP8LocalBitReader};
 use libc::c_int;
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
 
-// using a table is ~1-2% slower on ARM. Prefer the coded-tree approach then.
-const USE_GENERIC_TREE: bool =
-    cfg!(not(any(target_arch = "arm", target_arch = "aarch64", target_family = "wasm")));
+// Hardcoded decision tree avoids bounds checks and YMODES_INTRA4 loads on every node
+// and gives each tree level its own branch predictor entry.
+const USE_GENERIC_TREE: bool = false;
 
 const YMODES_INTRA4: [i8; 18] = [
     -B_DC_PRED as i8,
@@ -396,9 +396,10 @@ struct ParsedIntraMode {
     uvmode: u8,
 }
 
+#[inline(always)]
 fn parse_intra_mode(
     read_bit: &mut impl FnMut(u8, &'static CStr) -> c_int,
-    top: &mut [u8],
+    top: &mut [u8; 4],
     left: &mut [u8; 4],
     update_map: bool,
     segment_probas: &[u8; MB_FEATURE_TREE_PROBS as usize],
@@ -437,14 +438,15 @@ fn parse_intra_mode(
         top.fill(ymode);
         left.fill(ymode);
     } else {
-        for (left_mode, modes_row) in left.iter_mut().zip(imodes.chunks_exact_mut(4)) {
+        let (imode_rows, _) = imodes.as_chunks_mut::<4>();
+        for (left_mode, modes_row) in left.iter_mut().zip(imode_rows.iter_mut()) {
             let mut ymode = *left_mode;
             for top_mode in top.iter_mut() {
                 let prob = &BMODES_PROBA[*top_mode as usize][ymode as usize];
                 ymode = decode_intra4_mode::<USE_GENERIC_TREE>(prob, read_bit);
                 *top_mode = ymode;
             }
-            modes_row.copy_from_slice(top);
+            *modes_row = *top;
             *left_mode = ymode;
         }
     }
@@ -572,13 +574,13 @@ pub unsafe fn vp8_parse_intra_mode_row(br: *mut VP8BitReader, dec: *mut VP8Decod
         } else {
             None
         };
-        let mut read_bit = |prob: u8, label: &'static CStr| {
-            // SAFETY: `br` is non-null (checked above), aligned, and points to a valid
-            // `VP8BitReader` with valid buffer state and no concurrent accesses per `# Safety`,
-            // and `label` is a `'static` NUL-terminated string literal.
-            unsafe { vp8_get_bit(br, prob as c_int, label.as_ptr()) }
-        };
-        for (top, slot) in intra_t.chunks_exact_mut(4).zip(mb_data.iter_mut()) {
+        // SAFETY: `br` is non-null (checked above), aligned, and points to a valid
+        // `VP8BitReader` with valid buffer state and no concurrent accesses per `# Safety`.
+        let mut local_br = unsafe { VP8LocalBitReader::from_br(&mut *br) };
+        let mut read_bit =
+            |prob: u8, _label: &'static CStr| c_int::from(local_br.get_bit_branch(prob));
+        let (top_chunks, _) = intra_t.as_chunks_mut::<4>();
+        for (top, slot) in top_chunks.iter_mut().zip(mb_data.iter_mut()) {
             let parsed = parse_intra_mode(
                 &mut read_bit,
                 top,
@@ -589,9 +591,12 @@ pub unsafe fn vp8_parse_intra_mode_row(br: *mut VP8BitReader, dec: *mut VP8Decod
             );
             write_mb_intra_mode(slot, &parsed);
         }
-        // SAFETY: `dec` is non-null and aligned, and `(*dec).intra_l` is writable and disjoint
-        // from `intra_t`, `mb_data`, and `br` per `# Safety`.
-        unsafe { *(&raw mut (*dec).intra_l) = intra_l };
+        local_br.write_back();
+        // SAFETY: `(*dec).intra_l` is valid, aligned, writable, and disjoint from
+        // `intra_t`, `mb_data`, and `br` per `# Safety`.
+        unsafe {
+            *(&raw mut (*dec).intra_l) = intra_l;
+        }
     }
     // SAFETY: `dec` is non-null and aligned, all `br` accesses finished in the loop above (so
     // reading `(*dec).br.eof` cannot alias any live `&mut` borrow of `br`), and `eof` is an

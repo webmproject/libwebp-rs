@@ -13,12 +13,12 @@ use crate::dec::{
     webp_deallocate_alpha_memory, QuantT, VP8BandProbas, VP8Decoder, VP8FilterHeader,
     VP8FrameHeader, VP8Io, VP8PictureHeader, VP8ProbaArray, VP8SegmentHeader, B_DC_PRED,
     DEC_MAJ_VERSION, DEC_MIN_VERSION, DEC_REV_VERSION, MAX_NUM_PARTITIONS, MB_FEATURE_TREE_PROBS,
-    NUM_MB_SEGMENTS, VP8MB,
+    NUM_MB_SEGMENTS, VP8MB, VP8MBData, VP8QuantMatrix,
 };
 use crate::dsp::{get_vp8_cpu_info, vp8_dec_dsp, CPUFeature, VP8WHT};
 use crate::utils::{
     vp8_get, vp8_get_bit, vp8_get_bit_alt, vp8_get_signed, vp8_get_signed_value, vp8_get_value,
-    vp8_init_bit_reader, VP8BitReader, WebPGetWorkerInterface,
+    vp8_init_bit_reader, VP8BitReader, VP8LocalBitReader, VP8LocalBitVal, WebPGetWorkerInterface,
 };
 use crate::utils::{webp_safe_calloc, webp_safe_free};
 use crate::webp::decode::{VP8StatusCode, WEBP_DECODER_ABI_VERSION};
@@ -883,6 +883,124 @@ unsafe fn read_coeff_bit<const USE_ALT: bool>(br: &mut VP8BitReader, prob: u8) -
     }
 }
 
+/// Out-of-line path for coefficients with magnitude >= 5 (CAT1..CAT6, RFC 6386 Section 13.2).
+/// Passes and returns bit-reader state in registers to avoid spilling `VP8LocalBitReader` to the
+/// stack on the hot path.
+#[inline(never)]
+fn get_cat_value_local(
+    value: VP8LocalBitVal,
+    range: u8,
+    bits: c_int,
+    br: &mut VP8BitReader,
+    p: &VP8ProbaArray,
+) -> (VP8LocalBitVal, u64) {
+    let mut local_br = VP8LocalBitReader::from_parts(value, range, bits, br);
+    let v = if !local_br.get_bit_branch(p[6]) {
+        if !local_br.get_bit_branch(p[7]) {
+            5 + local_br.get_bit(159)
+        } else {
+            let hi = local_br.get_bit(165);
+            let lo = local_br.get_bit(145);
+            7 + 2 * hi + lo
+        }
+    } else {
+        let bit1 = local_br.get_bit(p[8]);
+        let bit0 = local_br.get_bit(p[9 + bit1 as usize]);
+        let cat = (2 * bit1 + bit0) as usize;
+        let mut v = 0;
+        for &tab in CAT3456[cat] {
+            v += v + local_br.get_bit(tab);
+        }
+        v + 3 + (8 << cat)
+    };
+    local_br.into_packed(v)
+}
+
+/// Register-cached coefficient decoder matching `get_coeffs` bit-for-bit.
+/// When `SKIP_DC` is true, `n` starts at 1 and all decoded coefficients use `dq[1]`.
+#[inline(always)]
+fn get_coeffs_local<const SKIP_DC: bool>(
+    br: &mut VP8LocalBitReader<'_>,
+    prob: &[&VP8BandProbas; 17],
+    ctx: usize,
+    dq: &QuantT,
+    mut n: usize,
+    out: &mut [i16; 16],
+) -> c_int {
+    if n >= 16 {
+        return 16;
+    }
+    let mut p: &VP8ProbaArray = &prob[n].probas[ctx];
+    let dq1 = dq[1];
+    while n < 16 {
+        if !br.get_bit_branch(p[0]) {
+            return n as c_int; // previous coeff was last non-zero coeff
+        }
+        while !br.get_bit_branch(p[1]) {
+            // sequence of zero coeffs
+            n += 1;
+            if n == 16 {
+                return 16;
+            }
+            p = &prob[n].probas[0];
+        }
+        // non-zero coeff
+        let p_ctx = &prob[n + 1].probas;
+        let dq_val = if SKIP_DC || n > 0 { dq1 } else { dq[0] };
+        let coeff = if !br.get_bit_branch(p[2]) {
+            p = &p_ctx[1];
+            br.get_signed(dq_val)
+        } else {
+            let v = if !br.get_bit_branch(p[3]) {
+                if !br.get_bit_branch(p[4]) {
+                    2
+                } else {
+                    3 + br.get_bit(p[5])
+                }
+            } else {
+                br.call_out_of_line(p, get_cat_value_local)
+            };
+            p = &p_ctx[2];
+            br.get_signed(v.wrapping_mul(dq_val))
+        };
+        out[usize::from(ZIGZAG[n]) & 15] = coeff as i16;
+        n += 1;
+    }
+    16
+}
+
+#[inline(always)]
+fn parse_y1_blocks<const SKIP_DC: bool>(
+    local_br: &mut VP8LocalBitReader<'_>,
+    ac_proba: &[&VP8BandProbas; 17],
+    y1_mat: &QuantT,
+    coeff_blocks: &mut [[i16; 16]],
+    mut tnz: u8,
+    mut lnz: u8,
+) -> (u32, u8, u8) {
+    let first = usize::from(SKIP_DC);
+    let mut non_zero_y = 0u32;
+    let mut block_idx = 0usize;
+    for _y in 0..4 {
+        let mut l = (lnz & 1) as c_int;
+        let mut nz_coeffs = 0u32;
+        for _x in 0..4 {
+            let ctx = (l + (tnz & 1) as c_int) as usize;
+            let block_coeffs = &mut coeff_blocks[block_idx];
+            block_idx += 1;
+            let nz =
+                get_coeffs_local::<SKIP_DC>(local_br, ac_proba, ctx, y1_mat, first, block_coeffs);
+            l = c_int::from(nz > first as c_int);
+            tnz = (tnz >> 1) | ((l as u8) << 7);
+            nz_coeffs = nz_code_bits(nz_coeffs, nz, c_int::from(block_coeffs[0] != 0));
+        }
+        tnz >>= 4;
+        lnz = (lnz >> 1) | ((l as u8) << 7);
+        non_zero_y = (non_zero_y << 8) | nz_coeffs;
+    }
+    (non_zero_y, tnz, lnz)
+}
+
 /// See section 13.2: https://datatracker.ietf.org/doc/html/rfc6386#section-13.2
 ///
 /// # Safety
@@ -891,41 +1009,34 @@ unsafe fn read_coeff_bit<const USE_ALT: bool>(br: &mut VP8BitReader, prob: u8) -
 /// precondition.
 #[inline(always)]
 unsafe fn get_large_value(br: &mut VP8BitReader, p: &VP8ProbaArray) -> c_int {
-    // SAFETY: `br` satisfies `read_coeff_bit`'s contract per `# Safety`.
-    if unsafe { read_coeff_bit::<false>(br, p[3]) } == 0 {
-        // SAFETY: `br` remains valid across sequential coefficient bit reads.
-        return if unsafe { read_coeff_bit::<false>(br, p[4]) } == 0 {
-            2
-        } else {
-            // SAFETY: `br` remains valid across sequential coefficient bit reads.
-            3 + unsafe { read_coeff_bit::<false>(br, p[5]) }
-        };
+    // SAFETY: `br` satisfies `read_coeff_bit`'s contract per `# Safety`, and `vp8_get_bit`
+    // yields `0` or `1` so `9 + bit1` is in `9..=10`.
+    unsafe {
+        if read_coeff_bit::<false>(br, p[3]) == 0 {
+            return if read_coeff_bit::<false>(br, p[4]) == 0 {
+                2
+            } else {
+                3 + read_coeff_bit::<false>(br, p[5])
+            };
+        }
+        if read_coeff_bit::<false>(br, p[6]) == 0 {
+            return if read_coeff_bit::<false>(br, p[7]) == 0 {
+                5 + read_coeff_bit::<false>(br, 159)
+            } else {
+                let hi = read_coeff_bit::<false>(br, 165);
+                let lo = read_coeff_bit::<false>(br, 145);
+                7 + 2 * hi + lo
+            };
+        }
+        let bit1 = read_coeff_bit::<false>(br, p[8]);
+        let bit0 = read_coeff_bit::<false>(br, p[9 + bit1 as usize]);
+        let cat = (2 * bit1 + bit0) as usize;
+        let mut v = 0;
+        for &tab in CAT3456[cat] {
+            v += v + read_coeff_bit::<false>(br, tab);
+        }
+        v + 3 + (8 << cat)
     }
-    // SAFETY: `br` remains valid across sequential coefficient bit reads.
-    if unsafe { read_coeff_bit::<false>(br, p[6]) } == 0 {
-        // SAFETY: `br` remains valid across sequential coefficient bit reads.
-        return if unsafe { read_coeff_bit::<false>(br, p[7]) } == 0 {
-            // SAFETY: `br` remains valid across sequential coefficient bit reads.
-            5 + unsafe { read_coeff_bit::<false>(br, 159) }
-        } else {
-            // SAFETY: `br` remains valid across sequential coefficient bit reads.
-            let hi = unsafe { read_coeff_bit::<false>(br, 165) };
-            // SAFETY: `br` remains valid across sequential coefficient bit reads.
-            let lo = unsafe { read_coeff_bit::<false>(br, 145) };
-            7 + 2 * hi + lo
-        };
-    }
-    // SAFETY: `br` remains valid across sequential coefficient bit reads.
-    let bit1 = unsafe { read_coeff_bit::<false>(br, p[8]) };
-    // SAFETY: `br` remains valid; `vp8_get_bit` yields `0` or `1`, so `9 + bit1` is in `9..=10`.
-    let bit0 = unsafe { read_coeff_bit::<false>(br, p[9 + bit1 as usize]) };
-    let cat = (2 * bit1 + bit0) as usize;
-    let mut v = 0;
-    for &tab in CAT3456[cat] {
-        // SAFETY: `br` remains valid across sequential coefficient bit reads.
-        v += v + unsafe { read_coeff_bit::<false>(br, tab) };
-    }
-    v + 3 + (8 << cat)
 }
 
 /// Returns the position of the last non-zero coeff plus one. When `USE_ALT` is true, reads tree
@@ -944,6 +1055,17 @@ unsafe fn get_coeffs<const USE_ALT: bool>(
     mut n: usize,
     out: &mut [i16; 16],
 ) -> c_int {
+    if !USE_ALT {
+        // SAFETY: `br` satisfies `read_header_bit`'s buffer-validity precondition per `# Safety`.
+        let mut local_br = unsafe { VP8LocalBitReader::from_br(br) };
+        let nz = if n == 1 {
+            get_coeffs_local::<true>(&mut local_br, prob, ctx, dq, 1, out)
+        } else {
+            get_coeffs_local::<false>(&mut local_br, prob, ctx, dq, n, out)
+        };
+        local_br.write_back();
+        return nz;
+    }
     if n >= 16 {
         return 16;
     }
@@ -1053,83 +1175,55 @@ fn nz_code_bits(mut nz_coeffs: u32, nz: c_int, dc_nz: c_int) -> u32 {
 ///   pointer to 16 initialized readable `i16` values and a disjoint, aligned pointer to 384
 ///   initialized writable `i16` values (`(*block).coeffs`) is sound and accesses no other borrowed
 ///   state during the call.
+/// Inner residual parser operating on a caller-owned `VP8LocalBitReader` and pre-resolved
+/// band-probability tables so `parse_frame` can keep bit-reader state in registers across an
+/// entire macroblock row.
+///
+/// # Safety
+///
+/// Caller must uphold the same `mb`, `left_mb`, `block`, `dqm`, probability-table, and
+/// `transform_wht` validity/disjointness preconditions as `parse_residuals`.
 #[must_use]
-unsafe fn parse_residuals(
-    dec: *mut VP8Decoder,
+#[inline(always)]
+unsafe fn parse_residuals_local(
+    local_br: &mut VP8LocalBitReader<'_>,
+    y2_proba: &[&VP8BandProbas; 17],
+    y1_ac_proba: &[&VP8BandProbas; 17],
+    y1_i4_proba: &[&VP8BandProbas; 17],
+    uv_proba: &[&VP8BandProbas; 17],
+    dqm: &[VP8QuantMatrix; NUM_MB_SEGMENTS as usize],
     mb: *mut VP8MB,
-    token_br: *mut VP8BitReader,
+    left_mb: *mut VP8MB,
+    block: *mut VP8MBData,
     transform_wht: VP8WHT,
 ) -> bool {
-    let get_coeffs = select_get_coeffs();
-    // SAFETY: `token_br` is non-null, aligned, live, initialized, exclusively accessible for the
-    // call, and disjoint from every other accessed pointer per `# Safety`.
-    let token_br = unsafe { &mut *token_br };
-    // SAFETY: `dec` is non-null and aligned; `(*dec).proba.bands_ptr` is live, initialized,
-    // unmutated for the call, and disjoint from all written memory per `# Safety`.
-    let bands = unsafe { &*(&raw const (*dec).proba.bands_ptr) };
-    // SAFETY: `(*dec).mb_data` is aligned, live, initialized, and not concurrently mutated per
-    // `# Safety`.
-    let mb_data = unsafe { (&raw const (*dec).mb_data).read() };
-    // SAFETY: `(*dec).mb_x` is aligned, live, initialized, and not concurrently mutated per
-    // `# Safety`.
-    let mb_x = unsafe { (&raw const (*dec).mb_x).read() };
-    // SAFETY: `mb_x >= 0` and advancing `mb_data` by `mb_x as usize` stays within one live
-    // allocation without exceeding `isize::MAX` bytes or wrapping per `# Safety`.
-    let block = unsafe { mb_data.add(mb_x as usize) };
-    // SAFETY: `block` is non-null and aligned, and `(*block).segment` is live, initialized, and
-    // not concurrently mutated per `# Safety`.
-    let segment = unsafe { (&raw const (*block).segment).read() };
-    // SAFETY: `(*dec).dqm` is aligned, live, initialized, unmutated for the call, and disjoint
-    // from all written memory per `# Safety`.
-    let dqm = unsafe { &*(&raw const (*dec).dqm) };
+    // SAFETY: `block`, `mb`, and `left_mb` are valid, aligned, disjoint pointers per `# Safety`;
+    // zeroing `(*block).coeffs` initializes all 384 `i16` elements before creating `&mut [i16; 384]`.
+    let (segment, is_i4x4, mb_nz, left_nz, coeffs) = unsafe {
+        let segment = (&raw const (*block).segment).read();
+        let is_i4x4 = (&raw const (*block).is_i4x4).read();
+        let mb_nz = (&raw const (*mb).nz).read();
+        let left_nz = (&raw const (*left_mb).nz).read();
+        let coeffs_ptr = &raw mut (*block).coeffs;
+        ptr::write_bytes(coeffs_ptr, 0, 1);
+        (segment, is_i4x4, mb_nz, left_nz, &mut *coeffs_ptr)
+    };
     let q = &dqm[usize::from(segment)];
-    // SAFETY: `block` lies within a live `VP8MBData` allocation per `# Safety`, so projecting to
-    // its `coeffs` field stays in bounds without wrapping.
-    let coeffs_ptr = unsafe { &raw mut (*block).coeffs };
-    // SAFETY: `coeffs_ptr` is non-null, aligned for `[i16; 384]`, valid for writes of
-    // `size_of::<[i16; 384]>()` (768) bytes within one live allocation, exclusively accessible,
-    // and disjoint from `bands`, `dqm`, and `token_br` per `# Safety`. Zero-initializes all 384
-    // `i16` elements.
-    unsafe { ptr::write_bytes(coeffs_ptr, 0, 1) };
-    // SAFETY: `coeffs_ptr` is non-null, aligned, live, exclusively accessible for this borrow
-    // (disjoint from `bands`, `dqm`, `token_br`, `token_br`'s buffer, `mb`, `left_mb`, and other
-    // fields of `*block`), and all 384 `i16` elements were just zero-initialized above.
-    let coeffs = unsafe { &mut *coeffs_ptr };
-    // SAFETY: `(*dec).mb_info` is aligned, live, initialized, and not concurrently mutated per
-    // `# Safety`.
-    let mb_info = unsafe { (&raw const (*dec).mb_info).read() };
-    // SAFETY: Stepping `mb_info` back by 1 `VP8MB` stays within the same live allocation without
-    // wrapping per `# Safety`.
-    let left_mb = unsafe { mb_info.offset(-1) };
-    let mut non_zero_y = 0u32;
-    let mut non_zero_uv = 0u32;
-
-    // SAFETY: `(*block).is_i4x4` is aligned, live, initialized, disjoint from `coeffs`, and not
-    // concurrently mutated per `# Safety`.
-    let is_i4x4 = unsafe { (&raw const (*block).is_i4x4).read() };
-    let (first, ac_proba) = if is_i4x4 == 0 {
+    let (non_zero_y, tnz, lnz) = if is_i4x4 == 0 {
         // parse DC
         let mut dc = [0i16; 16];
-        // SAFETY: `mb` is non-null and aligned; `(*mb).nz_dc` is live, initialized, and free of
-        // concurrent access per `# Safety`.
-        let mb_nz_dc = unsafe { (&raw const (*mb).nz_dc).read() };
-        // SAFETY: `left_mb` is non-null and aligned; `(*left_mb).nz_dc` is live, initialized, and
-        // free of concurrent access per `# Safety`.
-        let left_nz_dc = unsafe { (&raw const (*left_mb).nz_dc).read() };
-        let ctx = usize::from(mb_nz_dc) + usize::from(left_nz_dc);
-        // SAFETY: All 17 pointers in `bands[1]` are non-null, aligned, live, initialized, and
-        // immutable for this call per `# Safety`.
-        let y2_proba = unsafe { band_probas_refs(&bands[1]) };
-        // SAFETY: `token_br` satisfies `read_header_bit`'s precondition per `# Safety`, and local
-        // stack array `dc` is disjoint from `token_br`'s backing buffer.
-        let nz = unsafe { get_coeffs(token_br, y2_proba, ctx, &q.y2_mat, 0, &mut dc) };
+        // SAFETY: `mb` and `left_mb` are valid, aligned, initialized, and disjoint per `# Safety`.
+        let ctx = unsafe {
+            usize::from((&raw const (*mb).nz_dc).read())
+                + usize::from((&raw const (*left_mb).nz_dc).read())
+        };
+        let nz = get_coeffs_local::<false>(local_br, y2_proba, ctx, &q.y2_mat, 0, &mut dc);
         let nz_dc = u8::from(nz > 0);
-        // SAFETY: `(*left_mb).nz_dc` is non-null, aligned, live, writable, free of concurrent
-        // access, and disjoint from all live borrows per `# Safety`.
-        unsafe { (&raw mut (*left_mb).nz_dc).write(nz_dc) };
-        // SAFETY: `(*mb).nz_dc` is non-null, aligned, live, writable, free of concurrent access,
-        // and disjoint from all live borrows per `# Safety`.
-        unsafe { (&raw mut (*mb).nz_dc).write(nz_dc) };
+        // SAFETY: `(*left_mb).nz_dc` and `(*mb).nz_dc` are valid, aligned, writable, and disjoint.
+        unsafe {
+            (&raw mut (*left_mb).nz_dc).write(nz_dc);
+            (&raw mut (*mb).nz_dc).write(nz_dc);
+        }
         if nz > 1 {
             // more than just the DC -> perform the full transform
             let wht = transform_wht.expect("VP8TransformWHT is not available");
@@ -1144,64 +1238,50 @@ unsafe fn parse_residuals(
                 *slot = dc0;
             }
         }
-        // SAFETY: All 17 pointers in `bands[0]` are non-null, aligned, live, initialized, and
-        // immutable for this call per `# Safety`.
-        (1usize, unsafe { band_probas_refs(&bands[0]) })
+        let (coeff_blocks, _) = coeffs.as_chunks_mut::<16>();
+        parse_y1_blocks::<true>(
+            local_br,
+            y1_ac_proba,
+            &q.y1_mat,
+            coeff_blocks,
+            mb_nz & 0x0f,
+            left_nz & 0x0f,
+        )
     } else {
-        // SAFETY: All 17 pointers in `bands[3]` are non-null, aligned, live, initialized, and
-        // immutable for this call per `# Safety`.
-        (0usize, unsafe { band_probas_refs(&bands[3]) })
+        let (coeff_blocks, _) = coeffs.as_chunks_mut::<16>();
+        parse_y1_blocks::<false>(
+            local_br,
+            y1_i4_proba,
+            &q.y1_mat,
+            coeff_blocks,
+            mb_nz & 0x0f,
+            left_nz & 0x0f,
+        )
     };
     let (coeff_blocks, _) = coeffs.as_chunks_mut::<16>();
-    let mut block_idx = 0;
-
-    // SAFETY: `(*mb).nz` is non-null, aligned, live, initialized, and free of concurrent access
-    // per `# Safety`.
-    let mb_nz = unsafe { (&raw const (*mb).nz).read() };
-    // SAFETY: `(*left_mb).nz` is non-null, aligned, live, initialized, and free of concurrent
-    // access per `# Safety`.
-    let left_nz = unsafe { (&raw const (*left_mb).nz).read() };
-    let mut tnz = mb_nz & 0x0f;
-    let mut lnz = left_nz & 0x0f;
-    for _y in 0..4 {
-        let mut l = (lnz & 1) as c_int;
-        let mut nz_coeffs = 0u32;
-        for _x in 0..4 {
-            let ctx = (l + (tnz & 1) as c_int) as usize;
-            let block_coeffs = &mut coeff_blocks[block_idx];
-            block_idx += 1;
-            // SAFETY: `token_br` remains valid across sequential coefficient reads, and
-            // `block_coeffs` is a subslice of `coeffs`, disjoint from `token_br`'s backing buffer
-            // per `# Safety`.
-            let nz = unsafe { get_coeffs(token_br, ac_proba, ctx, &q.y1_mat, first, block_coeffs) };
-            l = c_int::from(nz > first as c_int);
-            tnz = (tnz >> 1) | ((l as u8) << 7);
-            nz_coeffs = nz_code_bits(nz_coeffs, nz, c_int::from(block_coeffs[0] != 0));
-        }
-        tnz >>= 4;
-        lnz = (lnz >> 1) | ((l as u8) << 7);
-        non_zero_y = (non_zero_y << 8) | nz_coeffs;
-    }
+    let mut block_idx = 16usize;
+    let mut non_zero_uv = 0u32;
     let mut out_t_nz = tnz as u32;
     let mut out_l_nz = (lnz as u32) >> 4;
 
-    // SAFETY: All 17 pointers in `bands[2]` are non-null, aligned, live, initialized, and
-    // immutable for this call per `# Safety`.
-    let uv_proba = unsafe { band_probas_refs(&bands[2]) };
     for ch in (0..4).step_by(2) {
         let mut nz_coeffs = 0u32;
-        tnz = mb_nz >> (4 + ch);
-        lnz = left_nz >> (4 + ch);
+        let mut tnz = mb_nz >> (4 + ch);
+        let mut lnz = left_nz >> (4 + ch);
         for _y in 0..2 {
             let mut l = (lnz & 1) as c_int;
             for _x in 0..2 {
                 let ctx = (l + (tnz & 1) as c_int) as usize;
                 let block_coeffs = &mut coeff_blocks[block_idx];
                 block_idx += 1;
-                // SAFETY: `token_br` remains valid across sequential coefficient reads, and
-                // `block_coeffs` is a subslice of `coeffs`, disjoint from `token_br`'s backing
-                // buffer per `# Safety`.
-                let nz = unsafe { get_coeffs(token_br, uv_proba, ctx, &q.uv_mat, 0, block_coeffs) };
+                let nz = get_coeffs_local::<false>(
+                    local_br,
+                    uv_proba,
+                    ctx,
+                    &q.uv_mat,
+                    0,
+                    block_coeffs,
+                );
                 l = c_int::from(nz > 0);
                 tnz = (tnz >> 1) | (l << 3) as u8;
                 nz_coeffs = nz_code_bits(nz_coeffs, nz, c_int::from(block_coeffs[0] != 0));
@@ -1214,29 +1294,59 @@ unsafe fn parse_residuals(
         out_t_nz |= ((tnz as u32) << 4) << ch;
         out_l_nz |= ((lnz as u32) & 0xf0) << ch;
     }
-    // SAFETY: `(*mb).nz` is non-null, aligned, live, writable, free of concurrent access, and
-    // disjoint from all live borrows per `# Safety`.
-    unsafe { (&raw mut (*mb).nz).write(out_t_nz as u8) };
-    // SAFETY: `(*left_mb).nz` is non-null, aligned, live, writable, free of concurrent access, and
-    // disjoint from all live borrows per `# Safety`.
-    unsafe { (&raw mut (*left_mb).nz).write(out_l_nz as u8) };
-
-    // SAFETY: `(*block).non_zero_y` is non-null, aligned, live, writable, exclusively accessible,
-    // and disjoint from all other fields and borrows per `# Safety`.
-    unsafe { (&raw mut (*block).non_zero_y).write(non_zero_y) };
-    // SAFETY: `(*block).non_zero_uv` is non-null, aligned, live, writable, exclusively accessible,
-    // and disjoint from all other fields and borrows per `# Safety`.
-    unsafe { (&raw mut (*block).non_zero_uv).write(non_zero_uv) };
 
     // We look at the mode-code of each block and check if some blocks have less
     // than three non-zero coeffs (code < 2). This is to avoid dithering flat and
     // empty blocks.
     let dither = if (non_zero_uv & 0xaaaa) != 0 { 0 } else { q.dither as u8 };
-    // SAFETY: `(*block).dither` is non-null, aligned, live, writable, exclusively accessible, and
-    // disjoint from all other fields and borrows per `# Safety`.
-    unsafe { (&raw mut (*block).dither).write(dither) };
+    // SAFETY: `mb`, `left_mb`, and `block` fields are valid, aligned, writable, and disjoint
+    // from all other live borrows per `# Safety`.
+    unsafe {
+        (&raw mut (*mb).nz).write(out_t_nz as u8);
+        (&raw mut (*left_mb).nz).write(out_l_nz as u8);
+        (&raw mut (*block).non_zero_y).write(non_zero_y);
+        (&raw mut (*block).non_zero_uv).write(non_zero_uv);
+        (&raw mut (*block).dither).write(dither);
+    }
 
     (non_zero_y | non_zero_uv) == 0 // will be used for further optimization
+}
+
+#[must_use]
+unsafe fn parse_residuals(
+    dec: *mut VP8Decoder,
+    mb: *mut VP8MB,
+    token_br: *mut VP8BitReader,
+    transform_wht: VP8WHT,
+) -> bool {
+    // SAFETY: Caller's `# Safety` contract guarantees `token_br`, `dec`, `mb`, `left_mb`,
+    // `block`, `bands`, and `dqm` are valid, aligned, initialized, and mutually disjoint.
+    unsafe {
+        let mut local_br = VP8LocalBitReader::from_br(&mut *token_br);
+        let bands = &*(&raw const (*dec).proba.bands_ptr);
+        let y2_proba = band_probas_refs(&bands[1]);
+        let y1_ac_proba = band_probas_refs(&bands[0]);
+        let y1_i4_proba = band_probas_refs(&bands[3]);
+        let uv_proba = band_probas_refs(&bands[2]);
+        let dqm = &*(&raw const (*dec).dqm);
+        let mb_x = (&raw const (*dec).mb_x).read();
+        let block = (&raw const (*dec).mb_data).read().add(mb_x as usize);
+        let left_mb = (&raw const (*dec).mb_info).read().offset(-1);
+        let res = parse_residuals_local(
+            &mut local_br,
+            y2_proba,
+            y1_ac_proba,
+            y1_i4_proba,
+            uv_proba,
+            dqm,
+            mb,
+            left_mb,
+            block,
+            transform_wht,
+        );
+        local_br.write_back();
+        res
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -1348,8 +1458,7 @@ unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
         (*dec).mb_y = 0;
         while (*dec).mb_y < (*dec).br_mb_y {
             // Parse bitstream for this row.
-            let token_br =
-                &mut (*dec).parts[(*dec).mb_y as usize & (*dec).num_parts_minus_one as usize];
+            let part_idx = (*dec).mb_y as usize & (*dec).num_parts_minus_one as usize;
             if vp8_parse_intra_mode_row(&raw mut (*dec).br, dec) == 0 {
                 // Not in C: idle the row worker first, since finish_row() may call vp8_set_error()
                 // concurrently (b/577089369).
@@ -1378,31 +1487,90 @@ unsafe fn parse_frame(dec: *mut VP8Decoder, io: *mut VP8Io) -> c_int {
                     c"Premature end-of-partition0 encountered.".as_ptr(),
                 );
             }
-            while (*dec).mb_x < (*dec).mb_w {
-                if decode_mb_with_wht(dec, token_br, transform_wht) == 0 {
-                    // Not in C: idle the row worker first, since finish_row() may call
-                    // vp8_set_error() concurrently (b/577089369).
-                    // SAFETY: Same invariants and worker-idling postcondition as the `sync` +
-                    // `vp8_set_error` path in the intra-mode check above.
-                    if (*dec).mt_method > 0
-                        && ((*WebPGetWorkerInterface()).sync.expect("sync hook is not available"))(
-                            &raw mut (*dec).worker,
-                        ) == 0
-                    {
-                        return vp8_set_error(
-                            dec,
-                            VP8StatusCode::Vp8StatusUserAbort,
-                            c"Output aborted.".as_ptr(),
+            let mb_w = (*dec).mb_w;
+            let mut mb_x = (*dec).mb_x;
+            let mut row_eof = false;
+            if mb_x < mb_w {
+                let token_br = &mut *(&raw mut (*dec).parts[part_idx]);
+                let mut local_br = VP8LocalBitReader::from_br(token_br);
+                let bands = &*(&raw const (*dec).proba.bands_ptr);
+                let y2_proba = band_probas_refs(&bands[1]);
+                let y1_ac_proba = band_probas_refs(&bands[0]);
+                let y1_i4_proba = band_probas_refs(&bands[3]);
+                let uv_proba = band_probas_refs(&bands[2]);
+                let dqm = &*(&raw const (*dec).dqm);
+                let fstrengths = &*(&raw const (*dec).fstrengths);
+                let mb_info = (&raw const (*dec).mb_info).read();
+                let left = mb_info.offset(-1);
+                let mb_data = (&raw const (*dec).mb_data).read();
+                let f_info = (&raw const (*dec).f_info).read();
+                let use_skip_proba = (&raw const (*dec).use_skip_proba).read();
+                let filter_type = (&raw const (*dec).filter_type).read();
+                while mb_x < mb_w {
+                    let idx = mb_x as usize;
+                    let mb = mb_info.add(idx);
+                    let block = mb_data.add(idx);
+                    let mut skip = use_skip_proba && ((*block).skip != 0);
+                    if !skip {
+                        skip = parse_residuals_local(
+                            &mut local_br,
+                            y2_proba,
+                            y1_ac_proba,
+                            y1_i4_proba,
+                            uv_proba,
+                            dqm,
+                            mb,
+                            left,
+                            block,
+                            transform_wht,
                         );
+                    } else {
+                        (*mb).nz = 0;
+                        (*left).nz = 0;
+                        if (*block).is_i4x4 == 0 {
+                            (*mb).nz_dc = 0;
+                            (*left).nz_dc = 0;
+                        }
+                        (*block).non_zero_y = 0;
+                        (*block).non_zero_uv = 0;
+                        (*block).dither = 0;
                     }
+                    if filter_type > 0 {
+                        let finfo = f_info.add(idx);
+                        *finfo =
+                            fstrengths[(*block).segment as usize][(*block).is_i4x4 as usize].clone();
+                        (*finfo).f_inner |= u8::from(!skip);
+                    }
+                    if local_br.eof() != 0 {
+                        row_eof = true;
+                        break;
+                    }
+                    mb_x += 1;
+                }
+                local_br.write_back();
+                (*dec).mb_x = mb_x;
+            }
+            if row_eof {
+                // Not in C: idle the row worker first, since finish_row() may call
+                // vp8_set_error() concurrently (b/577089369).
+                // SAFETY: Same invariants and worker-idling postcondition as the `sync` +
+                // `vp8_set_error` path in the intra-mode check above.
+                if (*dec).mt_method > 0
+                    && ((*WebPGetWorkerInterface()).sync.expect("sync hook is not available"))(
+                        &raw mut (*dec).worker,
+                    ) == 0
+                {
                     return vp8_set_error(
                         dec,
-                        VP8StatusCode::Vp8StatusNotEnoughData,
-                        c"Premature end-of-file encountered.".as_ptr(),
+                        VP8StatusCode::Vp8StatusUserAbort,
+                        c"Output aborted.".as_ptr(),
                     );
                 }
-
-                (*dec).mb_x += 1;
+                return vp8_set_error(
+                    dec,
+                    VP8StatusCode::Vp8StatusNotEnoughData,
+                    c"Premature end-of-file encountered.".as_ptr(),
+                );
             }
             vp8_init_scanline(dec); // Prepare for next scanline
 

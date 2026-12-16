@@ -52,13 +52,7 @@ pub fn mult_hi(v: c_int, coeff: c_int) -> c_int {
 
 #[inline(always)]
 pub fn vp8_clip8(v: c_int) -> c_int {
-    if (v & !YUV_MASK2) == 0 {
-        v >> YUV_FIX2
-    } else if v < 0 {
-        0
-    } else {
-        255
-    }
+    (v >> YUV_FIX2).clamp(0, 255)
 }
 
 #[inline(always)]
