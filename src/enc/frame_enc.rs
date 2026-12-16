@@ -375,14 +375,14 @@ unsafe fn code_residuals(bw: &mut VP8BitWriter, it: &mut VP8EncIterator, rd: &VP
 
     unsafe { vp8_iterator_nz_to_bytes(it) };
 
+    let set_residual_coeffs =
+        get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set");
+
     let pos1 = unsafe { vp8_bit_writer_pos(bw) };
     if i16 != 0 {
         unsafe {
             vp8_init_residual(0, 1, enc, &mut res);
-            get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                rd.y_dc_levels.as_ptr(),
-                &mut res,
-            );
+            set_residual_coeffs(rd.y_dc_levels.as_ptr(), &mut res);
         }
         it.top_nz[8] = put_coeffs(bw, it.top_nz[8] + it.left_nz[8], &res);
         it.left_nz[8] = it.top_nz[8];
@@ -396,10 +396,7 @@ unsafe fn code_residuals(bw: &mut VP8BitWriter, it: &mut VP8EncIterator, rd: &VP
         for x in 0..4 {
             let ctx = it.top_nz[x] + it.left_nz[y];
             unsafe {
-                get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                    rd.y_ac_levels[x + y * 4].as_ptr(),
-                    &mut res,
-                );
+                set_residual_coeffs(rd.y_ac_levels[x + y * 4].as_ptr(), &mut res);
             }
             it.top_nz[x] = put_coeffs(bw, ctx, &res);
             it.left_nz[y] = it.top_nz[x];
@@ -414,10 +411,7 @@ unsafe fn code_residuals(bw: &mut VP8BitWriter, it: &mut VP8EncIterator, rd: &VP
             for x in 0..2 {
                 let ctx = it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y];
                 unsafe {
-                    get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                        rd.uv_levels[ch * 2 + x + y * 2].as_ptr(),
-                        &mut res,
-                    );
+                    set_residual_coeffs(rd.uv_levels[ch * 2 + x + y * 2].as_ptr(), &mut res);
                 }
                 it.top_nz[4 + ch + x] = put_coeffs(bw, ctx, &res);
                 it.left_nz[4 + ch + y] = it.top_nz[4 + ch + x];
@@ -439,15 +433,15 @@ unsafe fn record_residuals(it: &mut VP8EncIterator, rd: &VP8ModeScore) {
         let mut res = VP8Residual::default();
         let enc = &mut *it.enc;
 
+        let set_residual_coeffs =
+            get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set");
+
         vp8_iterator_nz_to_bytes(it);
 
         if (*it.mb).type_() == 1 {
             // i16x16
             vp8_init_residual(0, 1, enc, &mut res);
-            get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                rd.y_dc_levels.as_ptr(),
-                &mut res,
-            );
+            set_residual_coeffs(rd.y_dc_levels.as_ptr(), &mut res);
             it.top_nz[8] = vp8_record_coeffs(it.top_nz[8] + it.left_nz[8], &res);
             it.left_nz[8] = it.top_nz[8];
             vp8_init_residual(1, 0, enc, &mut res);
@@ -459,10 +453,7 @@ unsafe fn record_residuals(it: &mut VP8EncIterator, rd: &VP8ModeScore) {
         for y in 0..4 {
             for x in 0..4 {
                 let ctx = it.top_nz[x] + it.left_nz[y];
-                get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                    rd.y_ac_levels[x + y * 4].as_ptr(),
-                    &mut res,
-                );
+                set_residual_coeffs(rd.y_ac_levels[x + y * 4].as_ptr(), &mut res);
                 it.top_nz[x] = vp8_record_coeffs(ctx, &res);
                 it.left_nz[y] = it.top_nz[x];
             }
@@ -474,10 +465,7 @@ unsafe fn record_residuals(it: &mut VP8EncIterator, rd: &VP8ModeScore) {
             for y in 0..2 {
                 for x in 0..2 {
                     let ctx = it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y];
-                    get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                        rd.uv_levels[ch * 2 + x + y * 2].as_ptr(),
-                        &mut res,
-                    );
+                    set_residual_coeffs(rd.uv_levels[ch * 2 + x + y * 2].as_ptr(), &mut res);
                     it.top_nz[4 + ch + x] = vp8_record_coeffs(ctx, &res);
                     it.left_nz[4 + ch + y] = it.top_nz[4 + ch + x];
                 }
@@ -502,15 +490,15 @@ unsafe fn record_tokens(
         let mut res = VP8Residual::default();
         let enc = &mut *it.enc;
 
+        let set_residual_coeffs =
+            get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set");
+
         vp8_iterator_nz_to_bytes(it);
         if (*it.mb).type_() == 1 {
             // i16x16
             let ctx = it.top_nz[8] + it.left_nz[8];
             vp8_init_residual(0, 1, enc, &mut res);
-            get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                rd.y_dc_levels.as_ptr(),
-                &mut res,
-            );
+            set_residual_coeffs(rd.y_dc_levels.as_ptr(), &mut res);
             it.top_nz[8] = vp8_record_coeff_tokens(ctx, &res, tokens);
             it.left_nz[8] = it.top_nz[8];
             vp8_init_residual(1, 0, enc, &mut res);
@@ -522,10 +510,7 @@ unsafe fn record_tokens(
         for y in 0..4 {
             for x in 0..4 {
                 let ctx = it.top_nz[x] + it.left_nz[y];
-                get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                    rd.y_ac_levels[x + y * 4].as_ptr(),
-                    &mut res,
-                );
+                set_residual_coeffs(rd.y_ac_levels[x + y * 4].as_ptr(), &mut res);
                 it.top_nz[x] = vp8_record_coeff_tokens(ctx, &res, tokens);
                 it.left_nz[y] = it.top_nz[x];
             }
@@ -537,10 +522,7 @@ unsafe fn record_tokens(
             for y in 0..2 {
                 for x in 0..2 {
                     let ctx = it.top_nz[4 + ch + x] + it.left_nz[4 + ch + y];
-                    get_vp8_set_residual_coeffs().expect("VP8SetResidualCoeffs must be set")(
-                        rd.uv_levels[ch * 2 + x + y * 2].as_ptr(),
-                        &mut res,
-                    );
+                    set_residual_coeffs(rd.uv_levels[ch * 2 + x + y * 2].as_ptr(), &mut res);
                     it.top_nz[4 + ch + x] = vp8_record_coeff_tokens(ctx, &res, tokens);
                     it.left_nz[4 + ch + y] = it.top_nz[4 + ch + x];
                 }

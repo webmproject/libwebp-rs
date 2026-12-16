@@ -208,6 +208,8 @@ type BitT = u64;
 type BitT = u32;
 // target_pointer_width = "16" was historically not covered by BITS macro definition
 
+pub(crate) type VP8LocalBitVal = BitT;
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_family = "wasm"))]
 type LbitT = u64;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_family = "wasm")))]
@@ -239,47 +241,11 @@ pub struct VP8BitReader {
 pub fn vp8_load_new_bytes(/* WEBP_RESTRICT */ br: *mut VP8BitReader) {
     unsafe {
         debug_assert!(!br.is_null() && !(*br).buf.is_null());
-    }
-    unsafe {
         // Read 'BITS' bits at a time if possible.
         if (*br).buf < (*br).buf_max {
-            // convert memory type to register type (with some zero'ing!)
-            // TODO: b/425837989 - When converting to idiomatic Rust, we should try ensuring the
-            // reads are aligned by reading just the number of bytes needed to align in the
-            // constructor and then having the "vp8_load_new_bytes" equivalent do aligned reads.
-            // This should get us a performance improvement.
-            // We should also consider the usage of higher level functions: read_unaligned,
-            // from_le_bytes, ...
-            let mut in_bits: LbitT = 0;
-            memcpy(&mut in_bits as *mut LbitT as *mut _, (*br).buf as *const _, size_of::<LbitT>());
+            let in_bits = ptr::read_unaligned((*br).buf.cast::<LbitT>());
             (*br).buf = (*br).buf.add((BITS >> 3) as usize);
-            #[cfg(target_endian = "little")]
-            let bits: BitT = {
-                #[cfg(any(
-                    target_arch = "x86_64",
-                    target_arch = "aarch64",
-                    target_family = "wasm"
-                ))]
-                {
-                    in_bits.swap_bytes() >> (64 - BITS)
-                }
-                #[cfg(not(any(
-                    target_arch = "x86_64",
-                    target_arch = "aarch64",
-                    target_family = "wasm"
-                )))]
-                {
-                    in_bits.swap_bytes() >> (32 - BITS)
-                }
-            };
-            #[cfg(target_endian = "big")]
-            let bits: BitT = {
-                let mut bits = in_bits as BitT;
-                if BITS as usize != 8 * size_of::<BitT>() {
-                    bits >>= 8 * size_of::<BitT>() - BITS as usize;
-                }
-                bits
-            };
+            let bits: BitT = in_bits.to_be() >> (BitT::BITS - BITS);
             (*br).value = bits | ((*br).value << BITS);
             (*br).bits += BITS as i32;
         } else {
@@ -294,45 +260,33 @@ pub fn vp8_load_new_bytes(/* WEBP_RESTRICT */ br: *mut VP8BitReader) {
 /// C declaration: (VP8BitReader* WEBP_RESTRICT const br, int prob, int prob, const char label[])
 #[inline(always)]
 pub unsafe fn vp8_get_bit(br: *mut VP8BitReader, prob: c_int, label: *const c_char) -> c_int {
-    // Comment copied from the C implementation, might not be true anymore in Rust:
-    // Don't move this declaration! It makes a big speed difference to store
-    // 'range' *before* calling vp8_load_new_bytes(), even if this function doesn't
-    // alter br->range value.
-    let mut range = unsafe { (*br).range };
-    if unsafe { (*br).bits } < 0 {
-        vp8_load_new_bytes(br);
-    }
-    {
-        let pos = unsafe { (*br).bits };
+    let bit = unsafe {
+        let br = &mut *br;
+        let mut range = br.range;
+        if br.bits < 0 {
+            vp8_load_new_bytes(br);
+        }
+        let pos = br.bits;
         debug_assert!((0..BitT::BITS as c_int).contains(&pos));
         let split = range.wrapping_mul(prob as RangeT) >> 8;
-        let value = unsafe { (*br).value }.wrapping_shr(pos as u32) as RangeT;
+        let value = br.value.wrapping_shr(pos as u32) as RangeT;
         let bit = value > split;
+        let bigsplit = (split.wrapping_add(1) as BitT).wrapping_shl(pos as u32);
+        let mut br_val = br.value;
+        range = if bit { range.wrapping_sub(split) } else { split.wrapping_add(1) };
         if bit {
-            range = range.wrapping_sub(split);
-            unsafe {
-                (*br).value = (*br)
-                    .value
-                    .wrapping_sub(((split as BitT).wrapping_add(1)).wrapping_shl(pos as u32));
-            }
-        } else {
-            range = split.wrapping_add(1);
+            br_val = br_val.wrapping_sub(bigsplit);
         }
-        {
-            // range >= 1 here, so | 1 doesn't change the result; it lets LLVM skip the zero check
-            // on leading_zeros.
-            let shift = 7 ^ BitsLog2Floor(range | 1);
-            range = range.wrapping_shl(shift as u32);
-            unsafe {
-                (*br).bits = (*br).bits.wrapping_sub(shift);
-            }
-        }
-        unsafe {
-            (*br).range = range.wrapping_sub(1);
-        }
-        bit_trace(br, label);
+        br.value = br_val;
+        // range >= 1 here, so | 1 doesn't change the result; it lets LLVM skip the zero check
+        // on leading_zeros.
+        let shift = 7 ^ BitsLog2Floor(range | 1);
+        br.range = range.wrapping_shl(shift as u32).wrapping_sub(1);
+        br.bits = pos.wrapping_sub(shift);
         bit as c_int
-    }
+    };
+    bit_trace(br, label);
+    bit
 }
 
 /// Simplified version of vp8_get_bit() for prob=0x80 (note shift is always 1 here).
@@ -340,27 +294,241 @@ pub unsafe fn vp8_get_bit(br: *mut VP8BitReader, prob: c_int, label: *const c_ch
 /// C declaration: (VP8BitReader* WEBP_RESTRICT const br, int v, int prob, const char label[])
 #[inline(always)]
 pub fn vp8_get_signed(br: *mut VP8BitReader, v: c_int, label: *const c_char) -> c_int {
-    if unsafe { (*br).bits } < 0 {
-        vp8_load_new_bytes(br);
-    }
-    {
-        let pos = unsafe { (*br).bits };
+    let res = unsafe {
+        let br = &mut *br;
+        if br.bits < 0 {
+            vp8_load_new_bytes(br);
+        }
+        let pos = br.bits;
         debug_assert!((0..BitT::BITS as c_int).contains(&pos));
-        let split = unsafe { (*br).range } >> 1;
-        let value = unsafe { (*br).value }.wrapping_shr(pos as u32) as RangeT;
+        let split = br.range >> 1;
+        let value = br.value.wrapping_shr(pos as u32) as RangeT;
         let mask = (split as i32).wrapping_sub(value as i32) >> 31; // -1 or 0
         let umask = mask.cast_unsigned();
-        unsafe {
-            (*br).bits = (*br).bits.wrapping_sub(1);
-            // Doing -1 on u32, this is expected to wrap.
-            (*br).range = (*br).range.wrapping_add(umask as RangeT);
-            (*br).range |= 1;
-            (*br).value = (*br)
-                .value
-                .wrapping_sub(((split.wrapping_add(1) & umask) as BitT).wrapping_shl(pos as u32));
+        br.bits = pos.wrapping_sub(1);
+        // Doing -1 on u32, this is expected to wrap.
+        br.range = br.range.wrapping_add(umask as RangeT) | 1;
+        br.value = br
+            .value
+            .wrapping_sub(((split.wrapping_add(1) & umask) as BitT).wrapping_shl(pos as u32));
+        (v ^ mask).wrapping_sub(mask)
+    };
+    bit_trace(br, label);
+    res
+}
+
+/// Branchless renormalization shift for `new_range` in `1..=255` (0 for `>= 128`).
+const VP8_SHIFT_256: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[0] = 7;
+    let mut r = 1usize;
+    while r < 256 {
+        t[r] = (r as u8).leading_zeros() as u8;
+        r += 1;
+    }
+    t
+};
+
+/// Branchless renormalized `range - 1` for `new_range` in `1..=255`: `(new_range << shift) - 1`.
+const VP8_NEW_RANGE_256: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[0] = 127;
+    let mut r = 1usize;
+    while r < 256 {
+        let s = (r as u8).leading_zeros();
+        t[r] = ((r << s) - 1) as u8;
+        r += 1;
+    }
+    t
+};
+
+/// Cold out-of-line refill for `VP8LocalBitReader` (MSB-aligned value representation).
+/// Keeping refill out-of-line avoids duplicating load/bswap/tail logic at every inlined
+/// `get_bit` site and keeps `buf`/`buf_max`/`buf_end`/`eof` out of hot-loop registers.
+#[cold]
+#[inline(never)]
+fn refill_msb(mut value: BitT, mut bits: c_int, br: &mut VP8BitReader) -> (BitT, c_int) {
+    if br.buf < br.buf_max {
+        // SAFETY: `VP8LocalBitReader::from_br` guarantees at least `size_of::<LbitT>()` readable
+        // bytes at `br.buf` whenever `br.buf < br.buf_max`, and `(BITS >> 3) <= size_of::<LbitT>()`.
+        let in_bits = unsafe {
+            let v = ptr::read_unaligned(br.buf.cast::<LbitT>());
+            br.buf = br.buf.add((BITS >> 3) as usize);
+            v
+        };
+        let loaded: BitT = in_bits.to_be() >> (BitT::BITS - BITS);
+        value |= loaded.wrapping_shl((-bits) as u32);
+        bits += BITS as c_int;
+    } else if br.buf < br.buf_end {
+        // SAFETY: `VP8LocalBitReader::from_br` guarantees `br.buf < br.buf_end` points to a live,
+        // readable byte within the bit-reader buffer.
+        let byte = unsafe {
+            let b = *br.buf;
+            br.buf = br.buf.add(1);
+            b
+        } as BitT;
+        value |= byte.wrapping_shl((BITS as c_int - 8 - bits) as u32);
+        bits += 8;
+    } else if br.eof == 0 {
+        bits += 8;
+        br.eof = 1;
+    } else {
+        value = value.wrapping_shr((-bits) as u32);
+        bits = 0;
+    }
+    (value, bits)
+}
+
+/// Register-cached, MSB-aligned local view of `VP8BitReader` for hot entropy-decoding loops.
+///
+/// Maintains `value == canonical_value << (BITS - bits)` so the active 8-bit window always lives
+/// in the top 8 bits of `value` (bits `BITS..(BITS + 8)`), keeping only `(value, range, bits, br)`
+/// live in hot loops while deferring buffer refills to cold out-of-line `refill_msb`.
+pub struct VP8LocalBitReader<'a> {
+    value: BitT,
+    range: u8,
+    bits: c_int,
+    br: &'a mut VP8BitReader,
+}
+
+impl<'a> VP8LocalBitReader<'a> {
+    /// Loads `br`'s state into a local register-cached reader.
+    ///
+    /// # Safety
+    ///
+    /// `br` must hold valid internal bit-reader state (as initialized by `vp8_init_bit_reader`)
+    /// whose buffer pointers (`buf`, `buf_end`, `buf_max`) remain valid for reads for the entire
+    /// lifetime of the returned `VP8LocalBitReader`, with at least `size_of::<LbitT>()` readable
+    /// bytes whenever `buf < buf_max`.
+    #[inline(always)]
+    pub(crate) unsafe fn from_br(br: &'a mut VP8BitReader) -> Self {
+        debug_assert!((-7..=BITS as c_int).contains(&br.bits));
+        debug_assert!(br.range <= 255);
+        let value = br.value.wrapping_shl((BITS as c_int - br.bits) as u32);
+        let range = br.range as u8;
+        let bits = br.bits;
+        Self { value, range, bits, br }
+    }
+
+    /// Constructs a local bit reader from register-passed components.
+    #[inline(always)]
+    pub(crate) fn from_parts(value: BitT, range: u8, bits: c_int, br: &'a mut VP8BitReader) -> Self {
+        Self { value, range, bits, br }
+    }
+
+    /// Packs `(range, bits, res)` into a single `u64` alongside `value` so an out-of-line
+    /// `#[inline(never)]` helper can return `(value, packed)` in two GP registers with zero
+    /// stack spills.
+    #[inline(always)]
+    pub(crate) fn into_packed(self, res: c_int) -> (BitT, u64) {
+        debug_assert!((-128..=127).contains(&self.bits));
+        let packed = (self.range as u64)
+            | (((self.bits as i8 as u8) as u64) << 8)
+            | (((res as u32) as u64) << 16);
+        (self.value, packed)
+    }
+
+    /// Writes the cached state back to the backing `VP8BitReader` in canonical representation.
+    #[inline(always)]
+    pub(crate) fn write_back(self) {
+        self.br.value = self.value.wrapping_shr((BITS as c_int - self.bits) as u32);
+        self.br.range = self.range as RangeT;
+        self.br.bits = self.bits;
+    }
+
+    /// Returns whether the underlying bit reader has hit EOF.
+    #[inline(always)]
+    pub(crate) fn eof(&self) -> c_int {
+        self.br.eof
+    }
+
+    /// Invokes an out-of-line helper passing `(value, range, bits, br, arg)` in registers and
+    /// unpacking `(value, packed)` back into `self` without taking `&mut self`'s address.
+    #[inline(always)]
+    pub(crate) fn call_out_of_line<T>(
+        &mut self,
+        arg: T,
+        f: fn(BitT, u8, c_int, &mut VP8BitReader, T) -> (BitT, u64),
+    ) -> c_int {
+        let (value, packed) = f(self.value, self.range, self.bits, self.br, arg);
+        self.value = value;
+        self.range = packed as u8;
+        self.bits = ((packed >> 8) as u8 as i8) as c_int;
+        ((packed >> 16) as u32) as c_int
+    }
+
+    /// Decodes a single boolean bit with probability `prob` (bit-exact with `vp8_get_bit`),
+    /// branching directly on the decoded bit so control-flow callers (`if`/`while`) skip
+    /// `cmov`, `range - split`, `split + 1`, and `value - bigsplit` on the `bit == 0` path.
+    #[inline(always)]
+    pub(crate) fn get_bit_branch(&mut self, prob: u8) -> bool {
+        if self.bits < 0 {
+            (self.value, self.bits) = refill_msb(self.value, self.bits, self.br);
         }
-        bit_trace(br, label);
-        return (v ^ mask).wrapping_sub(mask);
+        let range = self.range as RangeT;
+        let v8 = (self.value >> BITS) as RangeT;
+        let split = (range * (prob as RangeT)) >> 8;
+        if v8 > split {
+            let new_range = range.wrapping_sub(split);
+            let bigsplit = (split.wrapping_add(1) as BitT) << BITS;
+            let value = self.value.wrapping_sub(bigsplit);
+            let idx = (new_range as usize) & 0xff;
+            let shift = VP8_SHIFT_256[idx] as c_int;
+            self.range = VP8_NEW_RANGE_256[idx];
+            self.value = value.wrapping_shl(shift as u32);
+            self.bits = self.bits.wrapping_sub(shift);
+            true
+        } else {
+            // `range <= 255` and `prob <= 255` implies `split <= 254`, so `split + 1 <= 255`.
+            let idx = (split as usize) + 1;
+            let shift = VP8_SHIFT_256[idx] as c_int;
+            self.range = VP8_NEW_RANGE_256[idx];
+            self.value = self.value.wrapping_shl(shift as u32);
+            self.bits = self.bits.wrapping_sub(shift);
+            false
+        }
+    }
+
+    /// Decodes a single boolean bit with probability `prob` (bit-exact with `vp8_get_bit`).
+    #[inline(always)]
+    pub(crate) fn get_bit(&mut self, prob: u8) -> c_int {
+        if self.bits < 0 {
+            (self.value, self.bits) = refill_msb(self.value, self.bits, self.br);
+        }
+        let range = self.range as RangeT;
+        let v8 = (self.value >> BITS) as RangeT;
+        let split = (range * (prob as RangeT)) >> 8;
+        let split_plus_1 = split.wrapping_add(1);
+        let bit = v8 > split;
+        let new_range = if bit { range.wrapping_sub(split) } else { split_plus_1 };
+        let bigsplit = (split_plus_1 as BitT) << BITS;
+        if bit {
+            self.value = self.value.wrapping_sub(bigsplit);
+        }
+        let idx = (new_range as usize) & 0xff;
+        let shift = VP8_SHIFT_256[idx] as c_int;
+        self.range = VP8_NEW_RANGE_256[idx];
+        self.value = self.value.wrapping_shl(shift as u32);
+        self.bits = self.bits.wrapping_sub(shift);
+        bit as c_int
+    }
+
+    /// Simplified version of `get_bit` for `prob = 0x80` (bit-exact with `vp8_get_signed`).
+    #[inline(always)]
+    pub(crate) fn get_signed(&mut self, v: c_int) -> c_int {
+        if self.bits < 0 {
+            (self.value, self.bits) = refill_msb(self.value, self.bits, self.br);
+        }
+        let range = self.range as RangeT;
+        let split = range >> 1;
+        let v8 = (self.value >> BITS) as RangeT;
+        let mask = (split as i32).wrapping_sub(v8 as i32) >> 31; // -1 if v8 > split, else 0
+        let umask = mask as RangeT;
+        self.bits = self.bits.wrapping_sub(1);
+        self.range = (range.wrapping_add(umask) | 1) as u8;
+        let sub = ((split.wrapping_add(1) & umask) as BitT) << BITS;
+        self.value = self.value.wrapping_sub(sub).wrapping_shl(1);
+        (v ^ mask).wrapping_sub(mask)
     }
 }
 
