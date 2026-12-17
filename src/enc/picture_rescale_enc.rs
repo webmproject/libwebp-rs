@@ -949,6 +949,7 @@ mod tests {
     #[cfg(not(feature = "webp_reduce_size"))]
     #[gtest]
     fn test_web_p_picture_rescale() -> Result<()> {
+        let _lock = crate::dsp::ALPHA_PROC_TEST_LOCK.lock().expect("ALPHA_PROC_TEST_LOCK poisoned");
         unsafe {
             let mut pic = MaybeUninit::<WebPPicture>::zeroed().assume_init();
             verify_that!(webp_picture_init(&mut pic), eq(1))?;

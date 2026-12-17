@@ -8,12 +8,11 @@
 //! Sharp RGB to YUV conversion.
 
 use crate::{
-    set_sharp_yuv_cpu_info, sharp_yuv_cpu_info, sharp_yuv_options_init, sharp_yuv_rgb_to_gray,
-    SharpYuvConversionMatrix, SharpYuvConvertRowUV, SharpYuvConvertRowY, SharpYuvFilterRow,
-    SharpYuvGammaToLinear, SharpYuvInitDsp, SharpYuvInitGammaTables, SharpYuvLinearToGamma,
-    SharpYuvOptions, SharpYuvTransferFunctionType, SharpYuvUpdateChroma709,
-    SharpYuvUpdateChromaSrgb, SharpYuvUpdateRGB, SharpYuvUpdateW709, SharpYuvUpdateWSrgb,
-    SharpYuvUpdateY, VP8CPUInfo, SHARPYUV_VERSION, SHARPYUV_VERSION_MAJOR, SHARPYUV_VERSION_MINOR,
+    set_sharp_yuv_cpu_info, sharp_yuv_cpu_info, sharp_yuv_dsp, sharp_yuv_options_init,
+    sharp_yuv_rgb_to_gray, SharpYuvConversionMatrix, SharpYuvDsp, SharpYuvGammaToLinear,
+    SharpYuvInitDsp, SharpYuvInitGammaTables, SharpYuvLinearToGamma, SharpYuvOptions,
+    SharpYuvTransferFunctionType, VP8CPUInfo, SHARPYUV_VERSION, SHARPYUV_VERSION_MAJOR,
+    SHARPYUV_VERSION_MINOR,
 };
 use libc::{c_int, c_void, free, malloc, memcpy, ptrdiff_t, size_t};
 use std::sync::Mutex;
@@ -82,51 +81,65 @@ fn scale_down(
     SharpYuvLinearToGamma((a + b + c + d + 2) >> 2, bit_depth, transfer_type) as u32
 }
 
+/// # Safety
+///
+/// When `w > 0`:
+/// - `src` must be 2-byte aligned and valid for reads of `3 * w` initialized `FixedYT` (`u16`)
+///   elements within a single live allocation for the duration of the call, with no concurrent
+///   writes.
+/// - `dst` must be 2-byte aligned, disjoint from `src`, and valid for writes of `w` `FixedYT`
+///   (`u16`) elements within a single live allocation for the duration of the call, with no
+///   concurrent reads or writes.
+/// - `dsp` must contain valid `update_w_709` and `update_w_srgb` kernels for the host CPU, and
+///   gamma tables must be initialized via [`SharpYuvInitGammaTables`].
 #[inline(always)]
-fn update_w(
+unsafe fn update_w(
     src: *const FixedYT,
     dst: *mut FixedYT,
     w: c_int,
     bit_depth: c_int,
     transfer_type: SharpYuvTransferFunctionType,
+    dsp: &SharpYuvDsp,
 ) {
     if transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt709
         || transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt601
         || transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt2020_10Bit
         || transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt2020_12Bit
     {
+        // SAFETY: Caller upholds `src`/`dst` bounds, disjointness, and host-CPU validity of `dsp`.
         unsafe {
-            (*&raw const SharpYuvUpdateW709).expect("SharpYuvUpdateW709 must be set")(
-                src, dst, w, bit_depth,
-            );
+            dsp.update_w_709.expect("SharpYuvUpdateW709 must be set")(src, dst, w, bit_depth);
         }
         return;
     }
     if transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb {
+        // SAFETY: Caller upholds `src`/`dst` bounds, disjointness, and host-CPU validity of `dsp`.
         unsafe {
-            (*&raw const SharpYuvUpdateWSrgb).expect("SharpYuvUpdateWSrgb must be set")(
-                src, dst, w, bit_depth,
-            );
+            dsp.update_w_srgb.expect("SharpYuvUpdateWSrgb must be set")(src, dst, w, bit_depth);
         }
         return;
     }
     for i in 0..w {
+        // SAFETY: Caller guarantees `src` is valid for reads of `3 * w` `FixedYT` elements.
         let r = SharpYuvGammaToLinear(
             unsafe { *src.offset(0 * w as isize + i as isize) },
             bit_depth,
             transfer_type,
         );
+        // SAFETY: Caller guarantees `src` is valid for reads of `3 * w` `FixedYT` elements.
         let g = SharpYuvGammaToLinear(
             unsafe { *src.offset(1 * w as isize + i as isize) },
             bit_depth,
             transfer_type,
         );
+        // SAFETY: Caller guarantees `src` is valid for reads of `3 * w` `FixedYT` elements.
         let b = SharpYuvGammaToLinear(
             unsafe { *src.offset(2 * w as isize + i as isize) },
             bit_depth,
             transfer_type,
         );
         let y = sharp_yuv_rgb_to_gray(r as i64, g as i64, b as i64);
+        // SAFETY: Caller guarantees `dst` is valid for writes of `w` `FixedYT` elements.
         unsafe {
             *dst.offset(i as isize) =
                 SharpYuvLinearToGamma(y as u32, bit_depth, transfer_type) as FixedYT;
@@ -141,6 +154,7 @@ unsafe fn update_chroma(
     uv_w: c_int,
     bit_depth: c_int,
     transfer_type: SharpYuvTransferFunctionType,
+    dsp: &SharpYuvDsp,
 ) {
     unsafe {
         if transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt709
@@ -148,13 +162,13 @@ unsafe fn update_chroma(
             || transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt2020_10Bit
             || transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionBt2020_12Bit
         {
-            (*&raw const SharpYuvUpdateChroma709).expect("SharpYuvUpdateChroma709 must be set")(
+            dsp.update_chroma_709.expect("SharpYuvUpdateChroma709 must be set")(
                 src1, src2, dst, uv_w, bit_depth,
             );
             return;
         }
         if transfer_type == SharpYuvTransferFunctionType::SharpYuvTransferFunctionSrgb {
-            (*&raw const SharpYuvUpdateChromaSrgb).expect("SharpYuvUpdateChromaSrgb must be set")(
+            dsp.update_chroma_srgb.expect("SharpYuvUpdateChromaSrgb must be set")(
                 src1, src2, dst, uv_w, bit_depth,
             );
             return;
@@ -300,10 +314,12 @@ unsafe fn interpolate_two_rows(
     mut out1: *mut FixedYT,
     mut out2: *mut FixedYT,
     bit_depth: c_int,
+    dsp: &SharpYuvDsp,
 ) {
     unsafe {
         let uv_w = w >> 1;
         let len = (w - 1) >> 1; // length to filter
+        let filter_row = dsp.filter_row.expect("SharpYuvFilterRow must be set");
         for _ in 0..3 {
             // process each R/G/B segments in turn
             // special boundary case for i==0
@@ -320,15 +336,8 @@ unsafe fn interpolate_two_rows(
                 bit_depth,
             );
 
-            (*&raw const SharpYuvFilterRow).expect("SharpYuvFilterRow must be set")(
-                cur_uv,
-                prev_uv,
-                len,
-                best_y.offset(0 + 1),
-                out1.offset(1),
-                bit_depth,
-            );
-            (*&raw const SharpYuvFilterRow).expect("SharpYuvFilterRow must be set")(
+            filter_row(cur_uv, prev_uv, len, best_y.offset(0 + 1), out1.offset(1), bit_depth);
+            filter_row(
                 cur_uv,
                 next_uv,
                 len,
@@ -375,6 +384,7 @@ unsafe fn convert_wrgb_to_yuv(
     width: c_int,
     height: c_int,
     yuv_matrix: *const SharpYuvConversionMatrix,
+    dsp: &SharpYuvDsp,
 ) -> c_int {
     unsafe {
         let best_uv_base = best_uv;
@@ -383,10 +393,12 @@ unsafe fn convert_wrgb_to_yuv(
         let uv_w = w >> 1;
         let uv_h = h >> 1;
         let sfix = get_precision_shift(rgb_bit_depth);
+        let convert_row_y = dsp.convert_row_y.expect("SharpYuvConvertRowY must be set");
+        let convert_row_uv = dsp.convert_row_uv.expect("SharpYuvConvertRowUV must be set");
 
         best_uv = best_uv_base;
         for j in 0..height {
-            (*&raw const SharpYuvConvertRowY).expect("SharpYuvConvertRowY must be set")(
+            convert_row_y(
                 best_y,
                 best_uv,
                 width,
@@ -405,7 +417,7 @@ unsafe fn convert_wrgb_to_yuv(
         for _ in 0..uv_h {
             // Note r, g and b values here are off by W, but a constant offset on all
             // 3 components doesn't change the value of u and v with a YCbCr matrix.
-            (*&raw const SharpYuvConvertRowUV).expect("SharpYuvConvertRowUV must be set")(
+            convert_row_uv(
                 best_uv,
                 uv_w,
                 (*yuv_matrix).rgb_to_u.as_ptr(),
@@ -494,6 +506,9 @@ unsafe fn do_sharp_argb_to_yuv(
         let mut target_y = target_y_base as *mut FixedYT;
         let mut best_uv = best_uv_base as *mut FixedT;
         let mut target_uv = target_uv_base as *mut FixedT;
+        let dsp = sharp_yuv_dsp();
+        let update_y_fn = dsp.update_y.expect("SharpYuvUpdateY must be set");
+        let update_rgb_fn = dsp.update_rgb.expect("SharpYuvUpdateRGB must be set");
 
         // Import RGB samples to W/RGB representation.
         for j in (0..height).step_by(2) {
@@ -519,9 +534,9 @@ unsafe fn do_sharp_argb_to_yuv(
             store_gray(src1, best_y.offset(0), w);
             store_gray(src2, best_y.offset(w as isize), w);
 
-            update_w(src1, target_y, w, y_bit_depth, transfer_type);
-            update_w(src2, target_y.offset(w as isize), w, y_bit_depth, transfer_type);
-            update_chroma(src1, src2, target_uv, uv_w, y_bit_depth, transfer_type);
+            update_w(src1, target_y, w, y_bit_depth, transfer_type, &dsp);
+            update_w(src2, target_y.offset(w as isize), w, y_bit_depth, transfer_type, &dsp);
+            update_chroma(src1, src2, target_uv, uv_w, y_bit_depth, transfer_type, &dsp);
             memcpy(best_uv.cast(), target_uv.cast(), 3 * uv_w as size_t * size_of::<FixedT>());
             best_y = best_y.offset(2 * w as isize);
             best_uv = best_uv.offset(3 * uv_w as isize);
@@ -556,29 +571,33 @@ unsafe fn do_sharp_argb_to_yuv(
                         src1,
                         src2,
                         y_bit_depth,
+                        &dsp,
                     );
                     prev_uv = cur_uv;
                     cur_uv = next_uv;
                 }
 
-                update_w(src1, best_rgb_y.offset(0 * w as isize), w, y_bit_depth, transfer_type);
-                update_w(src2, best_rgb_y.offset(1 * w as isize), w, y_bit_depth, transfer_type);
-                update_chroma(src1, src2, best_rgb_uv, uv_w, y_bit_depth, transfer_type);
+                update_w(
+                    src1,
+                    best_rgb_y.offset(0 * w as isize),
+                    w,
+                    y_bit_depth,
+                    transfer_type,
+                    &dsp,
+                );
+                update_w(
+                    src2,
+                    best_rgb_y.offset(1 * w as isize),
+                    w,
+                    y_bit_depth,
+                    transfer_type,
+                    &dsp,
+                );
+                update_chroma(src1, src2, best_rgb_uv, uv_w, y_bit_depth, transfer_type, &dsp);
 
                 // update two rows of Y and one row of RGB
-                diff_y_sum += (*&raw const SharpYuvUpdateY).expect("SharpYuvUpdateY must be set")(
-                    target_y,
-                    best_rgb_y,
-                    best_y,
-                    2 * w,
-                    y_bit_depth,
-                );
-                (*&raw const SharpYuvUpdateRGB).expect("SharpYuvUpdateRGB must be set")(
-                    target_uv,
-                    best_rgb_uv,
-                    best_uv,
-                    3 * uv_w,
-                );
+                diff_y_sum += update_y_fn(target_y, best_rgb_y, best_y, 2 * w, y_bit_depth);
+                update_rgb_fn(target_uv, best_rgb_uv, best_uv, 3 * uv_w);
 
                 best_y = best_y.offset(2 * w as isize);
                 best_uv = best_uv.offset(3 * uv_w as isize);
@@ -610,6 +629,7 @@ unsafe fn do_sharp_argb_to_yuv(
             width,
             height,
             yuv_matrix,
+            &dsp,
         );
 
         unsafe fn goto_end(tmp_buffer: *mut u16, ok: c_int) -> c_int {
@@ -636,13 +656,10 @@ static SHARPYUV_LAST_CPUINFO_USED: Mutex<Option<VP8CPUInfo>> = Mutex::new(None);
 ///
 /// # Safety
 ///
-/// - Any non-`None` callback passed via `Some(Some(f))` (or already stored in
-///   [`sharp_yuv_cpu_info`] when `cpu_info_func` is `None`) must be a valid
-///   `extern "C"` function pointer safe to call with any `CPUFeature` without
-///   re-entering [`SharpYuvInit`], and must only report CPU features supported
-///   by the host CPU.
-/// - Callers must not change the active CPU-info callback via `cpu_info_func` while a conversion
-///   (`SharpYuvConvert` / `SharpYuvConvertWithOptions`) is in progress.
+/// - Any non-`None` callback passed via `Some(Some(f))` (or already stored via
+///   [`SharpYuvInit`] when `cpu_info_func` is `None`) must be a valid `extern "C"` function
+///   pointer safe to call with any `CPUFeature` without re-entering [`SharpYuvInit`], and must
+///   only report CPU features supported by the host CPU.
 unsafe fn sharp_yuv_init_internal(cpu_info_func: Option<VP8CPUInfo>) {
     let mut last_cpuinfo_used =
         SHARPYUV_LAST_CPUINFO_USED.lock().unwrap_or_else(|e| e.into_inner());
@@ -662,11 +679,10 @@ unsafe fn sharp_yuv_init_internal(cpu_info_func: Option<VP8CPUInfo>) {
     }
 
     *last_cpuinfo_used = None;
-    // SAFETY: `SHARPYUV_LAST_CPUINFO_USED` serializes DSP hook writes across init
-    // calls; the caller guarantees `cur_cpu_info` (returned by
-    // `sharp_yuv_cpu_info()`) is valid to invoke, only reports CPU features
-    // supported by the host CPU, and no in-progress conversion is concurrently
-    // reading DSP hooks across a callback change.
+    // SAFETY: `SHARPYUV_LAST_CPUINFO_USED` serializes init calls and `SHARP_YUV_DSP` (`RwLock`)
+    // synchronizes table publication against concurrent `SharpYuvConvert` readers; the caller
+    // guarantees `cur_cpu_info` (returned by `sharp_yuv_cpu_info()`) is valid to invoke without
+    // re-entering `SharpYuvInit` and only reports CPU features supported by the host CPU.
     unsafe {
         SharpYuvInitDsp();
     }
@@ -685,8 +701,6 @@ unsafe fn sharp_yuv_init_internal(cpu_info_func: Option<VP8CPUInfo>) {
 /// If `cpu_info_func` is `Some(f)`, `f` must be a valid `extern "C"` function
 /// pointer safe to call with any `CPUFeature` without re-entering
 /// `SharpYuvInit`, and must only report CPU features supported by the host CPU.
-/// Callers must not change the active CPU-info callback via `SharpYuvInit` while
-/// a conversion is in progress.
 #[unsafe(export_name = prefix!(SharpYuvInit))]
 pub unsafe extern "C" fn SharpYuvInit(cpu_info_func: VP8CPUInfo) {
     // SAFETY: `SharpYuvInit` forwards `cpu_info_func` under the caller `# Safety` contract.
@@ -731,8 +745,8 @@ pub unsafe extern "C" fn SharpYuvInit(cpu_info_func: VP8CPUInfo) {
 ///
 /// Channel pointers and `yuv_matrix` must be valid for reads/writes of their
 /// respective buffer sizes. Callers must ensure any callback stored via
-/// [`SharpYuvInit`] is valid to invoke, and must not change the active
-/// CPU-info callback via [`SharpYuvInit`] while a conversion is in progress.
+/// [`SharpYuvInit`] is valid to invoke without re-entering [`SharpYuvInit`] and
+/// only reports CPU features supported by the host CPU.
 #[unsafe(export_name = prefix!(SharpYuvConvert))]
 pub unsafe extern "C" fn SharpYuvConvert(
     r_ptr: *const c_void,
@@ -811,9 +825,8 @@ pub unsafe extern "C" fn SharpYuvOptionsInitInternal(
 ///
 /// Channel pointers, `options`, and `(*options).yuv_matrix` must be valid for
 /// reads/writes of their respective buffer sizes. Callers must ensure any
-/// callback stored via [`SharpYuvInit`] is valid to invoke, and must not change
-/// the active CPU-info callback via [`SharpYuvInit`] while a conversion is in
-/// progress.
+/// callback stored via [`SharpYuvInit`] is valid to invoke without re-entering
+/// [`SharpYuvInit`] and only reports CPU features supported by the host CPU.
 #[unsafe(export_name = prefix!(SharpYuvConvertWithOptions))]
 pub unsafe extern "C" fn SharpYuvConvertWithOptions(
     r_ptr: *const c_void,
@@ -921,8 +934,9 @@ pub unsafe extern "C" fn SharpYuvConvertWithOptions(
     // Pass `None` so `sharp_yuv_init_internal` reads the active CPU-info callback
     // under the lock without overwriting it.
     // SAFETY: Initialization is serialized by `SHARPYUV_LAST_CPUINFO_USED`, and
-    // the caller guarantees the active CPU-info callback is valid and is not
-    // concurrently changed via `SharpYuvInit`.
+    // the caller guarantees any active CPU-info callback is valid to invoke
+    // without re-entering `SharpYuvInit` and only reports CPU features
+    // supported by the host CPU.
     unsafe {
         sharp_yuv_init_internal(None);
     }
@@ -1124,9 +1138,14 @@ mod tests {
                     }
                 });
             }
-            for _ in 0..50 {
+            extern "C" fn no_features_cpu_info(_feature: CPUFeature) -> c_int {
+                0
+            }
+            for i in 0..50 {
+                let cpu_info: VP8CPUInfo =
+                    if i % 2 == 0 { Some(no_features_cpu_info) } else { None };
                 unsafe {
-                    SharpYuvInit(None);
+                    SharpYuvInit(cpu_info);
                 }
             }
         });

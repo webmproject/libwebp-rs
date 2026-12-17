@@ -418,10 +418,13 @@ fn bits_entropy_refine(entropy: &VP8LBitEntropy) -> u64 {
     };
 
     {
-        let mut min_limit =
-            (2 * entropy.sum as u64 - entropy.max_val as u64) << LOG_2_PRECISION_BITS;
-        min_limit =
-            div_round((mix * min_limit + (1000 - mix) * entropy.entropy) as i64, 1000) as u64;
+        let mut min_limit = (2u32.wrapping_mul(entropy.sum).wrapping_sub(entropy.max_val) as u64)
+            << LOG_2_PRECISION_BITS;
+        min_limit = div_round(
+            mix.wrapping_mul(min_limit).wrapping_add((1000 - mix).wrapping_mul(entropy.entropy))
+                as i64 as i128,
+            1000i128,
+        ) as i64 as u64;
         if entropy.entropy < min_limit {
             min_limit
         } else {
@@ -430,10 +433,10 @@ fn bits_entropy_refine(entropy: &VP8LBitEntropy) -> u64 {
     }
 }
 
-/// Returns the entropy for the symbols in the input array.
-pub unsafe fn vp8l_bits_entropy(array: *const u32, n: c_int) -> u64 {
-    let mut entropy: VP8LBitEntropy = unsafe { mem::zeroed() };
-    VP8LBitsEntropyUnrefined(array, n, &mut entropy);
+/// Returns the entropy for the symbols in the input slice.
+pub fn vp8l_bits_entropy(array: &[u32]) -> u64 {
+    let mut entropy = VP8LBitEntropy::default();
+    VP8LBitsEntropyUnrefined(array, &mut entropy);
     bits_entropy_refine(&entropy)
 }
 

@@ -253,8 +253,7 @@ unsafe fn analyze_entropy(
             (*histo).category[HistoIx::HistoAlphaPred as usize][0] += 1;
 
             for i in 0..HistoIx::HistoTotal as usize {
-                entropy_comp[i] =
-                    vp8l_bits_entropy((*histo).category[i].as_ptr(), NUM_BUCKETS as c_int) as u64;
+                entropy_comp[i] = vp8l_bits_entropy(&(*histo).category[i]);
             }
             entropy[EntropyIx::Direct as usize] = entropy_comp[HistoIx::HistoAlpha as usize]
                 + entropy_comp[HistoIx::HistoRed as usize]

@@ -359,16 +359,36 @@ pub unsafe fn webp_encoding_set_error(pic: *const WebPPicture, error: WebPEncodi
     0
 }
 
+/// Reports encoding progress via `(*pic).progress_hook` when `percent` advances.
+///
+/// # Safety
+///
+/// - `pic` must be non-null, aligned, and valid for reads of a live `WebPPicture` (including an
+///   initialized `error_code`), and writable for `(*pic).error_code` if the hook requests an
+///   abort, for the duration of this call with no concurrent access from other threads.
+/// - If `(*pic).progress_hook` is `Some(hook)`, the caller must ensure any hook-specific
+///   preconditions on `(*pic).user_data` and `pic` hold for the duration of `hook(percent, pic)`,
+///   and that `hook(percent, pic)` does not free, alias, or invalidate `pic` or `percent_store`, or
+///   concurrently read/write `(*pic).error_code`.
+/// - If `percent_store` is non-null, it must be aligned, initialized, and exclusively writable for
+///   the duration of this call.
 #[must_use]
 pub unsafe fn webp_report_progress(
     pic: *const WebPPicture,
     percent: c_int,
     percent_store: *mut c_int,
 ) -> c_int {
+    // SAFETY: Caller guarantees `percent_store` is aligned, initialized, and exclusively writable
+    // when non-null for the duration of this call.
     if !percent_store.is_null() && percent != unsafe { *percent_store } {
+        // SAFETY: `percent_store` was checked non-null above and is exclusively writable for this call.
         unsafe { *percent_store = percent };
+        // SAFETY: Caller guarantees `pic` is a non-null, aligned, live `WebPPicture` for this call,
+        // and any hook-specific preconditions on `(*pic).user_data` and `pic` hold across `hook`.
         if unsafe { (*pic).progress_hook }.is_some_and(|hook| unsafe { hook(percent, pic) } == 0) {
             // user abort requested
+            // SAFETY: `pic` remains non-null, aligned, readable for initialized `error_code`, and
+            // writable for `error_code` without having been invalidated by `hook` returning `0`.
             return unsafe {
                 webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorUserAbort)
             };

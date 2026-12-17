@@ -177,6 +177,7 @@ mod tests {
 
     #[gtest]
     fn test_init_alpha_processing_sse41() -> Result<()> {
+        let _lock = crate::dsp::ALPHA_PROC_TEST_LOCK.lock().expect("ALPHA_PROC_TEST_LOCK poisoned");
         unsafe {
             WebPExtractAlpha = None;
             WebPInitAlphaProcessingSSE41();

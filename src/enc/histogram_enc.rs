@@ -174,15 +174,21 @@ mod tests {
 
     #[gtest]
     fn test_bits_entropy() -> Result<()> {
-        unsafe {
-            let data: [u32; 5] = [10, 20, 30, 40, 50];
-            let entropy = vp8l_bits_entropy(data.as_ptr(), data.len() as c_int);
-            verify_eq!(entropy, 2704389153)?;
+        let data: [u32; 5] = [10, 20, 30, 40, 50];
+        let entropy = vp8l_bits_entropy(&data);
+        verify_eq!(entropy, 2704389153)?;
 
-            let data_zeros: [u32; 3] = [0, 0, 0];
-            let entropy_zeros = vp8l_bits_entropy(data_zeros.as_ptr(), data_zeros.len() as c_int);
-            verify_eq!(entropy_zeros, 0)?;
-        }
+        let data_zeros: [u32; 3] = [0, 0, 0];
+        let entropy_zeros = vp8l_bits_entropy(&data_zeros);
+        verify_eq!(entropy_zeros, 0)?;
+
+        // Safe callers can pass huge counts whose u32 sum wraps; match C uint32_t wrapping
+        // without panicking in debug builds.
+        verify_eq!(vp8l_bits_entropy(&[u32::MAX, 2, 1]), 18_444_438_230_754_210_690)?;
+        verify_eq!(
+            vp8l_bits_entropy(&[0x4000_0000, 0x4000_0000, 0x4000_0000]),
+            18_438_995_579_886_139_204
+        )?;
         Ok(())
     }
 }

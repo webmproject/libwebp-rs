@@ -7,14 +7,12 @@
 //
 //! Speed-critical functions for Sharp YUV.
 
+use crate::SharpYuvDsp;
 #[cfg(target_feature = "neon")]
 use crate::{
     gamma_tables, sharp_yuv_clip16, sharp_yuv_convert_component, sharp_yuv_rgb_to_gray,
-    SharpYuvConvertRowUV, SharpYuvConvertRowY, SharpYuvFilterRow, SharpYuvGammaToLinear,
-    SharpYuvLinearToGamma, SharpYuvTransferFunctionType, SharpYuvUpdateChroma709,
-    SharpYuvUpdateChromaSrgb, SharpYuvUpdateRGB, SharpYuvUpdateW709, SharpYuvUpdateWSrgb,
-    SharpYuvUpdateY, SHARPYUV_GAMMA_TO_LINEAR_BITS, SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS,
-    SHARPYUV_YUV_FIX,
+    SharpYuvGammaToLinear, SharpYuvLinearToGamma, SharpYuvTransferFunctionType,
+    SHARPYUV_GAMMA_TO_LINEAR_BITS, SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS, SHARPYUV_YUV_FIX,
 };
 #[cfg(target_feature = "neon")]
 use libc::{c_int, c_void};
@@ -806,23 +804,32 @@ unsafe fn sharp_yuv_update_chroma_srgb_neon(
 
 //------------------------------------------------------------------------------
 
+/// Installs NEON Sharp YUV DSP kernels into `dsp`.
+///
+/// # Safety
+///
+/// Callers must ensure the CPU supports NEON before invoking any function pointer installed into
+/// `dsp`.
 #[cfg(target_feature = "neon")]
-pub unsafe fn InitSharpYuvNEON() {
-    unsafe {
-        SharpYuvUpdateY = Some(sharp_yuv_update_y_neon);
-        SharpYuvUpdateRGB = Some(sharp_yuv_update_rgb_neon);
-        SharpYuvFilterRow = Some(sharp_yuv_filter_row_neon);
-        SharpYuvUpdateW709 = Some(sharp_yuv_update_w_709_neon);
-        SharpYuvUpdateChroma709 = Some(sharp_yuv_update_chroma_709_neon);
-        SharpYuvUpdateWSrgb = Some(sharp_yuv_update_w_srgb_neon);
-        SharpYuvUpdateChromaSrgb = Some(sharp_yuv_update_chroma_srgb_neon);
-        SharpYuvConvertRowY = Some(sharp_yuv_convert_row_y_neon);
-        SharpYuvConvertRowUV = Some(sharp_yuv_convert_row_uv_neon);
-    }
+pub(crate) unsafe fn InitSharpYuvNEON(dsp: &mut SharpYuvDsp) {
+    dsp.update_y = Some(sharp_yuv_update_y_neon);
+    dsp.update_rgb = Some(sharp_yuv_update_rgb_neon);
+    dsp.filter_row = Some(sharp_yuv_filter_row_neon);
+    dsp.update_w_709 = Some(sharp_yuv_update_w_709_neon);
+    dsp.update_chroma_709 = Some(sharp_yuv_update_chroma_709_neon);
+    dsp.update_w_srgb = Some(sharp_yuv_update_w_srgb_neon);
+    dsp.update_chroma_srgb = Some(sharp_yuv_update_chroma_srgb_neon);
+    dsp.convert_row_y = Some(sharp_yuv_convert_row_y_neon);
+    dsp.convert_row_uv = Some(sharp_yuv_convert_row_uv_neon);
 }
 
+/// No-op NEON DSP initializer when NEON is not enabled at compile time.
+///
+/// # Safety
+///
+/// Matches the `neon` signature; safe to call on any target.
 #[cfg(not(target_feature = "neon"))]
-pub fn InitSharpYuvNEON() {}
+pub(crate) unsafe fn InitSharpYuvNEON(_dsp: &mut SharpYuvDsp) {}
 
 #[cfg(test)]
 #[cfg(target_feature = "neon")]

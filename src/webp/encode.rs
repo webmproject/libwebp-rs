@@ -266,7 +266,19 @@ pub struct WebPMemoryWriter {
 /// Progress hook, called from time to time to report progress. It can return
 /// false to request an abort of the encoding process, or true otherwise if
 /// everything is OK.
-pub type WebPProgressHook = extern "C" fn(c_int, *const WebPPicture) -> c_int;
+///
+/// # Safety
+///
+/// The encoder guarantees that `picture` passed to a `WebPProgressHook` is
+/// non-null, aligned, and valid for reads of a live `WebPPicture` carrying the
+/// caller-configured `user_data` (in `anim_encode`, `picture` may be a view of
+/// the encoder's internal canvas copy with the same `user_data`). Any stronger
+/// preconditions required by the hook (such as dereferencing
+/// `(*picture).user_data` as a pointer or mutating state through it) must be
+/// upheld by the code that installs `WebPPicture::progress_hook` and calls an
+/// encoding entry point (`WebPEncode`, `WebPAnimEncoderAdd`, etc.).
+pub type WebPProgressHook =
+    unsafe extern "C" fn(percent: c_int, picture: *const WebPPicture) -> c_int;
 
 /// Color spaces.
 #[repr(C)]

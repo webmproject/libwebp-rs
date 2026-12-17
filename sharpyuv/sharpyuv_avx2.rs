@@ -9,14 +9,12 @@
 
 #![allow(edition_2024_expr_fragment_specifier)]
 
+use crate::SharpYuvDsp;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::{
     gamma_tables, sharp_yuv_clip16, sharp_yuv_convert_component, sharp_yuv_rgb_to_gray,
-    SharpYuvConvertRowUV, SharpYuvConvertRowY, SharpYuvFilterRow, SharpYuvGammaToLinear,
-    SharpYuvLinearToGamma, SharpYuvTransferFunctionType, SharpYuvUpdateChroma709,
-    SharpYuvUpdateChromaSrgb, SharpYuvUpdateRGB, SharpYuvUpdateW709, SharpYuvUpdateWSrgb,
-    SharpYuvUpdateY, SHARPYUV_GAMMA_TO_LINEAR_BITS, SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS,
-    SHARPYUV_YUV_FIX,
+    SharpYuvGammaToLinear, SharpYuvLinearToGamma, SharpYuvTransferFunctionType,
+    SHARPYUV_GAMMA_TO_LINEAR_BITS, SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS, SHARPYUV_YUV_FIX,
 };
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use libc::{c_int, c_void};
@@ -907,23 +905,32 @@ unsafe fn sharp_yuv_update_chroma_srgb_avx2(
 
 //------------------------------------------------------------------------------
 
+/// Installs AVX2 Sharp YUV DSP kernels into `dsp`.
+///
+/// # Safety
+///
+/// Callers must ensure the CPU supports AVX2 before invoking any function pointer installed into
+/// `dsp`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub unsafe fn InitSharpYuvAVX2() {
-    unsafe {
-        SharpYuvUpdateY = Some(sharp_yuv_update_y_avx2);
-        SharpYuvUpdateRGB = Some(sharp_yuv_update_rgb_avx2);
-        SharpYuvFilterRow = Some(sharp_yuv_filter_row_avx2);
-        SharpYuvConvertRowY = Some(sharp_yuv_convert_row_y_avx2);
-        SharpYuvConvertRowUV = Some(sharp_yuv_convert_row_uv_avx2);
-        SharpYuvUpdateW709 = Some(sharp_yuv_update_w_709_avx2);
-        SharpYuvUpdateChroma709 = Some(sharp_yuv_update_chroma_709_avx2);
-        SharpYuvUpdateWSrgb = Some(sharp_yuv_update_w_srgb_avx2);
-        SharpYuvUpdateChromaSrgb = Some(sharp_yuv_update_chroma_srgb_avx2);
-    }
+pub(crate) unsafe fn InitSharpYuvAVX2(dsp: &mut SharpYuvDsp) {
+    dsp.update_y = Some(sharp_yuv_update_y_avx2);
+    dsp.update_rgb = Some(sharp_yuv_update_rgb_avx2);
+    dsp.filter_row = Some(sharp_yuv_filter_row_avx2);
+    dsp.convert_row_y = Some(sharp_yuv_convert_row_y_avx2);
+    dsp.convert_row_uv = Some(sharp_yuv_convert_row_uv_avx2);
+    dsp.update_w_709 = Some(sharp_yuv_update_w_709_avx2);
+    dsp.update_chroma_709 = Some(sharp_yuv_update_chroma_709_avx2);
+    dsp.update_w_srgb = Some(sharp_yuv_update_w_srgb_avx2);
+    dsp.update_chroma_srgb = Some(sharp_yuv_update_chroma_srgb_avx2);
 }
 
+/// No-op AVX2 DSP initializer on non-x86 architectures.
+///
+/// # Safety
+///
+/// Matches the x86 signature; safe to call on any target.
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-pub fn InitSharpYuvAVX2() {}
+pub(crate) unsafe fn InitSharpYuvAVX2(_dsp: &mut SharpYuvDsp) {}
 
 #[cfg(test)]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

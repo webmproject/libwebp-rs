@@ -7,8 +7,7 @@
 //
 //! Speed-critical functions for Sharp YUV.
 
-#[cfg(target_feature = "sse2")]
-use crate::{SharpYuvFilterRow, SharpYuvUpdateRGB, SharpYuvUpdateY};
+use crate::SharpYuvDsp;
 #[cfg(target_feature = "sse2")]
 use libc::c_int;
 #[cfg(target_feature = "sse2")]
@@ -241,17 +240,26 @@ unsafe fn sharp_yuv_filter_row_sse2(
 
 //------------------------------------------------------------------------------
 
+/// Installs SSE2 Sharp YUV DSP kernels into `dsp`.
+///
+/// # Safety
+///
+/// Callers must ensure the CPU supports SSE2 before invoking any function pointer installed into
+/// `dsp`.
 #[cfg(target_feature = "sse2")]
-pub unsafe fn InitSharpYuvSSE2() {
-    unsafe {
-        SharpYuvUpdateY = Some(sharp_yuv_update_y_sse2);
-        SharpYuvUpdateRGB = Some(sharp_yuv_update_rgb_sse2);
-        SharpYuvFilterRow = Some(sharp_yuv_filter_row_sse2);
-    }
+pub(crate) unsafe fn InitSharpYuvSSE2(dsp: &mut SharpYuvDsp) {
+    dsp.update_y = Some(sharp_yuv_update_y_sse2);
+    dsp.update_rgb = Some(sharp_yuv_update_rgb_sse2);
+    dsp.filter_row = Some(sharp_yuv_filter_row_sse2);
 }
 
+/// No-op SSE2 DSP initializer when SSE2 is not enabled at compile time.
+///
+/// # Safety
+///
+/// Matches the `sse2` signature; safe to call on any target.
 #[cfg(not(target_feature = "sse2"))]
-pub fn InitSharpYuvSSE2() {}
+pub(crate) unsafe fn InitSharpYuvSSE2(_dsp: &mut SharpYuvDsp) {}
 
 #[cfg(test)]
 #[cfg(target_feature = "sse2")]

@@ -980,39 +980,25 @@ fn shannon_entropy_rust(x: &[u32]) -> u64 {
     vp8l_fast_s_log2(sum_x).wrapping_sub(retval)
 }
 
-pub fn VP8LBitEntropyInit(entropy: *mut VP8LBitEntropy) {
-    unsafe {
-        (*entropy).entropy = 0;
-        (*entropy).sum = 0;
-        (*entropy).nonzeros = 0;
-        (*entropy).max_val = 0;
-        (*entropy).nonzero_code = VP8L_NON_TRIVIAL_SYM as u32;
-    }
+/// Initializes `entropy` with zeroed counters and `VP8L_NON_TRIVIAL_SYM`.
+pub fn VP8LBitEntropyInit(entropy: &mut VP8LBitEntropy) {
+    *entropy = VP8LBitEntropy { nonzero_code: VP8L_NON_TRIVIAL_SYM as u32, ..Default::default() };
 }
 
-pub fn VP8LBitsEntropyUnrefined(
-    array: *const u32, // WEBP_RESTRICT
-    n: c_int,
-    entropy: *mut VP8LBitEntropy, // WEBP_RESTRICT
-) {
+/// Computes unrefined bit entropy and summary statistics for `array`.
+pub fn VP8LBitsEntropyUnrefined(array: &[u32], entropy: &mut VP8LBitEntropy) {
     VP8LBitEntropyInit(entropy);
 
-    for i in 0..n {
-        unsafe {
-            if *array.add(i as usize) != 0 {
-                (*entropy).sum += *array.add(i as usize);
-                (*entropy).nonzero_code = i as u32;
-                (*entropy).nonzeros += 1;
-                (*entropy).entropy += vp8l_fast_s_log2(*array.add(i as usize));
-                if (*entropy).max_val < *array.add(i as usize) {
-                    (*entropy).max_val = *array.add(i as usize);
-                }
-            }
+    for (i, &val) in array.iter().enumerate() {
+        if val != 0 {
+            entropy.sum = entropy.sum.wrapping_add(val);
+            entropy.nonzero_code = i as u32;
+            entropy.nonzeros += 1;
+            entropy.entropy = entropy.entropy.wrapping_add(vp8l_fast_s_log2(val));
+            entropy.max_val = entropy.max_val.max(val);
         }
     }
-    unsafe {
-        (*entropy).entropy = vp8l_fast_s_log2((*entropy).sum) - (*entropy).entropy;
-    }
+    entropy.entropy = vp8l_fast_s_log2(entropy.sum).wrapping_sub(entropy.entropy);
 }
 
 #[inline(always)]
@@ -1725,6 +1711,59 @@ mod tests {
 
         // Slow-path log2 >= 256 helper can be checked directly without touching global DSP tables.
         expect_eq!(fast_slog2_slow_rust(256), 256u64 * (8u64 << LOG_2_PRECISION_BITS));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_bit_entropy_init_and_unrefined() -> Result<()> {
+        let expected_empty =
+            VP8LBitEntropy { nonzero_code: VP8L_NON_TRIVIAL_SYM as u32, ..Default::default() };
+        let mut entropy =
+            VP8LBitEntropy { entropy: 123, sum: 45, nonzeros: 6, max_val: 78, nonzero_code: 9 };
+        VP8LBitEntropyInit(&mut entropy);
+        expect_eq!(entropy, expected_empty);
+
+        entropy.sum = 99;
+        VP8LBitsEntropyUnrefined(&[], &mut entropy);
+        expect_eq!(entropy, expected_empty);
+
+        VP8LBitsEntropyUnrefined(&[0, 0, 0], &mut entropy);
+        expect_eq!(entropy, expected_empty);
+
+        VP8LBitsEntropyUnrefined(&[0, 5, 0], &mut entropy);
+        expect_eq!(
+            entropy,
+            VP8LBitEntropy { entropy: 0, sum: 5, nonzeros: 1, max_val: 5, nonzero_code: 1 }
+        );
+
+        // Expected: kSLog2Table[10] - (kSLog2Table[3] + kSLog2Table[5] + kSLog2Table[2])
+        // = 278_663_526 - (39_886_887 + 97_388_723 + 16_777_216) = 124_610_700.
+        VP8LBitsEntropyUnrefined(&[3, 5, 0, 2], &mut entropy);
+        expect_eq!(
+            entropy,
+            VP8LBitEntropy {
+                entropy: 124_610_700,
+                sum: 10,
+                nonzeros: 3,
+                max_val: 5,
+                nonzero_code: 3,
+            }
+        );
+
+        // Unsigned sum wraps modulo 2^32 and matches C wrapping uint64_t subtraction.
+        let expected_wrap =
+            0u64.wrapping_sub(vp8l_fast_s_log2(u32::MAX).wrapping_add(vp8l_fast_s_log2(2)));
+        VP8LBitsEntropyUnrefined(&[u32::MAX, 2], &mut entropy);
+        expect_eq!(
+            entropy,
+            VP8LBitEntropy {
+                entropy: expected_wrap,
+                sum: 1,
+                nonzeros: 2,
+                max_val: u32::MAX,
+                nonzero_code: 1,
+            }
+        );
         Ok(())
     }
 }

@@ -861,13 +861,34 @@ fn apply_resize_mode(
 
 //------------------------------------------------------------------------------
 
-// TODO(b/425837989): This is a safe fn but unsound: it dereferences `picture` and reads
-// `(*picture).user_data` as a C string, and a safe caller could pass a forged or null pointer.
-// Make WebPProgressHook an unsafe extern "C" fn type and mark this unsafe.
-extern "C" fn progress_report(percent: c_int, picture: *const WebPPicture) -> c_int {
-    // SAFETY: `picture` is a valid `WebPPicture` whose `user_data` was set to `in_file` (a valid
-    // NUL-terminated C string) when `!quiet`.
-    let name = unsafe { CStr::from_ptr((*picture).user_data.cast::<c_char>()) };
+/// `WebPProgressHook` callback that prints encoding progress to `stderr`.
+///
+/// # Safety
+///
+/// - When `picture` is non-null, it must be properly aligned for `WebPPicture`, point within a
+///   single live allocation, and be valid for reads of `(*picture).user_data` with no concurrent
+///   writes to `(*picture).user_data` for the duration of this call.
+/// - When `picture` is non-null and `(*picture).user_data` is non-null, `(*picture).user_data`
+///   must point to a NUL-terminated C string within a single live allocation of at most
+///   `isize::MAX` bytes, valid for reads and not mutated by any alias for the duration of this
+///   call.
+unsafe extern "C" fn progress_report(percent: c_int, picture: *const WebPPicture) -> c_int {
+    // Rust-only hardening (not in `cwebp.c`): guard null `picture` and `user_data`.
+    if picture.is_null() {
+        return 1;
+    }
+    // SAFETY: `picture` was checked non-null above. By this function's `# Safety` contract,
+    // `picture` is properly aligned for `WebPPicture`, valid for reads of `(*picture).user_data`
+    // within a single live allocation, and not concurrently written during this call.
+    let user_data = unsafe { (*picture).user_data };
+    if user_data.is_null() {
+        return 1;
+    }
+    // SAFETY: `user_data` was checked non-null above, and `c_char` has alignment 1. By this
+    // function's `# Safety` contract, `user_data` points to a NUL-terminated C string within a
+    // single live allocation of at most `isize::MAX` bytes, valid for reads and unmutated for
+    // the duration of `name` (used only by `eprint_bytes` before returning).
+    let name = unsafe { CStr::from_ptr(user_data.cast::<c_char>()) };
     eprint_bytes("[", name.to_bytes(), &format!("]: {percent:3} %      \r"));
     let _ = io::stderr().flush();
     1 // all ok
@@ -1831,7 +1852,9 @@ unsafe fn cwebp_main_inner(
     if verbose != 0 {
         stop_watch.reset();
     }
-    // SAFETY: `config` is validated and `picture` holds valid input planes, writer, and stats.
+    // SAFETY: `config` is validated, `picture` holds valid input planes, writer, and stats, and
+    // when `picture.progress_hook` is `Some(progress_report)` (`quiet == 0`), `picture.user_data`
+    // is `in_file` (a valid NUL-terminated C string from `argv` alive for this call).
     if unsafe { WebPEncode(config, picture) } == 0 {
         let err_code = picture.error_code as usize;
         let err_msg = ERROR_MESSAGES.get(err_code).copied().unwrap_or("UNKNOWN_ERROR");
@@ -2104,6 +2127,22 @@ fn img_io_read_file(filename: &CStr, data: &mut *const u8, data_size: &mut size_
 
 /// Writes `prefix`, raw `bytes` (without UTF-8 lossy replacement), and `suffix` to `stderr`.
 fn eprint_bytes(prefix: &str, bytes: &[u8], suffix: &str) {
+    #[cfg(test)]
+    {
+        let captured = TEST_STDERR.with(|buf| {
+            if let Some(vec) = buf.borrow_mut().as_mut() {
+                vec.extend_from_slice(prefix.as_bytes());
+                vec.extend_from_slice(bytes);
+                vec.extend_from_slice(suffix.as_bytes());
+                true
+            } else {
+                false
+            }
+        });
+        if captured {
+            return;
+        }
+    }
     let mut stderr = io::stderr().lock();
     let _ = stderr.write_all(prefix.as_bytes());
     let _ = stderr.write_all(bytes);
@@ -2113,6 +2152,7 @@ fn eprint_bytes(prefix: &str, bytes: &[u8], suffix: &str) {
 #[cfg(test)]
 thread_local! {
     static TEST_STDOUT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    static TEST_STDERR: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Writes formatted help/version text to `stdout`, ignoring `EPIPE` errors so closed-pipe callers
@@ -2679,7 +2719,77 @@ mod tests {
         expect_eq!((w, h), (0, 100));
     }
 
+    #[gtest]
+    fn progress_report_handles_null_and_valid_pointers() {
+        let (ret_null_pic, stderr_null_pic) = capture_stderr_bytes(|| {
+            // SAFETY: `progress_report` explicitly checks for null `picture` before dereferencing.
+            unsafe { progress_report(25, ptr::null()) }
+        });
+        expect_eq!(ret_null_pic, 1);
+        expect_eq!(stderr_null_pic, b"");
+
+        let mut pic = WebPPicture::default();
+        expect_eq!(webp_picture_init(&raw mut pic), 1);
+        pic.user_data = ptr::null_mut();
+        let (ret_null_data, stderr_null_data) = capture_stderr_bytes(|| {
+            // SAFETY: `pic` is an initialized `WebPPicture` with null `user_data`.
+            unsafe { progress_report(50, &raw const pic) }
+        });
+        expect_eq!(ret_null_data, 1);
+        expect_eq!(stderr_null_data, b"");
+
+        let name = c"progress_test.yuv";
+        pic.user_data = name.as_ptr().cast_mut().cast::<c_void>();
+        let (ret_valid, stderr_valid) = capture_stderr_bytes(|| {
+            // SAFETY: `pic` is valid for reads and `pic.user_data` points to the live
+            // NUL-terminated C string `name` for the duration of the call.
+            unsafe { progress_report(100, &raw const pic) }
+        });
+        expect_eq!(ret_valid, 1);
+        expect_eq!(stderr_valid, b"[progress_test.yuv]: 100 %      \r");
+    }
+
+    #[gtest]
+    fn progress_flag_without_quiet_succeeds() -> Result<()> {
+        let tmp_dir = temp_dir();
+        let yuv_path = tmp_dir.join("unit_test_progress_4x4.yuv");
+        let out_path = tmp_dir.join("unit_test_progress.webp");
+        fs::write(&yuv_path, &[128u8; 24])?;
+
+        let (code, stderr_bytes) = capture_stderr_bytes(|| {
+            run_cwebp(&[
+                "cwebp",
+                "-progress",
+                "-s",
+                "4",
+                "4",
+                yuv_path.to_str().expect("temp yuv_path should be valid UTF-8"),
+                "-o",
+                out_path.to_str().expect("temp out_path should be valid UTF-8"),
+            ])
+        });
+        expect_eq!(code, EXIT_SUCCESS);
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        expect_that!(stderr_text.as_ref(), contains_substring("unit_test_progress_4x4.yuv"));
+        expect_that!(stderr_text.as_ref(), contains_substring("100 %"));
+        let webp_bytes = fs::read(&out_path)?;
+        expect_eq!(webp_dimensions(&webp_bytes), (4, 4));
+
+        let _ = fs::remove_file(&yuv_path);
+        let _ = fs::remove_file(&out_path);
+        Ok(())
+    }
+
     // Test Utilities
+
+    fn capture_stderr_bytes<R>(f: impl FnOnce() -> R) -> (R, Vec<u8>) {
+        TEST_STDERR.with(|buf| {
+            *buf.borrow_mut() = Some(Vec::new());
+        });
+        let result = f();
+        let bytes = TEST_STDERR.with(|buf| buf.borrow_mut().take().unwrap_or_default());
+        (result, bytes)
+    }
 
     fn run_cwebp(args: &[&str]) -> c_int {
         // `-noasm` makes `cwebp_main` overwrite the global `VP8GetCPUInfo`, which the DSP init of

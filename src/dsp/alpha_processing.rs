@@ -197,7 +197,17 @@ pub static mut WebPMultRow: Option<
 //------------------------------------------------------------------------------
 // Generic per-plane calls
 
-/// Same a WebPMultARGBRow(), but for several rows.
+/// Same as `WebPMultARGBRow()`, but for several rows.
+///
+/// # Safety
+///
+/// When `ptr` is non-null, `width > 0`, and `num_rows > 0`, the caller must ensure:
+/// - `WebPMultARGBRow` is `Some(...)` (for example via `WebPInitAlphaProcessing()`), its
+///   initialization happens-before this call, no thread concurrently mutates `WebPMultARGBRow`,
+///   and the installed function pointer is safe to call under the row preconditions below.
+/// - Each row `r` in `0..num_rows` at `ptr.offset(r as isize * stride as isize)` is `u32`-aligned,
+///   valid for reads and writes of `width` initialized `u32` values within one allocation
+///   (all offsets within `isize::MAX`), and unaliased for the call.
 pub unsafe fn WebPMultARGBRows(
     mut ptr: *mut u8,
     stride: c_int,
@@ -205,16 +215,37 @@ pub unsafe fn WebPMultARGBRows(
     num_rows: c_int,
     inverse: c_int,
 ) {
-    unsafe {
-        for n in 0..num_rows {
-            debug_assert!(webp_is_aligned::<u32>(ptr));
-            WebPMultARGBRow.expect("WebPMultARGBRow is not set!")(ptr.cast(), width, inverse);
-            ptr = ptr.offset(stride as isize);
+    if ptr.is_null() || width <= 0 || num_rows <= 0 {
+        return;
+    }
+    // SAFETY: `# Safety` guarantees `WebPMultARGBRow` initialization happened-before this call and
+    // no thread concurrently mutates `WebPMultARGBRow`.
+    let mult_argb_row =
+        unsafe { *&raw const WebPMultARGBRow }.expect("WebPMultARGBRow is not set!");
+    for n in 0..num_rows {
+        debug_assert!(webp_is_aligned::<u32>(ptr));
+        // SAFETY: `# Safety` guarantees `mult_argb_row` is safe to call and row `n` is
+        // `u32`-aligned, valid for reads/writes of `width` initialized `u32`s, and unaliased.
+        unsafe { mult_argb_row(ptr.cast(), width, inverse) };
+        if n + 1 < num_rows {
+            // SAFETY: `n + 1 < num_rows` ensures row `n + 1` lies within the same allocation.
+            ptr = unsafe { ptr.offset(stride as isize) };
         }
     }
 }
 
-/// Same a WebPMultRow(), but for several 'num_rows' rows.
+/// Same as `WebPMultRow()`, but for several `num_rows` rows.
+///
+/// # Safety
+///
+/// When `ptr` and `alpha` are non-null, `width > 0`, and `num_rows > 0`, the caller must ensure:
+/// - `WebPMultRow` is `Some(...)` (for example via `WebPInitAlphaProcessing()`), its
+///   initialization happens-before this call, no thread concurrently mutates `WebPMultRow`, and
+///   the installed function pointer is safe to call under the row preconditions below.
+/// - Each row `r` in `0..num_rows` of `ptr` (`stride`) and `alpha` (`alpha_stride`) is valid for
+///   reads/writes (`ptr`) and reads (`alpha`) of `width` initialized `u8` bytes within one
+///   allocation per buffer (all offsets within `isize::MAX`), disjoint (`WEBP_RESTRICT`), and
+///   unaliased for the call.
 pub unsafe fn WebPMultRows(
     mut ptr: *mut u8, // WEBP_RESTRICT
     stride: c_int,
@@ -224,11 +255,21 @@ pub unsafe fn WebPMultRows(
     num_rows: c_int,
     inverse: c_int,
 ) {
-    unsafe {
-        for n in 0..num_rows {
-            WebPMultRow.expect("WebPMultRow is not set!")(ptr, alpha, width, inverse);
-            ptr = ptr.offset(stride as isize);
-            alpha = alpha.offset(alpha_stride as isize);
+    if ptr.is_null() || alpha.is_null() || width <= 0 || num_rows <= 0 {
+        return;
+    }
+    // SAFETY: `# Safety` guarantees `WebPMultRow` initialization happened-before this call and no
+    // thread concurrently mutates `WebPMultRow`.
+    let mult_row = unsafe { *&raw const WebPMultRow }.expect("WebPMultRow is not set!");
+    for n in 0..num_rows {
+        // SAFETY: `# Safety` guarantees `mult_row` is safe to call and row `n` of `ptr`/`alpha` is
+        // valid for `width` initialized `u8` bytes, disjoint, and unaliased.
+        unsafe { mult_row(ptr, alpha, width, inverse) };
+        if n + 1 < num_rows {
+            // SAFETY: `n + 1 < num_rows` ensures row `n + 1` of `ptr` lies in the same allocation.
+            ptr = unsafe { ptr.offset(stride as isize) };
+            // SAFETY: `n + 1 < num_rows` ensures row `n + 1` of `alpha` lies in the same allocation.
+            alpha = unsafe { alpha.offset(alpha_stride as isize) };
         }
     }
 }
@@ -266,6 +307,13 @@ mod premultiply_non_dithered {
         }) as u8
     }
 
+    /// Premultiplies RGBA/BGRA/ARGB pixels in place across `h` strided rows.
+    ///
+    /// # Safety
+    ///
+    /// When `!WEBP_NEON_OMIT_C_CODE`, `rgba` is non-null, `w > 0`, and `h > 0`, every row `r` in
+    /// `0..h` at `rgba.offset(r as isize * stride as isize)` must be valid for reads/writes of
+    /// `4 * w` initialized `u8` bytes within one allocation and unaliased for the call.
     pub(crate) unsafe fn apply_alpha_multiply_rust(
         mut rgba: *mut u8,
         alpha_first: c_int,
@@ -273,26 +321,36 @@ mod premultiply_non_dithered {
         mut h: c_int,
         stride: c_int,
     ) {
-        unsafe {
-            if !WEBP_NEON_OMIT_C_CODE {
-                while h > 0 {
-                    h -= 1;
-                    let rgb = rgba.add(if alpha_first != 0 { 1 } else { 0 });
-                    let alpha = rgba.add(if alpha_first != 0 { 0 } else { 3 });
-                    for i in 0..w {
-                        let a = *alpha.add(4 * i as usize);
-                        if a != 0xff {
-                            let mult = multiplier(a as u32);
-                            *rgb.add(4 * i as usize + 0) =
-                                premultiply(*rgb.add(4 * i as usize + 0), mult);
-                            *rgb.add(4 * i as usize + 1) =
-                                premultiply(*rgb.add(4 * i as usize + 1), mult);
-                            *rgb.add(4 * i as usize + 2) =
-                                premultiply(*rgb.add(4 * i as usize + 2), mult);
-                        }
+        if WEBP_NEON_OMIT_C_CODE || rgba.is_null() || w <= 0 || h <= 0 {
+            return;
+        }
+        while h > 0 {
+            h -= 1;
+            // SAFETY: `w > 0` ensures at least 4 bytes in the row, so `0`/`1` stays in bounds.
+            let rgb = unsafe { rgba.add(if alpha_first != 0 { 1 } else { 0 }) };
+            // SAFETY: `w > 0` ensures at least 4 bytes in the row, so `0`/`3` stays in bounds.
+            let alpha = unsafe { rgba.add(if alpha_first != 0 { 0 } else { 3 }) };
+            for i in 0..w {
+                let off = 4 * i as usize;
+                // SAFETY: `i < w` keeps `off` within the row's `4 * w` bytes.
+                let alpha_ptr = unsafe { alpha.add(off) };
+                // SAFETY: `alpha_ptr` points to an initialized `u8` in the row.
+                let a = unsafe { *alpha_ptr };
+                if a != 0xff {
+                    let mult = multiplier(a as u32);
+                    for ch in 0..3 {
+                        // SAFETY: `i < w` and `ch < 3` keep `off + ch` within the row.
+                        let p = unsafe { rgb.add(off + ch) };
+                        // SAFETY: `p` points to an initialized channel byte in the row.
+                        let val = unsafe { *p };
+                        // SAFETY: `p` is valid for writes and unaliased per `# Safety`.
+                        unsafe { *p = premultiply(val, mult) };
                     }
-                    rgba = rgba.offset(stride as isize);
                 }
+            }
+            if h > 0 {
+                // SAFETY: `h > 0` ensures another row exists within the same allocation.
+                rgba = unsafe { rgba.offset(stride as isize) };
             }
         }
     }
@@ -320,6 +378,13 @@ fn multiply(x: u8, m: u32) -> u8 {
     ((x as u32 * m) >> 16) as u8
 }
 
+/// Premultiplies RGBA4444 pixels in place across `h` strided rows.
+///
+/// # Safety
+///
+/// `rg_byte_pos` must be `0` or `1`. When `rgba4444` is non-null, `w > 0`, and `h > 0`, every row
+/// `r` in `0..h` at `rgba4444.offset(r as isize * stride as isize)` must be valid for reads/writes
+/// of `2 * w` initialized `u8` bytes within one allocation and unaliased for the call.
 #[inline(always)]
 unsafe fn apply_alpha_multiply4444_rust(
     mut rgba4444: *mut u8,
@@ -328,35 +393,63 @@ unsafe fn apply_alpha_multiply4444_rust(
     stride: c_int,
     rg_byte_pos: c_int, /* 0 or 1 */
 ) {
-    unsafe {
-        while h > 0 {
-            h -= 1;
-            for i in 0..w {
-                let rg = *rgba4444.add((2 * i + rg_byte_pos) as usize);
-                let ba = *rgba4444.add((2 * i + (rg_byte_pos ^ 1)) as usize);
-                let a = ba & 0x0f;
-                let mult = multiplier(a);
-                let r = multiply(dither_hi(rg), mult);
-                let g = multiply(dither_lo(rg), mult);
-                let b = multiply(dither_hi(ba), mult);
-                *rgba4444.add((2 * i + rg_byte_pos) as usize) = (r & 0xf0) | ((g >> 4) & 0x0f);
-                *rgba4444.add((2 * i + (rg_byte_pos ^ 1)) as usize) = (b & 0xf0) | a;
-            }
-            rgba4444 = rgba4444.offset(stride as isize);
+    debug_assert!(rg_byte_pos == 0 || rg_byte_pos == 1);
+    if rgba4444.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let rg_pos = rg_byte_pos as usize;
+    let ba_pos = (rg_byte_pos ^ 1) as usize;
+    while h > 0 {
+        h -= 1;
+        for i in 0..w {
+            let off = 2 * i as usize;
+            // SAFETY: `i < w` and `rg_pos <= 1` keep `off + rg_pos < 2 * w`.
+            let rg_ptr = unsafe { rgba4444.add(off + rg_pos) };
+            // SAFETY: `i < w` and `ba_pos <= 1` keep `off + ba_pos < 2 * w`.
+            let ba_ptr = unsafe { rgba4444.add(off + ba_pos) };
+            // SAFETY: `rg_ptr` points to an initialized `u8` in the row.
+            let rg = unsafe { *rg_ptr };
+            // SAFETY: `ba_ptr` points to an initialized `u8` in the row.
+            let ba = unsafe { *ba_ptr };
+            let a = ba & 0x0f;
+            let mult = multiplier(a);
+            let r = multiply(dither_hi(rg), mult);
+            let g = multiply(dither_lo(rg), mult);
+            let b = multiply(dither_hi(ba), mult);
+            // SAFETY: `rg_ptr` is valid for writes and unaliased per `# Safety`.
+            unsafe { *rg_ptr = (r & 0xf0) | ((g >> 4) & 0x0f) };
+            // SAFETY: `ba_ptr` is valid for writes and unaliased per `# Safety`.
+            unsafe { *ba_ptr = (b & 0xf0) | a };
+        }
+        if h > 0 {
+            // SAFETY: `h > 0` ensures another row exists within the same allocation.
+            rgba4444 = unsafe { rgba4444.offset(stride as isize) };
         }
     }
 }
 
-unsafe fn apply_alpha_multiply_16b_rust(rgba4444: *mut u8, w: c_int, mut h: c_int, stride: c_int) {
-    unsafe {
-        if cfg!(feature = "webp_swap_16bit_csp") {
-            apply_alpha_multiply4444_rust(rgba4444, w, h, stride, 1);
-        } else {
-            apply_alpha_multiply4444_rust(rgba4444, w, h, stride, 0);
-        }
-    }
+/// Premultiplies 16-bit RGBA4444 pixels in place across `h` strided rows.
+///
+/// # Safety
+///
+/// When `rgba4444` is non-null, `w > 0`, and `h > 0`, every row `r` in `0..h` at
+/// `rgba4444.offset(r as isize * stride as isize)` must be valid for reads/writes of `2 * w`
+/// initialized `u8` bytes within one allocation and unaliased for the call.
+unsafe fn apply_alpha_multiply_16b_rust(rgba4444: *mut u8, w: c_int, h: c_int, stride: c_int) {
+    let rg_byte_pos = if cfg!(feature = "webp_swap_16bit_csp") { 1 } else { 0 };
+    // SAFETY: `rg_byte_pos` is `0` or `1`, and `rgba4444` satisfies `# Safety`.
+    unsafe { apply_alpha_multiply4444_rust(rgba4444, w, h, stride, rg_byte_pos) };
 }
 
+/// Dispatches `alpha` bytes into every 4th byte of `dst`; returns `1` if any alpha != `0xff`.
+///
+/// # Safety
+///
+/// When `!WEBP_NEON_OMIT_C_CODE`, `alpha` and `dst` are non-null, `width > 0`, and `height > 0`,
+/// the caller must ensure each row `r` in `0..height` of `alpha` (`alpha_stride`) is valid for
+/// reads of `width` initialized `u8` bytes, each row `r` of `dst` (`dst_stride`) is valid for `u8`
+/// writes at `4 * i` (`i < width`), each buffer stays within one allocation, and the two ranges
+/// are disjoint (`WEBP_RESTRICT`) and unaliased.
 unsafe fn dispatch_alpha_rust(
     mut alpha: *const u8, // WEBP_RESTRICT
     alpha_stride: c_int,
@@ -365,27 +458,42 @@ unsafe fn dispatch_alpha_rust(
     mut dst: *mut u8, // WEBP_RESTRICT
     dst_stride: c_int,
 ) -> c_int {
-    unsafe {
-        if !WEBP_NEON_OMIT_C_CODE {
-            let mut alpha_mask = 0xff;
-
-            for j in 0..height {
-                for i in 0..width {
-                    let alpha_value = *alpha.add(i as usize);
-                    *dst.add(4 * i as usize) = alpha_value;
-                    alpha_mask &= alpha_value;
-                }
-                alpha = alpha.offset(alpha_stride as isize);
-                dst = dst.offset(dst_stride as isize);
-            }
-
-            (alpha_mask != 0xff) as c_int
-        } else {
-            0
+    if WEBP_NEON_OMIT_C_CODE || alpha.is_null() || dst.is_null() || width <= 0 || height <= 0 {
+        return 0;
+    }
+    let mut alpha_mask = 0xff;
+    for j in 0..height {
+        for i in 0..width {
+            // SAFETY: `i < width` stays within row `j` of `alpha`.
+            let alpha_ptr = unsafe { alpha.add(i as usize) };
+            // SAFETY: `alpha_ptr` points to an initialized `u8` within the row.
+            let alpha_value = unsafe { *alpha_ptr };
+            // SAFETY: `i < width` stays within row `j` of `dst`.
+            let dst_ptr = unsafe { dst.add(4 * i as usize) };
+            // SAFETY: `dst_ptr` is valid for writes and disjoint from `alpha` per `# Safety`.
+            unsafe { *dst_ptr = alpha_value };
+            alpha_mask &= alpha_value;
+        }
+        if j + 1 < height {
+            // SAFETY: `j + 1 < height` ensures row `j + 1` of `alpha` lies in the same allocation.
+            alpha = unsafe { alpha.offset(alpha_stride as isize) };
+            // SAFETY: `j + 1 < height` ensures row `j + 1` of `dst` lies in the same allocation.
+            dst = unsafe { dst.offset(dst_stride as isize) };
         }
     }
+    (alpha_mask != 0xff) as c_int
 }
 
+/// Writes `alpha` bytes into the green channel of `dst` (`u32`), zeroing A/R/B.
+/// `dst_stride` is in `u32` units.
+///
+/// # Safety
+///
+/// When `!WEBP_NEON_OMIT_C_CODE`, `alpha` and `dst` are non-null, `width > 0`, and `height > 0`,
+/// the caller must ensure each row `r` in `0..height` of `alpha` (`alpha_stride`) is valid for
+/// reads of `width` initialized `u8` bytes, each row `r` of `dst` (`dst_stride` `u32`s) is
+/// `u32`-aligned and valid for `width` `u32` writes within one allocation, and the two ranges are
+/// disjoint (`WEBP_RESTRICT`) and unaliased.
 unsafe fn dispatch_alpha_to_green_rust(
     mut alpha: *const u8, // WEBP_RESTRICT
     alpha_stride: c_int,
@@ -394,20 +502,38 @@ unsafe fn dispatch_alpha_to_green_rust(
     mut dst: *mut u32, // WEBP_RESTRICT
     dst_stride: c_int,
 ) {
-    unsafe {
-        if !WEBP_NEON_OMIT_C_CODE {
-            for j in 0..height {
-                for i in 0..width {
-                    *dst.add(i as usize) = (*alpha.add(i as usize) as u32) << 8;
-                    // leave A/R/B channels zero'd.
-                }
-                alpha = alpha.offset(alpha_stride as isize);
-                dst = dst.offset(dst_stride as isize);
-            }
+    if WEBP_NEON_OMIT_C_CODE || alpha.is_null() || dst.is_null() || width <= 0 || height <= 0 {
+        return;
+    }
+    for j in 0..height {
+        for i in 0..width {
+            // SAFETY: `i < width` stays within row `j` of `alpha`.
+            let alpha_ptr = unsafe { alpha.add(i as usize) };
+            // SAFETY: `alpha_ptr` points to an initialized `u8` within the row.
+            let alpha_value = unsafe { *alpha_ptr };
+            // SAFETY: `i < width` stays within row `j` of `dst`.
+            let dst_ptr = unsafe { dst.add(i as usize) };
+            // SAFETY: `dst_ptr` is `u32`-aligned, writable, and disjoint from `alpha` per `# Safety`.
+            unsafe { *dst_ptr = (alpha_value as u32) << 8 };
+        }
+        if j + 1 < height {
+            // SAFETY: `j + 1 < height` ensures row `j + 1` of `alpha` lies in the same allocation.
+            alpha = unsafe { alpha.offset(alpha_stride as isize) };
+            // SAFETY: `j + 1 < height` ensures row `j + 1` of `dst` lies in the same allocation.
+            dst = unsafe { dst.offset(dst_stride as isize) };
         }
     }
 }
 
+/// Extracts alpha bytes from every 4th byte of `argb` into `alpha`; returns `1` if all are `0xff`.
+///
+/// # Safety
+///
+/// When `!WEBP_NEON_OMIT_C_CODE`, `argb` and `alpha` are non-null, `width > 0`, and `height > 0`,
+/// each row `r` in `0..height` of `argb` (`argb_stride`) must be valid for initialized `u8` reads
+/// at `4 * i` (`i < width`), each row `r` of `alpha` (`alpha_stride`) must be valid for `width`
+/// `u8` writes within one allocation, and the two ranges must be disjoint (`WEBP_RESTRICT`) and
+/// unaliased.
 unsafe fn extract_alpha_rust(
     mut argb: *const u8, // WEBP_RESTRICT
     argb_stride: c_int,
@@ -416,24 +542,33 @@ unsafe fn extract_alpha_rust(
     mut alpha: *mut u8, // WEBP_RESTRICT
     alpha_stride: c_int,
 ) -> c_int {
-    unsafe {
-        if !WEBP_NEON_OMIT_C_CODE {
-            let mut alpha_mask = 0xff;
-
-            for j in 0..height {
-                for i in 0..width {
-                    let alpha_value = *argb.add(4 * i as usize);
-                    *alpha.add(i as usize) = alpha_value;
-                    alpha_mask &= alpha_value;
-                }
-                argb = argb.offset(argb_stride as isize);
-                alpha = alpha.offset(alpha_stride as isize);
-            }
-            (alpha_mask == 0xff) as c_int
-        } else {
-            0
+    if WEBP_NEON_OMIT_C_CODE {
+        return 0;
+    }
+    if argb.is_null() || alpha.is_null() || width <= 0 || height <= 0 {
+        return 1;
+    }
+    let mut alpha_mask = 0xff;
+    for j in 0..height {
+        for i in 0..width {
+            // SAFETY: `i < width` stays within row `j` of `argb`.
+            let argb_ptr = unsafe { argb.add(4 * i as usize) };
+            // SAFETY: `argb_ptr` points to an initialized `u8` within the row.
+            let alpha_value = unsafe { *argb_ptr };
+            // SAFETY: `i < width` stays within row `j` of `alpha`.
+            let alpha_ptr = unsafe { alpha.add(i as usize) };
+            // SAFETY: `alpha_ptr` is valid for writes and disjoint from `argb` per `# Safety`.
+            unsafe { *alpha_ptr = alpha_value };
+            alpha_mask &= alpha_value;
+        }
+        if j + 1 < height {
+            // SAFETY: `j + 1 < height` ensures row `j + 1` of `argb` lies in the same allocation.
+            argb = unsafe { argb.offset(argb_stride as isize) };
+            // SAFETY: `j + 1 < height` ensures row `j + 1` of `alpha` lies in the same allocation.
+            alpha = unsafe { alpha.offset(alpha_stride as isize) };
         }
     }
+    (alpha_mask == 0xff) as c_int
 }
 
 unsafe fn extract_green_rust(
@@ -687,3 +822,160 @@ webp_dsp_init_func!(webp_init_alpha_processing, {
         debug_assert!((*&raw const WebPAlphaReplace).is_some());
     }
 });
+
+#[cfg(test)]
+pub(crate) static ALPHA_PROC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use std::ptr;
+
+    #[gtest]
+    fn test_mult_argb_rows_and_mult_rows_tight_strides() -> Result<()> {
+        let _lock = ALPHA_PROC_TEST_LOCK.lock().expect("ALPHA_PROC_TEST_LOCK poisoned");
+        // SAFETY: `ALPHA_PROC_TEST_LOCK` serializes all `webp_rs_test` DSP init/access cases.
+        unsafe { WebPInitAlphaProcessing() };
+        let mut pos = [0xffffffffu32, 0x80202020, 0, 0, 0x00ffffff, 0x80202020];
+        let mut neg = [0x80202020u32, 0x00ffffff, 0, 0, 0x80202020, 0xffffffff];
+        let mut one = [0x80101010u32, 0xffffffff];
+        // SAFETY: Lock held; `pos`/`neg` hold 2 rows (+-16B), `one` 1 row; guards return early.
+        unsafe {
+            WebPMultARGBRows(pos.as_mut_ptr().cast(), 16, 2, 2, 0);
+            WebPMultARGBRows(neg.as_mut_ptr().add(4).cast(), -16, 2, 2, 0);
+            WebPMultARGBRows(one.as_mut_ptr().cast(), 4096, 2, 1, 1);
+            WebPMultARGBRows(ptr::null_mut(), 16, 2, 2, 0);
+            WebPMultARGBRows(one.as_mut_ptr().cast(), 4096, 0, 2, 0);
+            WebPMultARGBRows(one.as_mut_ptr().cast(), 4096, 2, 0, 0);
+        }
+        verify_eq!(pos, [0xffffffff, 0x80101010, 0, 0, 0, 0x80101010])?;
+        verify_eq!(neg, [0x80101010, 0, 0, 0, 0x80101010, 0xffffffff])?;
+        verify_eq!(one, [0x80202020, 0xffffffff])?;
+
+        let mut px = [0x20u8, 0x33, 0x44, 0, 0, 0x20, 0x55, 0x66];
+        let alpha = [128u8, 255, 0, 0, 128, 0, 255];
+        let mut neg_px = [0x10u8, 0x55, 0x66, 0, 0, 0x10, 0x33, 0];
+        let neg_a = [128u8, 255, 128, 0, 128, 255, 128];
+        let mut row1 = [0x20u8, 0x77, 0x88];
+        let row1_a = [128u8, 255, 0];
+        // SAFETY: Lock held; disjoint initialized rows (+-5/+-4) or 1 row (`row1`); guards return.
+        unsafe {
+            WebPMultRows(px.as_mut_ptr(), 5, alpha.as_ptr(), 4, 3, 2, 0);
+            WebPMultRows(neg_px.as_mut_ptr().add(5), -5, neg_a.as_ptr().add(4), -4, 3, 2, 1);
+            WebPMultRows(row1.as_mut_ptr(), 4096, row1_a.as_ptr(), 4096, 3, 1, 0);
+            WebPMultRows(ptr::null_mut(), 4, row1_a.as_ptr(), 4, 3, 2, 0);
+            WebPMultRows(row1.as_mut_ptr(), 4, ptr::null(), 4, 3, 2, 0);
+            WebPMultRows(row1.as_mut_ptr(), 4096, row1_a.as_ptr(), 4096, 0, 2, 0);
+            WebPMultRows(row1.as_mut_ptr(), 4096, row1_a.as_ptr(), 4096, 3, 0, 0);
+        }
+        verify_eq!(px, [0x10, 0x33, 0, 0, 0, 0x10, 0, 0x66])?;
+        verify_eq!(neg_px, [0x20, 0x55, 0xcb, 0, 0, 0x20, 0x33, 0])?;
+        verify_eq!(row1, [0x10, 0x77, 0])?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_apply_alpha_multiply_tight_strides_and_guards() -> Result<()> {
+        if !WEBP_NEON_OMIT_C_CODE {
+            use premultiply_non_dithered::apply_alpha_multiply_rust as mult_rust;
+            let mut rgba = [
+                0x40, 0x80, 0xff, 0x80, 0x40, 0x80, 0xff, 0xff, 0, 0, 0, 0, 0x40, 0x80, 0xff, 0,
+                0x20, 0x40, 0x60, 0x80,
+            ];
+            // SAFETY: `rgba` holds 2 rows of 8 bytes at stride 12.
+            unsafe { mult_rust(rgba.as_mut_ptr(), 0, 2, 2, 12) };
+            verify_eq!(
+                rgba,
+                [
+                    0x20, 0x40, 0x80, 0x80, 0x40, 0x80, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+                    0x20, 0x30, 0x80
+                ]
+            )?;
+
+            let mut neg = [0x80u8, 0x40, 0x80, 0xff, 0, 0, 0, 0, 0xff, 0x11, 0x22, 0x33];
+            // SAFETY: Base at offset 8 holds 1 pixel (4B) at offset 0 and 1 pixel at offset -8.
+            unsafe {
+                let b = neg.as_mut_ptr().add(8);
+                mult_rust(b, 1, 1, 2, -8);
+                mult_rust(ptr::null_mut(), 0, 1, 1, 4);
+                mult_rust(b, 0, 0, 2, 99);
+                mult_rust(b, 0, 1, 0, 99);
+            }
+            verify_eq!(neg, [0x80, 0x20, 0x40, 0x80, 0, 0, 0, 0, 0xff, 0x11, 0x22, 0x33])?;
+        }
+
+        let (a, b, hi) = if cfg!(feature = "webp_swap_16bit_csp") {
+            ([0x88u8, 0x84], [0x48u8, 0x42], [0, 0x12, 0, 0x34])
+        } else {
+            ([0x84u8, 0x88], [0x42u8, 0x48], [0x12, 0, 0x34, 0])
+        };
+        let mut buf16 = [a[0], a[1], hi[0], hi[1], 0, 0, a[0], a[1], hi[2], hi[3]];
+        let mult16 = apply_alpha_multiply_16b_rust;
+        // SAFETY: `buf16` holds 2 rows of 2 RGBA4444 pixels (4B/row) at stride 6.
+        unsafe { mult16(buf16.as_mut_ptr(), 2, 2, 6) };
+        verify_eq!(buf16, [b[0], b[1], 0, 0, 0, 0, b[0], b[1], 0, 0])?;
+
+        let mut neg16 = [a[0], a[1], 0, 0, hi[0], hi[1]];
+        // SAFETY: Base at offset 4 holds 2 rows of 1 pixel at stride -4; null/zero args are no-ops.
+        unsafe {
+            mult16(neg16.as_mut_ptr().add(4), 1, 2, -4);
+            mult16(ptr::null_mut(), 1, 1, 2);
+            mult16(neg16.as_mut_ptr(), 0, 2, 64);
+            mult16(neg16.as_mut_ptr(), 1, 0, 64);
+        }
+        verify_eq!(neg16, [b[0], b[1], 0, 0, 0, 0])?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_dispatch_and_extract_alpha_tight_strides_and_guards() -> Result<()> {
+        if WEBP_NEON_OMIT_C_CODE {
+            return Ok(());
+        }
+        let (da, ex, dg) = (dispatch_alpha_rust, extract_alpha_rust, dispatch_alpha_to_green_rust);
+        let alpha_in = [0xffu8, 0x80, 0, 0, 0xff, 0xff];
+        let mut rgba = [0x11u8; 20];
+        // SAFETY: `rgba.add(3)` reaches exact end `rgba[19]` for 2 rows of 2 pixels at stride 12.
+        verify_eq!(unsafe { da(alpha_in.as_ptr(), 4, 2, 2, rgba.as_mut_ptr().add(3), 12) }, 1)?;
+        let got = [rgba[3], rgba[7], rgba[15], rgba[19], rgba[0], rgba[18]];
+        verify_eq!(got, [0xff, 0x80, 0xff, 0xff, 0x11, 0x11])?;
+
+        let mut alpha_out = [0u8; 6];
+        // SAFETY: `rgba.add(3)` and `alpha_out` are disjoint and hold 2 rows at strides 12 and 4.
+        verify_eq!(unsafe { ex(rgba.as_ptr().add(3), 12, 2, 2, alpha_out.as_mut_ptr(), 4) }, 0)?;
+        verify_eq!(alpha_out, [0xff, 0x80, 0, 0, 0xff, 0xff])?;
+
+        let opaque_in = [0xffu8, 0, 0, 0xff];
+        let mut neg_rgba = [0x22u8; 16];
+        let mut neg_out = [0u8; 4];
+        // SAFETY: Negative-stride round-trip stays within `opaque_in`, `neg_rgba`, and `neg_out`.
+        unsafe {
+            let r_p = neg_rgba.as_mut_ptr().add(12);
+            verify_eq!(da(opaque_in.as_ptr().add(3), -3, 1, 2, r_p, -12), 0)?;
+            verify_eq!(ex(r_p, -12, 1, 2, neg_out.as_mut_ptr().add(3), -3), 1)?;
+            verify_eq!(da(ptr::null(), 4, 1, 1, rgba.as_mut_ptr(), 4), 0)?;
+            verify_eq!(da(alpha_in.as_ptr(), 4, 1, 0, ptr::null_mut(), 4), 0)?;
+            verify_eq!(ex(ptr::null(), 4, 1, 1, alpha_out.as_mut_ptr(), 4), 1)?;
+            verify_eq!(ex(rgba.as_ptr(), 4, 0, 1, ptr::null_mut(), 4), 1)?;
+        }
+        verify_eq!(neg_out, [0xff, 0, 0, 0xff])?;
+
+        let mut dst_g = [0xffffffffu32; 6];
+        // SAFETY: `alpha_in` (6B) and `dst_g` (6 u32s) hold 2 rows at strides 4B and 4 u32s.
+        unsafe { dg(alpha_in.as_ptr(), 4, 2, 2, dst_g.as_mut_ptr(), 4) };
+        verify_eq!(dst_g, [0xff00, 0x8000, 0xffffffff, 0xffffffff, 0xff00, 0xff00])?;
+
+        let mut neg_g = [0xffffffffu32; 6];
+        // SAFETY: Bases at offsets 4 and 4 stay in bounds for 2 rows at strides -4B and -4 u32s.
+        unsafe {
+            dg(alpha_in.as_ptr().add(4), -4, 2, 2, neg_g.as_mut_ptr().add(4), -4);
+            dg(ptr::null(), 4, 2, 2, dst_g.as_mut_ptr(), 4);
+            dg(alpha_in.as_ptr(), 4, 2, 2, ptr::null_mut(), 4);
+            dg(alpha_in.as_ptr(), 4, 0, 2, dst_g.as_mut_ptr(), 99);
+            dg(alpha_in.as_ptr(), 4, 2, 0, dst_g.as_mut_ptr(), 99);
+        }
+        verify_eq!(neg_g, [0xff00, 0x8000, 0xffffffff, 0xffffffff, 0xff00, 0xff00])?;
+        Ok(())
+    }
+}
