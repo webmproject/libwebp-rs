@@ -676,6 +676,21 @@ unsafe fn ReadPNGInternal(
 /// If 'keep_alpha' is true and the PNG has an alpha channel, the output is RGBA
 /// or YUVA. Otherwise, alpha channel is dropped and output is RGB or YUV.
 /// Returns true on success.
+///
+/// # Safety
+///
+/// - `data` must be null, or valid for reads of `data_size` bytes, without
+///   concurrent mutation, for the duration of the call.
+/// - `pic` must be null, or point to an aligned, initialized, exclusively
+///   accessible `WebPPicture` that is valid for `WebPPictureImportRGB` and
+///   `WebPPictureImportRGBA`, which free and replace the buffers it owns: any
+///   buffers it owns must have been allocated by libwebp (e.g. by
+///   `WebPPictureAlloc` or an earlier import).
+/// - `metadata` must be null, or point to an aligned, initialized (e.g. with
+///   `MetadataInit`), exclusively accessible `Metadata` whose payloads are each
+///   null or a buffer allocated by `libc::malloc`, since they are freed on
+///   failure.
+/// - `pic` and `metadata` must not overlap each other or `data`.
 #[cfg(feature = "have_png")]
 #[unsafe(export_name = prefix!(ReadPNG))]
 pub unsafe extern "C" fn ReadPNG(
@@ -688,9 +703,22 @@ pub unsafe extern "C" fn ReadPNG(
     if pic.is_null() {
         return 0;
     }
+    // SAFETY: `pic` is non-null (checked above), and the caller guarantees the
+    // `# Safety` preconditions on `data`, `pic` and `metadata` that
+    // `ReadPNGInternal` relies on. `width_out` and `height_out` are null, so
+    // they are not written.
     unsafe { ReadPNGInternal(data, data_size, pic, keep_alpha, metadata, null_mut(), null_mut()) }
 }
 
+/// Reads a PNG header from 'data', returning the 'width' and 'height'.
+/// Returns true on success.
+///
+/// # Safety
+///
+/// - `data` must be null, or valid for reads of `data_size` bytes, without
+///   concurrent mutation, for the duration of the call.
+/// - `width` and `height` must each be null, or point to an aligned `c_int`
+///   that is valid for writes and does not overlap `data` or the other output.
 #[cfg(feature = "have_png")]
 #[unsafe(export_name = prefix!(ReadPngDimensions))]
 pub unsafe extern "C" fn ReadPngDimensions(
@@ -699,9 +727,24 @@ pub unsafe extern "C" fn ReadPngDimensions(
     width: *mut c_int,
     height: *mut c_int,
 ) -> c_int {
+    // SAFETY: The caller guarantees the `# Safety` preconditions on `data`,
+    // `width` and `height`. With a null `pic` and `metadata`,
+    // `ReadPNGInternal` only reads `data` and writes the dimensions, and it
+    // returns 0 without writing if `width` or `height` is null.
     unsafe { ReadPNGInternal(data, data_size, null_mut(), 0, null_mut(), width, height) }
 }
 
+/// Reads a PNG from 'data', returning the decoded output in 'pic'.
+/// Output is RGBA or YUVA, depending on pic->use_argb value.
+/// If 'keep_alpha' is true and the PNG has an alpha channel, the output is RGBA
+/// or YUVA. Otherwise, alpha channel is dropped and output is RGB or YUV.
+/// Returns true on success.
+///
+/// # Safety
+///
+/// This variant never accesses its arguments, so it has no preconditions of its
+/// own. Callers should still meet the `# Safety` contract of the `have_png`
+/// variant, which replaces it when PNG support is compiled in.
 #[cfg(not(feature = "have_png"))]
 #[unsafe(export_name = prefix!(ReadPNG))]
 pub unsafe extern "C" fn ReadPNG(
@@ -717,6 +760,14 @@ pub unsafe extern "C" fn ReadPNG(
     0
 }
 
+/// Reads a PNG header from 'data', returning the 'width' and 'height'.
+/// Returns true on success.
+///
+/// # Safety
+///
+/// This variant never accesses its arguments, so it has no preconditions of its
+/// own. Callers should still meet the `# Safety` contract of the `have_png`
+/// variant, which replaces it when PNG support is compiled in.
 #[cfg(not(feature = "have_png"))]
 #[unsafe(export_name = prefix!(ReadPngDimensions))]
 pub unsafe extern "C" fn ReadPngDimensions(

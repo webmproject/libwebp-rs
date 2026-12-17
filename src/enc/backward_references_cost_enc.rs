@@ -26,6 +26,7 @@ use crate::webp::format_constants::{NUM_DISTANCE_CODES, NUM_LENGTH_CODES};
 use libc::{c_int, c_void, memset, size_t};
 use std::mem;
 use std::ptr;
+use std::slice;
 
 // Defined locally because `std::mem::DropGuard` is unstable
 // (https://github.com/rust-lang/rust/issues/144426).
@@ -192,7 +193,7 @@ fn get_distance_cost(m: &CostModel, distance: u32) -> i64 {
 
 #[inline(always)]
 unsafe fn add_single_literal_with_cost_model(
-    argb: *const u32,
+    color: u32,
     hashers: *mut VP8LColorCache,
     cost_model: *const CostModel,
     idx: c_int,
@@ -203,7 +204,6 @@ unsafe fn add_single_literal_with_cost_model(
 ) {
     unsafe {
         let mut cost_val = prev_cost;
-        let color = *argb.offset(idx as isize);
         let ix = if use_color_cache { vp8l_color_cache_contains(&*hashers, color) } else { -1 };
         if ix >= 0 {
             // use_color_cache is true and hashers contains color
@@ -749,16 +749,19 @@ unsafe fn push_interval(
 unsafe fn backward_references_hash_chain_distance_only(
     xsize: c_int,
     ysize: c_int,
-    argb: *const u32,
+    argb: &[u32],
     cache_bits: c_int,
     hash_chain: *const VP8LHashChain,
     refs: *const VP8LBackwardRefs,
     dist_array: *mut u16,
 ) -> bool {
+    let pix_count = xsize * ysize;
+    // Hoist the slice length check out of the per-pixel loop so LLVM eliminates per-pixel
+    // bounds checks even if this function is not inlined.
+    assert!(pix_count > 0 && argb.len() == pix_count as usize);
     unsafe {
         let mut ok = false;
         let mut cc_init = 0;
-        let pix_count = xsize * ysize;
         let use_color_cache = cache_bits > 0;
         let literal_array_size = size_of::<u32>() * vp8l_histogram_num_codes(cache_bits) as usize;
         let cost_model_size = size_of::<CostModel>() + literal_array_size;
@@ -796,7 +799,7 @@ unsafe fn backward_references_hash_chain_distance_only(
         *dist_array.offset(0) = 0;
         // Add first pixel as literal.
         add_single_literal_with_cost_model(
-            argb,
+            argb[0],
             &mut hashers,
             cost_model,
             0,
@@ -814,7 +817,7 @@ unsafe fn backward_references_hash_chain_distance_only(
 
             // Try adding the pixel as a literal.
             add_single_literal_with_cost_model(
-                argb,
+                argb[i as usize],
                 &mut hashers,
                 cost_model,
                 i,
@@ -941,16 +944,15 @@ fn trace_backwards(dist_array: &mut [u16]) -> usize {
 
 #[must_use]
 unsafe fn backward_references_hash_chain_follow_chosen_path(
-    argb: *const u32,
+    argb: &[u32],
     cache_bits: c_int,
-    chosen_path: *const u16,
-    chosen_path_size: c_int,
+    chosen_path: &[u16],
     hash_chain: *const VP8LHashChain,
     refs: *mut VP8LBackwardRefs,
 ) -> bool {
     unsafe {
         let use_color_cache = cache_bits > 0;
-        let mut i = 0;
+        let mut i = 0usize;
         let mut ok = false;
         let mut cc_init = 0;
         let mut hashers: VP8LColorCache = mem::zeroed();
@@ -963,35 +965,33 @@ unsafe fn backward_references_hash_chain_follow_chosen_path(
         }
 
         vp8l_clear_backward_refs(refs);
-        for ix in 0..chosen_path_size {
-            let len = *chosen_path.offset(ix as isize) as c_int;
+        for &len_u16 in chosen_path {
+            let len = len_u16 as usize;
             if len != 1 {
-                let offset = vp8l_hash_chain_find_offset(hash_chain, i);
+                let offset = vp8l_hash_chain_find_offset(hash_chain, i as c_int);
                 vp8l_backward_refs_cursor_add(
                     refs,
-                    pix_or_copy_create_copy(offset as u32, len as u16),
+                    pix_or_copy_create_copy(offset as u32, len_u16),
                 );
                 if use_color_cache {
-                    for k in 0..len {
-                        vp8l_color_cache_insert(&mut hashers, *argb.offset((i + k) as isize));
+                    for &color in &argb[i..i + len] {
+                        vp8l_color_cache_insert(&mut hashers, color);
                     }
                 }
                 i += len;
             } else {
-                let idx = if use_color_cache {
-                    vp8l_color_cache_contains(&hashers, *argb.offset(i as isize))
-                } else {
-                    -1
-                };
+                let color = argb[i];
+                let idx =
+                    if use_color_cache { vp8l_color_cache_contains(&hashers, color) } else { -1 };
                 let v = if idx >= 0 {
                     // use_color_cache is true and hashers contains argb[i]
                     // push pixel as a color cache index
                     pix_or_copy_create_cache_idx(idx)
                 } else {
                     if use_color_cache {
-                        vp8l_color_cache_insert(&mut hashers, *argb.offset(i as isize));
+                        vp8l_color_cache_insert(&mut hashers, color);
                     }
-                    pix_or_copy_create_literal(*argb.offset(i as isize))
+                    pix_or_copy_create_literal(color)
                 };
                 vp8l_backward_refs_cursor_add(refs, v);
                 i += 1;
@@ -1014,10 +1014,12 @@ unsafe fn backward_references_hash_chain_follow_chosen_path(
 ///
 /// # Safety
 ///
-/// - `argb` must point to at least `xsize * ysize` readable `u32` pixels.
+/// - `argb` must be non-null, `u32`-aligned, and point to at least `xsize * ysize` initialized
+///   `u32` pixels in a single live allocation (total byte size `<= isize::MAX`) that is not
+///   mutated for the duration of this call.
 /// - `hash_chain`, `refs_src`, and `refs_dst` must be valid, properly aligned, non-null pointers to
 ///   initialized structures (with `refs_dst` writable and not aliasing `refs_src`).
-/// - `cache_bits` must be a valid color cache bit count (`0..=MAX_CACHE_BITS`).
+/// - `cache_bits` must be a valid color cache bit count (`0..=MAX_COLOR_CACHE_BITS`).
 #[must_use]
 pub unsafe fn vp8l_backward_references_trace_backwards(
     xsize: c_int,
@@ -1038,6 +1040,10 @@ pub unsafe fn vp8l_backward_references_trace_backwards(
     let Some(mut dist_array) = try_vec_filled(dist_array_size, 0) else {
         return 0;
     };
+    // SAFETY: Caller guarantees `argb` is non-null, `u32`-aligned, and valid for reads of
+    // `dist_array_size` initialized `u32` pixels in a single live allocation (total byte size
+    // `<= isize::MAX`) that is not mutated for the duration of this call.
+    let argb = unsafe { slice::from_raw_parts(argb, dist_array_size) };
 
     // SAFETY: Caller guarantees `argb`, `hash_chain`, and `refs_src` are valid for
     // `xsize * ysize` pixels; `dist_array` has length `xsize * ysize`.
@@ -1064,8 +1070,7 @@ pub unsafe fn vp8l_backward_references_trace_backwards(
         backward_references_hash_chain_follow_chosen_path(
             argb,
             cache_bits,
-            chosen_path.as_ptr(),
-            chosen_path.len() as c_int,
+            chosen_path,
             hash_chain,
             refs_dst,
         )

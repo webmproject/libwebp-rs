@@ -258,48 +258,46 @@ unsafe fn transform_ac3_sse2(
 // Loop Filter (Paragraph 15)
 
 /// Compute abs(p - q) = subs(p - q) OR subs(q - p)
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn mm_abs(p: __m128i, q: __m128i) -> __m128i {
-    unsafe { _mm_or_si128(_mm_subs_epu8(q, p), _mm_subs_epu8(p, q)) }
+#[target_feature(enable = "sse2")]
+fn mm_abs(p: __m128i, q: __m128i) -> __m128i {
+    _mm_or_si128(_mm_subs_epu8(q, p), _mm_subs_epu8(p, q))
 }
 
 /// Shift each byte of "x" by 3 bits while preserving by the sign bit.
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn signed_shift_8b_sse2(x: &mut __m128i) {
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let lo_0 = _mm_unpacklo_epi8(zero, *x);
-        let hi_0 = _mm_unpackhi_epi8(zero, *x);
-        let lo_1 = _mm_srai_epi16(lo_0, 3 + 8);
-        let hi_1 = _mm_srai_epi16(hi_0, 3 + 8);
-        *x = _mm_packs_epi16(lo_1, hi_1);
-    }
+#[target_feature(enable = "sse2")]
+fn signed_shift_8b_sse2(x: __m128i) -> __m128i {
+    let zero = _mm_setzero_si128();
+    let lo_0 = _mm_unpacklo_epi8(zero, x);
+    let hi_0 = _mm_unpackhi_epi8(zero, x);
+    let lo_1 = _mm_srai_epi16(lo_0, 3 + 8);
+    let hi_1 = _mm_srai_epi16(hi_0, 3 + 8);
+    _mm_packs_epi16(lo_1, hi_1)
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn flip_sign_bit2(a: &mut __m128i, b: &mut __m128i, sign_bit: &__m128i) {
-    unsafe {
-        *a = _mm_xor_si128(*a, *sign_bit);
-        *b = _mm_xor_si128(*b, *sign_bit);
-    }
+#[target_feature(enable = "sse2")]
+fn flip_sign_bit2(a: &mut __m128i, b: &mut __m128i, sign_bit: &__m128i) {
+    *a = _mm_xor_si128(*a, *sign_bit);
+    *b = _mm_xor_si128(*b, *sign_bit);
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn flip_sign_bit4(
+#[target_feature(enable = "sse2")]
+fn flip_sign_bit4(
     a: &mut __m128i,
     b: &mut __m128i,
     c: &mut __m128i,
     d: &mut __m128i,
     sign_bit: &__m128i,
 ) {
-    unsafe {
-        flip_sign_bit2(a, b, sign_bit);
-        flip_sign_bit2(c, d, sign_bit);
-    }
+    flip_sign_bit2(a, b, sign_bit);
+    flip_sign_bit2(c, d, sign_bit);
 }
 
 /// input/output is uint8_t
@@ -354,11 +352,8 @@ unsafe fn do_simple_filter_sse2(p0: &mut __m128i, q0: &mut __m128i, fl: &__m128i
     unsafe {
         let k3 = _mm_set1_epi8(3);
         let k4 = _mm_set1_epi8(4);
-        let mut v3 = _mm_adds_epi8(*fl, k3);
-        let mut v4 = _mm_adds_epi8(*fl, k4);
-
-        signed_shift_8b_sse2(&mut v4); // v4 >> 3
-        signed_shift_8b_sse2(&mut v3); // v3 >> 3
+        let v3 = signed_shift_8b_sse2(_mm_adds_epi8(*fl, k3)); // v3 >> 3
+        let v4 = signed_shift_8b_sse2(_mm_adds_epi8(*fl, k4)); // v4 >> 3
         *q0 = _mm_subs_epi8(*q0, v4); // q0 -= v4
         *p0 = _mm_adds_epi8(*p0, v3); // p0 += v3
     }
@@ -481,10 +476,8 @@ unsafe fn do_filter4_sse2(
         t1 = _mm_adds_epi8(t1, t2); // hev(p1 - q1) + 3 * (q0 - p0)
         t1 = _mm_and_si128(t1, *mask); // mask filter values we don't care about
 
-        t2 = _mm_adds_epi8(t1, k3); // 3 * (q0 - p0) + hev(p1 - q1) + 3
-        t3 = _mm_adds_epi8(t1, k4); // 3 * (q0 - p0) + hev(p1 - q1) + 4
-        signed_shift_8b_sse2(&mut t2); // (3 * (q0 - p0) + hev(p1 - q1) + 3) >> 3
-        signed_shift_8b_sse2(&mut t3); // (3 * (q0 - p0) + hev(p1 - q1) + 4) >> 3
+        t2 = signed_shift_8b_sse2(_mm_adds_epi8(t1, k3)); // (3 * (q0 - p0) + hev(p1 - q1) + 3) >> 3
+        t3 = signed_shift_8b_sse2(_mm_adds_epi8(t1, k4)); // (3 * (q0 - p0) + hev(p1 - q1) + 4) >> 3
         *p0 = _mm_adds_epi8(*p0, t2); // p0 += t2
         *q0 = _mm_subs_epi8(*q0, t3); // q0 -= t3
         flip_sign_bit2(p0, q0, &sign_bit);

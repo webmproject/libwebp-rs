@@ -413,12 +413,16 @@ unsafe fn read_huffman_code_lengths(
     if vp8l_huffman_tables_allocate(LENGTHS_ROOT_SIZE as c_int, tables_ptr) == 0 {
         return Err(VP8StatusCode::Vp8StatusOutOfMemory);
     }
-    let size = vp8l_build_huffman_table(
-        tables_ptr,
-        LENGTHS_TABLE_BITS as c_int,
-        code_length_code_lengths.as_ptr(),
-        code_length_code_lengths.len() as c_int,
-    );
+    // SAFETY: `tables_ptr` was initialized by `vp8l_huffman_tables_allocate`, `LENGTHS_TABLE_BITS`
+    // is in `1..=MAX_ALLOWED_CODE_LENGTH`, and `code_length_code_lengths` is a valid slice.
+    let size = unsafe {
+        vp8l_build_huffman_table(
+            tables_ptr,
+            LENGTHS_TABLE_BITS as c_int,
+            code_length_code_lengths.as_ptr(),
+            code_length_code_lengths.len() as c_int,
+        )
+    };
     if size < 0 {
         return Err(VP8StatusCode::Vp8StatusOutOfMemory);
     }
@@ -493,6 +497,7 @@ unsafe fn read_huffman_code_lengths(
 ///
 /// # Safety
 ///
+/// - `0 < alphabet_size <= MAX_CODE_LENGTHS_SIZE`.
 /// - `br` must be an initialized `VP8LBitReader` (`br.buf` non-null and valid for reads
 ///   of `br.len` bytes with `br.pos <= br.len`, and `br.bit_pos >= 0`).
 /// - `table` must either be null or point to a valid `HuffmanTables` initialized by
@@ -562,12 +567,17 @@ unsafe fn read_huffman_code(
     if br.eos != 0 {
         return Err(VP8StatusCode::Vp8StatusBitstreamError);
     }
-    let size = vp8l_build_huffman_table(
-        table,
-        HUFFMAN_TABLE_BITS as c_int,
-        code_lengths.as_ptr(),
-        alphabet_size,
-    );
+    // SAFETY: `table` satisfies `# Safety`, `HUFFMAN_TABLE_BITS` is in
+    // `1..=MAX_ALLOWED_CODE_LENGTH`, `0 < alphabet_size <= MAX_CODE_LENGTHS_SIZE` per `# Safety`,
+    // and `code_lengths` has at least `alphabet_size` elements.
+    let size = unsafe {
+        vp8l_build_huffman_table(
+            table,
+            HUFFMAN_TABLE_BITS as c_int,
+            code_lengths.as_ptr(),
+            alphabet_size,
+        )
+    };
     if size < 0 {
         Err(VP8StatusCode::Vp8StatusOutOfMemory)
     } else if size == 0 {

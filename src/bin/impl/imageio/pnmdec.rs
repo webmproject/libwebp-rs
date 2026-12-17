@@ -7,7 +7,7 @@
 //
 //! partial PNM format decoder (ppm/pgm)
 
-use libc::{c_char, c_int, c_void, free, isprint, malloc, memcpy, size_t, strcmp, strlen};
+use libc::{c_char, c_int, c_void, free, malloc, memcpy, size_t, strcmp};
 use std::ffi::CStr;
 
 use crate::example_format_decode::imageio_util::ImgIoUtilCheckSizeArgumentsOverflow;
@@ -109,6 +109,26 @@ unsafe fn flag_error(flag: &str) -> size_t {
     0
 }
 
+/// Truncates long unrecognized PAM header lines to 20 bytes with `" ..."` and
+/// replaces non-printable bytes with spaces using `u8` range checks to avoid
+/// passing negative `c_char` values to `libc::isprint`.
+fn sanitize_pam_error_line(out: &mut [c_char; MAX_LINE_SIZE + 1], out_size: size_t) {
+    const ELLIPSIS: [u8; 5] = *b" ...\0"; // +1 = trailing \0
+    if out_size > 20 {
+        let start = 20 - ELLIPSIS.len();
+        out[start..20].copy_from_slice(&ELLIPSIS.map(|b| b as c_char));
+    }
+    for byte in out.iter_mut() {
+        if *byte == 0 {
+            break;
+        }
+        let ch = *byte as u8;
+        if !ch.is_ascii_graphic() && ch != b' ' {
+            *byte = b' ' as c_char;
+        }
+    }
+}
+
 /// inspired from http://netpbm.sourceforge.net/doc/pam.html
 ///
 /// # Safety
@@ -126,9 +146,9 @@ unsafe fn read_pam_fields(info: *mut PNMInfo, mut off: size_t) -> size_t {
     // SAFETY: By `# Safety`, `info` is non-null, aligned, and valid for reads/writes of `PNMInfo`,
     // and `(*info).data` is non-null, disjoint from `info`, and valid for reads of
     // `(*info).data_size <= isize::MAX as usize` initialized `u8` bytes for the call duration.
-    // `read_line` NUL-terminates `out` (`out_size <= MAX_LINE_SIZE`), making `out` valid for
-    // `sscanf`/`strcmp`/`snprintf`/`strlen`/`CStr::from_ptr`, and `ellipsis.len() == 5 < 20` keeps
-    // `out.as_mut_ptr().add(20 - ellipsis.len())` within `out`.
+    // `read_line` NUL-terminates `out` (`out_size <= MAX_LINE_SIZE`), and `sanitize_pam_error_line`
+    // preserves NUL termination (stopping at NUL or writing `" ...\0"` within `out[..20]`), making
+    // `out` valid for `sscanf`, `strcmp`, and `CStr::from_ptr`.
     unsafe {
         let data = std::slice::from_raw_parts((*info).data, (*info).data_size);
         loop {
@@ -177,20 +197,7 @@ unsafe fn read_pam_fields(info: *mut PNMInfo, mut off: size_t) -> size_t {
             } else if strcmp(out.as_ptr(), "ENDHDR\0".as_ptr() as *const c_char) == 0 {
                 break;
             } else {
-                let ellipsis = " ...\0"; // +1 = trailing \0
-                if out_size > 20 {
-                    snprintf(
-                        out.as_mut_ptr().add(20 - ellipsis.len()),
-                        ellipsis.len() as size_t,
-                        ellipsis.as_ptr() as *const c_char,
-                    );
-                }
-                for i in 0..strlen(out.as_ptr()) {
-                    // isprint() might trigger a "char-subscripts" warning if given a char.
-                    if isprint(out[i] as c_int) == 0 {
-                        out[i] = ' ' as c_char;
-                    }
-                }
+                sanitize_pam_error_line(&mut out, out_size);
                 let out = CStr::from_ptr(out.as_ptr());
                 eprintln!("PAM header error: unrecognized entry [{}]", out.to_string_lossy());
                 return 0;
@@ -294,6 +301,14 @@ unsafe fn read_header(info: &mut PNMInfo) -> size_t {
     off
 }
 
+/// Checks that `offset + pixel_bytes` does not overflow `size_t` and fits within `data_size`.
+fn has_sufficient_pixel_data(data_size: size_t, offset: size_t, pixel_bytes: u64) -> bool {
+    usize::try_from(pixel_bytes)
+        .ok()
+        .and_then(|bytes| offset.checked_add(bytes))
+        .is_some_and(|end| end <= data_size)
+}
+
 /// Reads a PNM file from 'data', returning the decoded output in 'pic'.
 /// The output is RGB or YUV depending on pic->use_argb value.
 /// Returns true on success.
@@ -350,7 +365,7 @@ pub unsafe extern "C" fn ReadPNM(
     }
 
     pixel_bytes = info.width as u64 * info.height as u64 * info.bytes_per_px as u64;
-    if data_size < offset + pixel_bytes as size_t {
+    if !has_sufficient_pixel_data(data_size, offset, pixel_bytes) {
         eprintln!("Truncated PNM file (P{}).", info.pnm_type);
         return 0;
     }
@@ -364,7 +379,12 @@ pub unsafe extern "C" fn ReadPNM(
         return 0;
     }
 
-    rgb = unsafe { malloc(stride as size_t * info.height as size_t) as *mut u8 };
+    let Some(alloc_size) =
+        usize::try_from(stride).ok().and_then(|s| s.checked_mul(info.height as size_t))
+    else {
+        return 0;
+    };
+    rgb = unsafe { malloc(alloc_size) as *mut u8 };
     if rgb.is_null() {
         return 0;
     }
@@ -885,5 +905,66 @@ mod tests {
         };
         let off = unsafe { read_pam_fields(&mut info, 0) };
         expect_eq!(off, 0);
+    }
+
+    #[gtest]
+    fn test_sanitize_pam_error_line_non_ascii_and_truncation() {
+        let mut out = [0 as c_char; MAX_LINE_SIZE + 1];
+        let input = b"\x01\x7f\x80\xfe\xffBAD_TAG";
+        for (dst, &src) in out.iter_mut().zip(input.iter()) {
+            *dst = src as c_char;
+        }
+        sanitize_pam_error_line(&mut out, input.len());
+        let sanitized = unsafe { CStr::from_ptr(out.as_ptr()) }.to_bytes();
+        expect_eq!(sanitized, b"     BAD_TAG");
+
+        let mut long_out = [0 as c_char; MAX_LINE_SIZE + 1];
+        let long_input = b"TAG_\x80\xfe_WITH_MORE_THAN_TWENTY_BYTES";
+        for (dst, &src) in long_out.iter_mut().zip(long_input.iter()) {
+            *dst = src as c_char;
+        }
+        sanitize_pam_error_line(&mut long_out, long_input.len());
+        let sanitized_long = unsafe { CStr::from_ptr(long_out.as_ptr()) }.to_bytes();
+        expect_eq!(sanitized_long, b"TAG_  _WITH_MOR ...");
+    }
+
+    #[gtest]
+    fn test_read_pam_fields_unrecognized_high_bit_bytes() {
+        let data = b"WIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\n\x80\xfe\xff\x01_VERY_LONG_BAD_TAG_NAME\nENDHDR\n";
+        let mut info = PNMInfo {
+            data: data.as_ptr(),
+            data_size: data.len(),
+            width: 0,
+            height: 0,
+            bytes_per_px: 0,
+            depth: 0,
+            max_value: 0,
+            pnm_type: 7,
+            seen_flags: 0,
+        };
+        let off = unsafe { read_pam_fields(&mut info, 0) };
+        expect_eq!(off, 0);
+    }
+
+    #[gtest]
+    fn test_has_sufficient_pixel_data_overflow_and_bounds() {
+        expect_false!(has_sufficient_pixel_data(usize::MAX, usize::MAX - 10, 11));
+        expect_true!(has_sufficient_pixel_data(usize::MAX, usize::MAX - 10, 10));
+        expect_false!(has_sufficient_pixel_data(100, 105, 0));
+        expect_false!(has_sufficient_pixel_data(100, 50, u64::MAX));
+        expect_true!(has_sufficient_pixel_data(100, 50, 50));
+    }
+
+    #[gtest]
+    fn test_read_pnm_truncated_large_dimensions() {
+        let data = b"P6\n16383 16383\n255\n\x00";
+        let mut pic = unsafe { std::mem::zeroed::<WebPPicture>() };
+        expect_eq!(webp_picture_init(&mut pic), 1);
+
+        let mut metadata = unsafe { std::mem::zeroed::<Metadata>() };
+        let ok = unsafe { ReadPNM(data.as_ptr(), data.len(), &mut pic, 1, &mut metadata) };
+        expect_eq!(ok, 0);
+
+        unsafe { WebPPictureFree(&mut pic) };
     }
 }

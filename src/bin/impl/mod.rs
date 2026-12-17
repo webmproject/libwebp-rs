@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://developers.google.com/open-source/licenses/bsd
 
-#![allow(dead_code, unused_imports)]
+#![allow(dead_code, unsafe_code, unused_imports)]
 
 #[path = "imageio/mod.rs"]
 pub mod example_format_decode;

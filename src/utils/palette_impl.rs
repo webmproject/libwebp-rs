@@ -511,32 +511,26 @@ fn palette_min_la_refine(
 /// Refines the color order already in 'palette' and writes it back.
 #[must_use]
 fn palette_min_la_refine_colors(
-    pic: *const WebPPicture,
-    palette_in: *const u32,
-    num_colors: u32,
-    palette: *mut u32,
+    pic: &WebPPicture,
+    palette_in: &[u32],
+    palette: &mut [u32],
 ) -> c_int {
+    debug_assert_eq!(palette_in.len(), palette.len());
+    let num_colors = palette_in.len() as u32;
     let mut order = [0u8; MAX_PALETTE_SIZE];
-    let total_elements = (num_colors as usize) * (num_colors as usize);
+    let total_elements = palette_in.len() * palette_in.len();
     let Some(mut cooccurrence_vec) = try_vec_filled(total_elements, 0) else {
         return 0;
     };
-    if co_occurrence_build(pic, palette_in, num_colors, &mut cooccurrence_vec) == 0 {
+    if co_occurrence_build(pic, palette_in.as_ptr(), num_colors, &mut cooccurrence_vec) == 0 {
         return 0;
     }
-    for i in 0..num_colors {
-        order[i as usize] = search_color_no_idx(
-            palette_in,
-            unsafe { *palette.wrapping_add(i as usize) },
-            num_colors as c_int,
-        ) as u8;
+    for i in 0..palette.len() {
+        order[i] = search_color_no_idx(palette_in.as_ptr(), palette[i], num_colors as c_int) as u8;
     }
     palette_min_la_refine(&cooccurrence_vec, num_colors, &mut order);
-    for i in 0..num_colors {
-        unsafe {
-            *palette.wrapping_add(i as usize) =
-                *palette_in.wrapping_add(order[i as usize] as usize);
-        }
+    for i in 0..palette.len() {
+        palette[i] = palette_in[order[i] as usize];
     }
     1
 }
@@ -664,7 +658,9 @@ fn palette_sort_modified_zeng(
 ///   initialized `u32` elements within a single live allocation, disjoint from `palette_sorted`,
 ///   and not read or written through any other pointer.
 /// - When `num_colors > 1` and `method` is `ModifiedZeng`, `MinLAFromZeng`, or `MinLAFromDelta`,
-///   `pic` is a valid pointer to a `WebPPicture` (it is not dereferenced otherwise).
+///   `pic` is non-null, aligned for `WebPPicture`, points to an initialized valid `WebPPicture`
+///   within a single live allocation, and is not mutated through any alias for the duration of the
+///   call (it is not dereferenced otherwise).
 #[must_use]
 pub unsafe fn palette_sort(
     method: PaletteSorting,
@@ -727,7 +723,20 @@ pub unsafe fn palette_sort(
         ),
         PaletteSorting::MinLAFromDelta => {
             minimize_deltas();
-            palette_min_la_refine_colors(pic, palette_sorted, num_colors, palette)
+            // SAFETY: `num_colors > 1` (by `# Safety` `num_colors > 0` and the `== 1` early
+            // return), so by `# Safety`: `pic` is non-null, aligned, points to an initialized
+            // valid `WebPPicture` in one live allocation, and is not mutated through any alias;
+            // `num_colors * size_of::<u32>() <= isize::MAX`, and `palette_sorted`/`palette` are
+            // non-null, `u32`-aligned, initialized, disjoint, in single live allocations, with
+            // `palette_sorted` unmutated and `palette` exclusively accessed. All borrows end when
+            // `palette_min_la_refine_colors` returns.
+            unsafe {
+                palette_min_la_refine_colors(
+                    &*pic,
+                    std::slice::from_raw_parts(palette_sorted, num_colors as usize),
+                    std::slice::from_raw_parts_mut(palette, num_colors as usize),
+                )
+            }
         }
         PaletteSorting::UnusedPalette | PaletteSorting::PaletteSortingNum => unreachable!(),
     }

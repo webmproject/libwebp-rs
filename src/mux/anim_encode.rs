@@ -17,6 +17,7 @@ use crate::utils::*;
 use crate::webp::mux_types::*;
 use crate::webp::{decode::*, encode::*, format_constants::*, mux::*, types::*};
 use libc::{c_char, c_int, c_void, memset, size_t};
+use std::ffi::CStr;
 use std::{mem, ptr};
 
 // Link against the Microsoft C Runtime on Windows
@@ -294,17 +295,40 @@ unsafe fn clear_rectangle(
     }
 }
 
-unsafe fn webp_util_clear_pic(picture: *mut WebPPicture, rect: *const FrameRectangle) {
-    unsafe {
-        if !rect.is_null() {
-            clear_rectangle(
-                picture,
-                (*rect).x_offset,
-                (*rect).y_offset,
-                (*rect).width,
-                (*rect).height,
-            );
-        } else {
+/// Clears the specified rectangle in `picture` to `TRANSPARENT_COLOR`, or the
+/// entire picture if `rect` is `None`.
+///
+/// # Safety
+///
+/// The caller must ensure that for the duration of this call:
+/// - `picture` is non-null, properly aligned, initialized, and valid for reads
+///   and writes of `size_of::<WebPPicture>()` bytes within a single live
+///   allocation.
+/// - Letting `(left, top, width, height)` be
+///   `(rect.x_offset, rect.y_offset, rect.width, rect.height)` when `rect` is
+///   `Some`, or `(0, 0, (*picture).width, (*picture).height)` when `None`,
+///   `top + height` and `left + width` do not overflow `c_int`.
+/// - If `height > 0`, `(*picture).argb` is non-null and properly aligned for
+///   `u32`, and for every `j in top..(top + height)`, the row offset
+///   `(j as isize) * ((*picture).argb_stride as isize)` and every pixel offset
+///   `i in left..(left + width)` from that row stay within `isize` bounds and
+///   within the single live `(*picture).argb` allocation, with exclusive write
+///   access to all written pixels.
+unsafe fn webp_util_clear_pic(picture: *mut WebPPicture, rect: Option<&FrameRectangle>) {
+    if let Some(rect) = rect {
+        // SAFETY: The caller guarantees `picture` is valid, `rect` bounds do
+        // not overflow `c_int`, and `(*picture).argb` is aligned and valid for
+        // exclusive writes over `rect` with stride `(*picture).argb_stride`
+        // for the duration of this call.
+        unsafe {
+            clear_rectangle(picture, rect.x_offset, rect.y_offset, rect.width, rect.height);
+        }
+    } else {
+        // SAFETY: The caller guarantees `picture` is valid for reads of
+        // `width`/`height` and `(*picture).argb` is aligned and valid for
+        // exclusive writes over `0..width` by `0..height` with stride
+        // `(*picture).argb_stride` for the duration of this call.
+        unsafe {
             clear_rectangle(picture, 0, 0, (*picture).width, (*picture).height);
         }
     }
@@ -314,21 +338,25 @@ fn mark_no_error(enc: &mut WebPAnimEncoder) {
     enc.error_str[0] = 0; // Empty string.
 }
 
-unsafe fn mark_error(enc: *mut WebPAnimEncoder, str: *const c_char) {
+fn mark_error(enc: &mut WebPAnimEncoder, str: &CStr) {
+    // SAFETY: `enc.error_str` has length `ERROR_STR_MAX_LENGTH` and `str` is NUL-terminated.
     unsafe {
-        if snprintf((*enc).error_str.as_mut_ptr(), ERROR_STR_MAX_LENGTH, c"%s.".as_ptr(), str) < 0 {
+        if snprintf(enc.error_str.as_mut_ptr(), ERROR_STR_MAX_LENGTH, c"%s.".as_ptr(), str.as_ptr())
+            < 0
+        {
             debug_assert!(false); // FIX ME!
         }
     }
 }
 
-unsafe fn mark_error2(enc: *mut WebPAnimEncoder, str: *const c_char, error_code: c_int) {
+fn mark_error2(enc: &mut WebPAnimEncoder, str: &CStr, error_code: c_int) {
+    // SAFETY: `enc.error_str` has length `ERROR_STR_MAX_LENGTH` and `str` is NUL-terminated.
     unsafe {
         if snprintf(
-            (*enc).error_str.as_mut_ptr(),
+            enc.error_str.as_mut_ptr(),
             ERROR_STR_MAX_LENGTH,
             c"%s: %d.".as_ptr(),
-            str,
+            str.as_ptr(),
             error_code,
         ) < 0
         {
@@ -338,6 +366,12 @@ unsafe fn mark_error2(enc: *mut WebPAnimEncoder, str: *const c_char, error_code:
 }
 
 /// Internal, version-checked, entry point.
+///
+/// # Safety
+///
+/// The caller must ensure that if `enc_options` is non-null, it is properly
+/// aligned, initialized, and valid for shared reads of
+/// `size_of::<WebPAnimEncoderOptions>()` bytes for the duration of this call.
 #[must_use]
 #[unsafe(export_name = prefix!(WebPAnimEncoderNewInternal))]
 pub unsafe extern "C" fn WebPAnimEncoderNewInternal(
@@ -346,163 +380,201 @@ pub unsafe extern "C" fn WebPAnimEncoderNewInternal(
     enc_options: *const WebPAnimEncoderOptions,
     abi_version: c_int,
 ) -> *mut WebPAnimEncoder {
-    unsafe {
-        if webp_abi_is_incompatible(abi_version, WEBP_MUX_ABI_VERSION) {
-            return ptr::null_mut();
-        }
-        if width <= 0 || height <= 0 || (width as u64 * height as u64) >= MAX_IMAGE_AREA as u64 {
-            return ptr::null_mut();
-        }
+    if webp_abi_is_incompatible(abi_version, WEBP_MUX_ABI_VERSION) {
+        return ptr::null_mut();
+    }
+    if width <= 0 || height <= 0 || (width as u64 * height as u64) >= MAX_IMAGE_AREA as u64 {
+        return ptr::null_mut();
+    }
 
-        let enc = webp_safe_calloc(1, mem::size_of::<WebPAnimEncoder>() as size_t)
-            as *mut WebPAnimEncoder;
-        if enc.is_null() {
-            return ptr::null_mut();
-        }
-        // SAFETY: `enc` is non-null (checked above) and points to a single live, exclusively
-        // owned allocation from `webp_safe_calloc` of `size_of::<WebPAnimEncoder>()` bytes with
-        // `ALLOC_ALIGN` (`align_of::<MaxAlign>() >= align_of::<WebPAnimEncoder>()`), valid for
-        // reads and writes. All-zero bytes form a valid, initialized `WebPAnimEncoder` (every
-        // field is a primitive integer, raw pointer, null-pointer-optimized `Option<extern "C" fn>`,
-        // or `#[repr(C)]` enum where `0` is a valid discriminant).
-        mark_no_error(&mut *enc);
+    let enc_ptr =
+        webp_safe_calloc(1, mem::size_of::<WebPAnimEncoder>() as size_t) as *mut WebPAnimEncoder;
+    if enc_ptr.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `enc_ptr` is non-null (checked above) and points to a single live, exclusively
+    // owned allocation from `webp_safe_calloc` of `size_of::<WebPAnimEncoder>()` bytes with
+    // `ALLOC_ALIGN` (`align_of::<MaxAlign>() >= align_of::<WebPAnimEncoder>()`), valid for
+    // reads and writes. All-zero bytes form a valid, initialized `WebPAnimEncoder` (every
+    // field is a primitive integer, raw pointer, null-pointer-optimized `Option<extern "C" fn>`,
+    // or `#[repr(C)]` enum where `0` is a valid discriminant). `enc_ptr` is not used again.
+    let enc = unsafe { &mut *enc_ptr };
+    mark_no_error(enc);
 
-        // Dimensions and options.
-        (*enc).canvas_width = width;
-        (*enc).canvas_height = height;
+    // Dimensions and options.
+    enc.canvas_width = width;
+    enc.canvas_height = height;
 
-        if !enc_options.is_null() {
-            (*enc).options = std::ptr::read(enc_options);
-            // SAFETY: `enc` is non-null, properly aligned, and exclusively owned, so
-            // `&mut (*enc).options` is non-null, aligned, initialized, valid for reads and
-            // writes of `size_of::<WebPAnimEncoderOptions>()` bytes within `enc`'s live
-            // allocation, and unaliased.
-            sanitize_encoder_options(&mut (*enc).options);
-        } else {
-            (*enc).options = default_encoder_options();
-        }
+    if !enc_options.is_null() {
+        // SAFETY: By `WebPAnimEncoderNewInternal`'s `# Safety` contract,
+        // non-null `enc_options` is properly aligned, initialized, and valid
+        // for shared reads of `size_of::<WebPAnimEncoderOptions>()` bytes.
+        enc.options = unsafe { std::ptr::read(enc_options) };
+        sanitize_encoder_options(&mut enc.options);
+    } else {
+        enc.options = default_encoder_options();
+    }
 
-        // Canvas buffers.
-        if webp_picture_init(&mut (*enc).curr_canvas_copy) == 0
-            || webp_picture_init(&mut (*enc).prev_canvas) == 0
-            || webp_picture_init(&mut (*enc).canvas_carryover) == 0
-        {
-            return goto_error(enc);
-        }
-        (*enc).curr_canvas_copy.width = width;
-        (*enc).curr_canvas_copy.height = height;
-        (*enc).curr_canvas_copy.use_argb = 1;
-        if WebPPictureAlloc(&mut (*enc).curr_canvas_copy) == 0
-            || WebPPictureCopy(&mut (*enc).curr_canvas_copy, &mut (*enc).prev_canvas) == 0
-            || WebPPictureCopy(&mut (*enc).curr_canvas_copy, &mut (*enc).canvas_carryover) == 0
-        {
-            return goto_error(enc);
-        }
-        webp_util_clear_pic(&mut (*enc).canvas_carryover, ptr::null());
-        (*enc).curr_canvas_copy_modified = 1;
+    // Canvas buffers.
+    let init_ok = webp_picture_init(&mut enc.curr_canvas_copy) != 0
+        && webp_picture_init(&mut enc.prev_canvas) != 0
+        && webp_picture_init(&mut enc.canvas_carryover) != 0;
+    if !init_ok {
+        // SAFETY: `enc` is exclusively owned and not used after `goto_error`.
+        return unsafe { goto_error(enc) };
+    }
+    enc.curr_canvas_copy.width = width;
+    enc.curr_canvas_copy.height = height;
+    enc.curr_canvas_copy.use_argb = 1;
+    // SAFETY: Each canvas field is initialized and exclusively owned by `enc`.
+    let alloc_ok = unsafe { WebPPictureAlloc(&mut enc.curr_canvas_copy) } != 0
+        && unsafe { WebPPictureCopy(&mut enc.curr_canvas_copy, &mut enc.prev_canvas) } != 0
+        && unsafe { WebPPictureCopy(&mut enc.curr_canvas_copy, &mut enc.canvas_carryover) } != 0;
+    if !alloc_ok {
+        // SAFETY: `enc` is exclusively owned and not used after `goto_error`.
+        return unsafe { goto_error(enc) };
+    }
+    // SAFETY: `enc.canvas_carryover` was just allocated by `WebPPictureCopy`
+    // with `width > 0`, `height > 0`, and `width * height < MAX_IMAGE_AREA`,
+    // so `argb` is non-null, `u32`-aligned, and valid for exclusive writes over
+    // `0..width` by `0..height` with stride `argb_stride` for this call.
+    unsafe { webp_util_clear_pic(&mut enc.canvas_carryover, None) };
+    enc.curr_canvas_copy_modified = 1;
 
-        // Allocate for the whole canvas so that it can be reused for any subframe.
-        (*enc).candidate_carryover_mask =
-            webp_safe_malloc((width as u64) * (height as u64), mem::size_of::<u8>() as size_t)
-                as *mut u8;
-        if (*enc).candidate_carryover_mask.is_null() {
-            return goto_error(enc);
-        }
-        (*enc).best_candidate_carryover_mask =
-            webp_safe_malloc((width as u64) * (height as u64), mem::size_of::<u8>() as size_t)
-                as *mut u8;
-        if (*enc).best_candidate_carryover_mask.is_null() {
-            return goto_error(enc);
-        }
+    // Allocate for the whole canvas so that it can be reused for any subframe.
+    enc.candidate_carryover_mask =
+        webp_safe_malloc((width as u64) * (height as u64), mem::size_of::<u8>() as size_t)
+            as *mut u8;
+    if enc.candidate_carryover_mask.is_null() {
+        // SAFETY: `enc` is exclusively owned and not used after `goto_error`.
+        return unsafe { goto_error(enc) };
+    }
+    enc.best_candidate_carryover_mask =
+        webp_safe_malloc((width as u64) * (height as u64), mem::size_of::<u8>() as size_t)
+            as *mut u8;
+    if enc.best_candidate_carryover_mask.is_null() {
+        // SAFETY: `enc` is exclusively owned and not used after `goto_error`.
+        return unsafe { goto_error(enc) };
+    }
 
-        // Encoded frames.
-        // SAFETY: `enc` remains non-null, properly aligned (`ALLOC_ALIGN`), initialized, and
-        // valid for reads and writes of `size_of::<WebPAnimEncoder>()` bytes within its single
-        // live allocation; no intervening operations created live aliases or references into
-        // `enc` (all prior calls took temporary pointers to fields and returned before here).
-        reset_counters(&mut *enc);
-        // Note: one extra storage is for the previous frame.
-        (*enc).size = ((*enc).options.kmax - (*enc).options.kmin + 1) as size_t;
-        // We need space for at least 2 frames. But when kmin, kmax are both zero,
-        // enc->size will be 1. So we handle that special case below.
-        if (*enc).size < 2 {
-            (*enc).size = 2;
-        }
-        (*enc).encoded_frames =
-            webp_safe_calloc((*enc).size as u64, mem::size_of::<EncodedFrame>() as size_t)
-                as *mut EncodedFrame;
-        if (*enc).encoded_frames.is_null() {
-            return goto_error(enc);
-        }
+    // Encoded frames.
+    reset_counters(enc);
+    // Note: one extra storage is for the previous frame.
+    enc.size = (enc.options.kmax - enc.options.kmin + 1) as size_t;
+    // We need space for at least 2 frames. But when kmin, kmax are both zero,
+    // enc->size will be 1. So we handle that special case below.
+    if enc.size < 2 {
+        enc.size = 2;
+    }
+    enc.encoded_frames = webp_safe_calloc(enc.size as u64, mem::size_of::<EncodedFrame>() as size_t)
+        as *mut EncodedFrame;
+    if enc.encoded_frames.is_null() {
+        // SAFETY: `enc` is exclusively owned and not used after `goto_error`.
+        return unsafe { goto_error(enc) };
+    }
 
-        (*enc).mux = webp_mux_new();
-        if (*enc).mux.is_null() {
-            return goto_error(enc);
-        }
+    enc.mux = webp_mux_new();
+    if enc.mux.is_null() {
+        // SAFETY: `enc` is exclusively owned and not used after `goto_error`.
+        return unsafe { goto_error(enc) };
+    }
 
-        (*enc).count_since_key_frame = 0;
-        (*enc).first_timestamp = 0;
-        (*enc).prev_timestamp = 0;
-        (*enc).prev_candidate_undecided = 0;
-        (*enc).is_first_frame = 1;
-        (*enc).got_null_frame = 0;
+    enc.count_since_key_frame = 0;
+    enc.first_timestamp = 0;
+    enc.prev_timestamp = 0;
+    enc.prev_candidate_undecided = 0;
+    enc.is_first_frame = 1;
+    enc.got_null_frame = 0;
 
-        return enc; // All OK.
+    return enc; // All OK.
 
-        #[inline(always)]
-        unsafe fn goto_error(enc: *mut WebPAnimEncoder) -> *mut WebPAnimEncoder {
-            unsafe {
-                WebPAnimEncoderDelete(enc);
-                ptr::null_mut()
-            }
-        }
+    #[inline(always)]
+    unsafe fn goto_error(enc: *mut WebPAnimEncoder) -> *mut WebPAnimEncoder {
+        // SAFETY: Caller guarantees `enc` is exclusively owned for teardown.
+        unsafe { WebPAnimEncoderDelete(enc) };
+        ptr::null_mut()
     }
 }
 
 /// Release the data contained by 'encoded_frame'.
-unsafe fn frame_release(encoded_frame: *mut EncodedFrame) {
+///
+/// # Safety
+///
+/// The caller must ensure that `encoded_frame.sub_frame.bitstream.bytes` and
+/// `encoded_frame.key_frame.bitstream.bytes` are each either null or point to a
+/// live allocation of at least their respective `size` bytes allocated by
+/// `WebPMalloc` (or `webp_safe_malloc`) that has not yet been freed and is not
+/// aliased by another owner.
+unsafe fn frame_release(encoded_frame: &mut EncodedFrame) {
+    // SAFETY: The caller guarantees both bitstream `bytes` pointers are null or
+    // valid owned `WebPMalloc` allocations of at least `size` bytes, and `&mut`
+    // guarantees exclusive, aligned, dereferenceable access to each `WebPData`.
     unsafe {
-        if !encoded_frame.is_null() {
-            webp_data_clear(&mut (*encoded_frame).sub_frame.bitstream);
-            webp_data_clear(&mut (*encoded_frame).key_frame.bitstream);
-            ptr::write(encoded_frame, EncodedFrame::default());
-        }
+        webp_data_clear(&mut encoded_frame.sub_frame.bitstream);
+        webp_data_clear(&mut encoded_frame.key_frame.bitstream);
     }
+    *encoded_frame = EncodedFrame::default();
 }
 
 /// Deletes the WebPAnimEncoder object.
 /// Parameters:
 ///   enc - (in/out) object to be deleted
+///
+/// # Safety
+///
+/// The caller must ensure that `enc` is either null or a live, properly
+/// aligned, initialized `WebPAnimEncoder` created by
+/// `WebPAnimEncoderNewInternal`, valid for exclusive reads and writes of
+/// `size_of::<WebPAnimEncoder>()` bytes, not previously deleted, and not used
+/// after this call.
 #[unsafe(export_name = prefix!(WebPAnimEncoderDelete))]
 pub unsafe extern "C" fn WebPAnimEncoderDelete(enc: *mut WebPAnimEncoder) {
-    unsafe {
-        if !enc.is_null() {
-            WebPPictureFree(&mut (*enc).curr_canvas_copy);
-            WebPPictureFree(&mut (*enc).prev_canvas);
-            WebPPictureFree(&mut (*enc).canvas_carryover);
-            webp_safe_free((*enc).candidate_carryover_mask as *mut c_void);
-            webp_safe_free((*enc).best_candidate_carryover_mask as *mut c_void);
-            if !(*enc).encoded_frames.is_null() {
-                for i in 0..(*enc).size {
-                    frame_release((*enc).encoded_frames.offset(i as isize));
-                }
-                webp_safe_free((*enc).encoded_frames as *mut c_void);
-            }
-            WebPMuxDelete((*enc).mux);
-            webp_safe_free(enc as *mut c_void);
-        }
+    if enc.is_null() {
+        return;
     }
+    // SAFETY: By `WebPAnimEncoderDelete`'s `# Safety` contract, non-null `enc`
+    // was created by `WebPAnimEncoderNewInternal` (`webp_safe_calloc`), is
+    // aligned, initialized, valid for reads and writes of
+    // `size_of::<WebPAnimEncoder>()` bytes, and exclusively owned for teardown.
+    // `enc` is not accessed again until after `enc_ref`'s last use.
+    let enc_ref = unsafe { &mut *enc };
+    // SAFETY: `curr_canvas_copy` is an initialized `WebPPicture` owned by `enc_ref`.
+    unsafe { WebPPictureFree(&mut enc_ref.curr_canvas_copy) };
+    // SAFETY: `prev_canvas` is an initialized `WebPPicture` owned by `enc_ref`.
+    unsafe { WebPPictureFree(&mut enc_ref.prev_canvas) };
+    // SAFETY: `canvas_carryover` is an initialized `WebPPicture` owned by `enc_ref`.
+    unsafe { WebPPictureFree(&mut enc_ref.canvas_carryover) };
+    webp_safe_free(enc_ref.candidate_carryover_mask as *mut c_void);
+    webp_safe_free(enc_ref.best_candidate_carryover_mask as *mut c_void);
+    if !enc_ref.encoded_frames.is_null() {
+        for i in 0..enc_ref.size {
+            // SAFETY: `enc_ref.encoded_frames` is a live `webp_safe_calloc`
+            // allocation of `enc_ref.size` zero-initialized `EncodedFrame`s, so
+            // index `i` is non-null, aligned, initialized, and exclusively
+            // accessible during teardown; its bitstreams are null or owned
+            // `WebPMalloc` buffers.
+            unsafe { frame_release(&mut *enc_ref.encoded_frames.add(i)) };
+        }
+        webp_safe_free(enc_ref.encoded_frames as *mut c_void);
+    }
+    // SAFETY: `enc_ref.mux` is null or an owned `WebPMux` from `webp_mux_new`.
+    unsafe { WebPMuxDelete(enc_ref.mux) };
+    webp_safe_free(enc.cast::<c_void>());
 }
 
 // -----------------------------------------------------------------------------
 // Frame addition.
 
 /// Returns cached frame at the given 'position'.
-unsafe fn get_frame(enc: *const WebPAnimEncoder, position: size_t) -> *mut EncodedFrame {
-    unsafe {
-        debug_assert!((*enc).start + position < (*enc).size);
-        (*enc).encoded_frames.offset(((*enc).start + position) as isize)
-    }
+///
+/// # Safety
+///
+/// `enc.encoded_frames` must point to an allocation of at least `enc.size`
+/// `EncodedFrame`s and `enc.start + position < enc.size`.
+unsafe fn get_frame(enc: &WebPAnimEncoder, position: size_t) -> *mut EncodedFrame {
+    debug_assert!(enc.start + position < enc.size);
+    // SAFETY: Caller guarantees `enc.start + position < enc.size` within `enc.encoded_frames`.
+    unsafe { enc.encoded_frames.offset((enc.start + position) as isize) }
 }
 
 type ComparePixelsFunc = unsafe fn(*const u32, c_int, *const u32, c_int, c_int, c_int) -> bool;
@@ -953,16 +1025,35 @@ pub unsafe extern "C" fn webp_anim_encoder_refine_rect(
     }
 }
 
+/// Disposes the previous frame rectangle on `curr_canvas` if `dispose_method`
+/// is `WebpMuxDisposeBackground`.
+///
+/// # Safety
+///
+/// The caller must ensure that for the duration of this call:
+/// - `rect` is either null or properly aligned, initialized, and valid for
+///   shared reads of `size_of::<FrameRectangle>()` bytes.
+/// - When `dispose_method == WebpMuxDisposeBackground as c_int`, `curr_canvas`
+///   and `rect` (if non-null) satisfy the `# Safety` contract of
+///   `webp_util_clear_pic` (non-null, aligned, initialized `WebPPicture` valid
+///   for reads and writes of `size_of::<WebPPicture>()` bytes, non-overflowing
+///   rectangle bounds, and `u32`-aligned `argb` valid for exclusive writes over
+///   the cleared region with stride `(*curr_canvas).argb_stride`).
 unsafe fn dispose_frame_rectangle(
     dispose_method: c_int,
     rect: *const FrameRectangle,
     curr_canvas: *mut WebPPicture,
 ) {
-    unsafe {
-        debug_assert!(!rect.is_null());
-        if dispose_method == WebPMuxAnimDispose::WebpMuxDisposeBackground as c_int {
-            webp_util_clear_pic(curr_canvas, rect);
-        }
+    debug_assert!(!rect.is_null());
+    if dispose_method == WebPMuxAnimDispose::WebpMuxDisposeBackground as c_int {
+        // SAFETY: By `dispose_frame_rectangle`'s `# Safety` contract, `rect`
+        // (if non-null) is aligned, initialized, and valid for shared reads of
+        // `size_of::<FrameRectangle>()` bytes for the duration of this call.
+        let rect_ref = unsafe { rect.as_ref() };
+        // SAFETY: By `dispose_frame_rectangle`'s `# Safety` contract,
+        // `curr_canvas` and `rect_ref` satisfy `webp_util_clear_pic`'s
+        // preconditions for the duration of this call.
+        unsafe { webp_util_clear_pic(curr_canvas, rect_ref) };
     }
 }
 
@@ -1274,7 +1365,7 @@ unsafe fn get_previous_dispose_method(enc: *const WebPAnimEncoder) -> WebPMuxAni
     unsafe {
         debug_assert!((*enc).count >= 2); // As current and previous frames are in enc.
         let position = (*enc).count - 2;
-        let prev_enc_frame = get_frame(enc, position);
+        let prev_enc_frame = get_frame(&*enc, position);
         if (*prev_enc_frame).is_key_frame != 0 {
             (*prev_enc_frame).key_frame.dispose_method
         } else {
@@ -1305,7 +1396,7 @@ unsafe fn set_previous_dispose_method(
     unsafe {
         debug_assert!((*enc).count >= 2); // As current and previous frames are in enc.
         let position = (*enc).count - 2;
-        let prev_enc_frame = get_frame(enc, position);
+        let prev_enc_frame = get_frame(&*enc, position);
 
         if (*enc).prev_candidate_undecided != 0 {
             debug_assert!(dispose_method == WebPMuxAnimDispose::WebpMuxDisposeNone);
@@ -1559,7 +1650,7 @@ unsafe fn generate_candidates(
 unsafe fn increase_previous_duration(enc: *mut WebPAnimEncoder, duration: c_int) -> c_int {
     unsafe {
         let position = (*enc).count - 1;
-        let prev_enc_frame = get_frame(enc, position);
+        let prev_enc_frame = get_frame(&*enc, position);
 
         debug_assert!((*enc).count >= 1);
         debug_assert!(
@@ -1600,7 +1691,7 @@ unsafe fn increase_previous_duration(enc: *mut WebPAnimEncoder, duration: c_int)
             };
             let can_use_lossless =
                 (*enc).last_config.lossless != 0 || (*enc).options.allow_mixed != 0;
-            let curr_enc_frame = get_frame(enc, (*enc).count);
+            let curr_enc_frame = get_frame(&*enc, (*enc).count);
             (*curr_enc_frame).is_key_frame = 0;
             (*curr_enc_frame).sub_frame.id = WebPChunkId::WebpChunkAnmf;
             (*curr_enc_frame).sub_frame.x_offset = 0;
@@ -1946,298 +2037,436 @@ unsafe fn key_frame_penalty(encoded_frame: *const EncodedFrame) -> i64 {
     }
 }
 
+/// Encodes and caches the current canvas frame in `enc`.
+///
+/// # Safety
+///
+/// The caller must ensure that for the duration of this call:
+/// - `enc` is non-null, properly aligned, initialized, and valid for reads and
+///   writes of `size_of::<WebPAnimEncoder>()` bytes, with valid canvas buffers,
+///   carryover masks, `(*enc).curr_canvas` (valid `WebPPicture`), and
+///   `(*enc).encoded_frames` of length `(*enc).size` with
+///   `(*enc).start + (*enc).count < (*enc).size`.
+/// - When `(*enc).is_first_frame == 0`, `(*enc).count >= 1` on entry (so
+///   `(*enc).count - 2` after incrementing does not underflow `size_t` in
+///   `get_previous_dispose_method`/`set_previous_dispose_method`), and when
+///   `(*enc).prev_candidate_undecided == 0`, `(*enc).prev_rect` stays within
+///   canvas bounds for `dispose_frame_rectangle`.
+/// - When `(*enc).keyframe != KEYFRAME_NONE`, `0 <= (*enc).keyframe` and
+///   `(*enc).start + (*enc).keyframe as size_t < (*enc).size`.
+/// - `config` is non-null, properly aligned, initialized, and valid for shared
+///   reads of `size_of::<WebPConfig>()` bytes.
 #[must_use]
 unsafe fn cache_frame(enc: *mut WebPAnimEncoder, config: *const WebPConfig) -> c_int {
-    unsafe {
-        let mut ok = 0;
-        let mut frame_skipped = 0;
-        let mut error_code: WebPEncodingError;
-        let position = (*enc).count;
-        let encoded_frame = get_frame(enc, position);
-        let mut best_key_candidate_rect: FrameRectangle = mem::zeroed();
-        let mut best_sub_candidate_rect: FrameRectangle = mem::zeroed();
-        let mut candidate_undecided: c_int;
-        let orig_last_config = std::ptr::read(&(*enc).last_config);
-        let orig_last_config_reversed = std::ptr::read(&(*enc).last_config_reversed);
+    let mut ok = 0;
+    let mut frame_skipped = 0;
+    let mut error_code: WebPEncodingError;
+    // SAFETY: Caller guarantees `enc` is a valid `WebPAnimEncoder` pointer.
+    let position = unsafe { (*enc).count };
+    // SAFETY: Caller guarantees `(*enc).start + position < (*enc).size`.
+    let encoded_frame = unsafe { get_frame(&*enc, position) };
+    let mut best_key_candidate_rect = FrameRectangle::default();
+    let mut best_sub_candidate_rect = FrameRectangle::default();
+    let mut candidate_undecided: c_int;
+    // SAFETY: Caller guarantees `enc` is valid and initialized.
+    let orig_last_config = unsafe { std::ptr::read(&(*enc).last_config) };
+    // SAFETY: Caller guarantees `enc` is valid and initialized.
+    let orig_last_config_reversed = unsafe { std::ptr::read(&(*enc).last_config_reversed) };
 
-        (*enc).count += 1;
-        let orig_prev_dispose = if (*enc).is_first_frame == 0 {
-            get_previous_dispose_method(enc)
-        } else {
-            WebPMuxAnimDispose::WebpMuxDisposeNone
-        };
+    // SAFETY: Caller guarantees `enc` is valid for writes.
+    unsafe { (*enc).count += 1 };
+    // SAFETY: Caller guarantees `enc` is valid; when `is_first_frame == 0`,
+    // a previous frame exists for `get_previous_dispose_method`.
+    let is_first_frame = unsafe { (*enc).is_first_frame };
+    let orig_prev_dispose = if is_first_frame == 0 {
+        // SAFETY: `enc` is valid and `is_first_frame == 0`.
+        unsafe { get_previous_dispose_method(enc) }
+    } else {
+        WebPMuxAnimDispose::WebpMuxDisposeNone
+    };
 
-        'end_block: {
-            'skip_block: {
-                if (*enc).is_first_frame != 0 {
-                    // Add this as a keyframe.
-                    error_code = set_frame(
+    'end_block: {
+        'skip_block: {
+            if is_first_frame != 0 {
+                // Add this as a keyframe.
+                // SAFETY: Caller guarantees `enc`, `config`, and `encoded_frame` are valid.
+                error_code = unsafe {
+                    set_frame(
                         enc,
                         config,
                         1,
                         &mut best_key_candidate_rect,
                         encoded_frame,
                         &mut frame_skipped,
-                    );
-                    if error_code != WebPEncodingError::Vp8EncOk {
-                        break 'end_block;
-                    }
-                    debug_assert!(frame_skipped == 0); // First frame can't be skipped, even if
-                                                       // empty.
-                    debug_assert!(position == 0 && (*enc).count == 1);
+                    )
+                };
+                if error_code != WebPEncodingError::Vp8EncOk {
+                    break 'end_block;
+                }
+                debug_assert!(frame_skipped == 0); // First frame can't be skipped, even if
+                                                   // empty.
+                                                   // SAFETY: Caller guarantees `enc` is valid for reads.
+                debug_assert!(position == 0 && unsafe { (*enc).count } == 1);
+                // SAFETY: `encoded_frame` and `enc` are valid for writes.
+                unsafe {
                     (*encoded_frame).is_key_frame = 1;
                     (*enc).flush_count = 0;
                     (*enc).count_since_key_frame = 0;
-                    candidate_undecided = 0;
-                } else {
-                    (*enc).count_since_key_frame += 1;
+                }
+                candidate_undecided = 0;
+            } else {
+                // SAFETY: Caller guarantees `enc` is valid for reads and writes.
+                unsafe { (*enc).count_since_key_frame += 1 };
 
-                    // When some parts of the current original input frame (curr_canvas) did not
-                    // change since the previous original input frame (prev_canvas), consider
-                    // the encoder already did its best job at encoding these parts, and there
-                    // is no need to explicitly encode these parts again. To avoid that, copy
-                    // these pixels from curr_canvas (or prev_canvas) to canvas_carryover so
-                    // that they are detected as unchanged in the SetFrame() implementation
-                    // below. If all parts are identical, the whole frame may be skipped.
-                    // TODO: Only allocate and use canvas_carryover for lossy and near-lossless.
+                // When some parts of the current original input frame (curr_canvas) did not
+                // change since the previous original input frame (prev_canvas), consider
+                // the encoder already did its best job at encoding these parts, and there
+                // is no need to explicitly encode these parts again. To avoid that, copy
+                // these pixels from curr_canvas (or prev_canvas) to canvas_carryover so
+                // that they are detected as unchanged in the SetFrame() implementation
+                // below. If all parts are identical, the whole frame may be skipped.
+                // TODO: Only allocate and use canvas_carryover for lossy and near-lossless.
+                // SAFETY: Caller guarantees `prev_canvas`, `curr_canvas`, and
+                // `canvas_carryover` are valid, disjoint `WebPPicture` buffers.
+                unsafe {
                     copy_identical_pixels(
                         &(*enc).prev_canvas,
                         (*enc).curr_canvas,
                         &mut (*enc).canvas_carryover,
                     );
+                }
 
-                    if (*enc).count_since_key_frame <= (*enc).options.kmin {
-                        // Add this as a frame rectangle.
-                        error_code = set_frame(
+                // SAFETY: Caller guarantees `enc` is valid for reads.
+                let force_subframe = unsafe { (*enc).count_since_key_frame <= (*enc).options.kmin };
+                if force_subframe {
+                    // Add this as a frame rectangle.
+                    // SAFETY: Caller guarantees `enc`, `config`, and `encoded_frame` are valid.
+                    error_code = unsafe {
+                        set_frame(
                             enc,
                             config,
                             0,
                             &mut best_sub_candidate_rect,
                             encoded_frame,
                             &mut frame_skipped,
-                        );
-                        if error_code != WebPEncodingError::Vp8EncOk {
-                            break 'end_block;
-                        }
-                        if frame_skipped != 0 {
-                            break 'skip_block;
-                        }
+                        )
+                    };
+                    if error_code != WebPEncodingError::Vp8EncOk {
+                        break 'end_block;
+                    }
+                    if frame_skipped != 0 {
+                        break 'skip_block;
+                    }
+                    // SAFETY: `encoded_frame` and `enc` are valid for writes.
+                    unsafe {
                         (*encoded_frame).is_key_frame = 0;
                         (*enc).flush_count = (*enc).count - 1;
-                        candidate_undecided = 0;
-                    } else {
-                        // Add this as a frame rectangle to enc.
-                        // TODO: Only try to encode a subframe when it can be used (for example
-                        //       only when enc->count_since_key_frame < enc->options.kmax ||
-                        //       enc->best_delta < DELTA_INFINITY).
-                        //       frame_skipped should still be tested to keep exact same behavior.
-                        error_code = set_frame(
+                    }
+                    candidate_undecided = 0;
+                } else {
+                    // Add this as a frame rectangle to enc.
+                    // TODO: Only try to encode a subframe when it can be used (for example
+                    //       only when enc->count_since_key_frame < enc->options.kmax ||
+                    //       enc->best_delta < DELTA_INFINITY).
+                    //       frame_skipped should still be tested to keep exact same behavior.
+                    // SAFETY: Caller guarantees `enc`, `config`, and `encoded_frame` are valid.
+                    error_code = unsafe {
+                        set_frame(
                             enc,
                             config,
                             0,
                             &mut best_sub_candidate_rect,
                             encoded_frame,
                             &mut frame_skipped,
-                        );
-                        if error_code != WebPEncodingError::Vp8EncOk {
-                            break 'end_block;
-                        }
-                        if frame_skipped != 0 {
-                            break 'skip_block;
-                        }
+                        )
+                    };
+                    if error_code != WebPEncodingError::Vp8EncOk {
+                        break 'end_block;
+                    }
+                    if frame_skipped != 0 {
+                        break 'skip_block;
+                    }
 
-                        // Add this as a keyframe to enc, too.
-                        error_code = set_frame(
+                    // Add this as a keyframe to enc, too.
+                    // SAFETY: Caller guarantees `enc`, `config`, and `encoded_frame` are valid.
+                    error_code = unsafe {
+                        set_frame(
                             enc,
                             config,
                             1,
                             &mut best_key_candidate_rect,
                             encoded_frame,
                             &mut frame_skipped,
-                        );
-                        if error_code != WebPEncodingError::Vp8EncOk {
-                            break 'end_block;
-                        }
-                        debug_assert!(frame_skipped == 0); // keyframe cannot be an empty rectangle.
+                        )
+                    };
+                    if error_code != WebPEncodingError::Vp8EncOk {
+                        break 'end_block;
+                    }
+                    debug_assert!(frame_skipped == 0); // keyframe cannot be an empty rectangle.
 
-                        // Analyze size difference of the two variants.
-                        let curr_delta = key_frame_penalty(encoded_frame);
-                        if curr_delta <= (*enc).best_delta {
-                            // Pick this as the keyframe.
-                            if (*enc).keyframe != KEYFRAME_NONE {
-                                let old_keyframe = get_frame(enc, (*enc).keyframe as size_t);
-                                debug_assert!((*old_keyframe).is_key_frame != 0);
-                                (*old_keyframe).is_key_frame = 0;
-                            }
+                    // Analyze size difference of the two variants.
+                    // SAFETY: `encoded_frame` is a valid initialized `EncodedFrame`.
+                    let curr_delta = unsafe { key_frame_penalty(encoded_frame) };
+                    // SAFETY: Caller guarantees `enc` is valid for reads.
+                    if curr_delta <= unsafe { (*enc).best_delta } {
+                        // Pick this as the keyframe.
+                        // SAFETY: Caller guarantees `enc` is valid; if `keyframe != KEYFRAME_NONE`,
+                        // `keyframe` is a valid index in `encoded_frames`.
+                        let prev_keyframe = unsafe { (*enc).keyframe };
+                        if prev_keyframe != KEYFRAME_NONE {
+                            // SAFETY: `prev_keyframe` is a valid cached frame index.
+                            let old_keyframe = unsafe { get_frame(&*enc, prev_keyframe as size_t) };
+                            // SAFETY: `old_keyframe` is a valid `EncodedFrame`.
+                            debug_assert!(unsafe { (*old_keyframe).is_key_frame } != 0);
+                            // SAFETY: `old_keyframe` is valid for writes.
+                            unsafe { (*old_keyframe).is_key_frame = 0 };
+                        }
+                        // SAFETY: `encoded_frame` and `enc` are valid for writes.
+                        unsafe {
                             (*encoded_frame).is_key_frame = 1;
-                            candidate_undecided = 1;
                             (*enc).keyframe = position as c_int;
                             (*enc).best_delta = curr_delta;
                             (*enc).flush_count = (*enc).count - 1; // We can flush previous frames.
-                        } else {
-                            (*encoded_frame).is_key_frame = 0;
-                            candidate_undecided = 0;
                         }
-                        // Note: We need '>=' below because when kmin and kmax are both zero,
-                        // count_since_key_frame will always be > kmax.
-                        if (*enc).count_since_key_frame >= (*enc).options.kmax {
-                            // Start a new sequence of kmin subframes, followed by (kmax-kmin)
-                            // candidate frames. Exactly one of these candidate frames will end up
-                            // as a keyframe in the output encoded animation.
+                        candidate_undecided = 1;
+                    } else {
+                        // SAFETY: `encoded_frame` is valid for writes.
+                        unsafe { (*encoded_frame).is_key_frame = 0 };
+                        candidate_undecided = 0;
+                    }
+                    // Note: We need '>=' below because when kmin and kmax are both zero,
+                    // count_since_key_frame will always be > kmax.
+                    // SAFETY: Caller guarantees `enc` is valid for reads.
+                    if unsafe { (*enc).count_since_key_frame >= (*enc).options.kmax } {
+                        // Start a new sequence of kmin subframes, followed by (kmax-kmin)
+                        // candidate frames. Exactly one of these candidate frames will end up
+                        // as a keyframe in the output encoded animation.
+                        // SAFETY: Caller guarantees `enc` is valid for writes.
+                        unsafe {
                             (*enc).count_since_key_frame = 0;
                             (*enc).best_delta = DELTA_INFINITY;
-                            // Freeze the previous candidate, whether it is a keyframe or not.
-                            candidate_undecided = 0;
                             (*enc).keyframe = KEYFRAME_NONE;
                             // Flush all previous frames.
                             (*enc).flush_count = (*enc).count - 1;
                         }
+                        // Freeze the previous candidate, whether it is a keyframe or not.
+                        candidate_undecided = 0;
                     }
                 }
+            }
 
-                if (*encoded_frame).is_key_frame != 0 {
-                    // A keyframe does not carry any pixels over from previous frames.
-                    WebPCopyPixels((*enc).curr_canvas, &mut (*enc).canvas_carryover);
-                } else {
-                    let curr_rect = &best_sub_candidate_rect;
-                    let mut curr_canvas_in_curr_rect: WebPPicture = mem::zeroed();
-                    let mut canvas_carryover_in_curr_rect: WebPPicture = mem::zeroed();
+            // SAFETY: `encoded_frame` is a valid `EncodedFrame`.
+            let is_key_frame = unsafe { (*encoded_frame).is_key_frame };
+            if is_key_frame != 0 {
+                // A keyframe does not carry any pixels over from previous frames.
+                // SAFETY: `curr_canvas` and `canvas_carryover` are valid `WebPPicture`s.
+                unsafe { WebPCopyPixels((*enc).curr_canvas, &mut (*enc).canvas_carryover) };
+            } else {
+                let curr_rect = &best_sub_candidate_rect;
+                // SAFETY: All-zero bytes form a valid `WebPPicture`.
+                let mut curr_canvas_in_curr_rect: WebPPicture = unsafe { mem::zeroed() };
+                // SAFETY: All-zero bytes form a valid `WebPPicture`.
+                let mut canvas_carryover_in_curr_rect: WebPPicture = unsafe { mem::zeroed() };
 
-                    // There is no carried over pixel in the disposed rectangle, if any.
-                    // Note that this could not have been done earlier because the decision to
-                    // dispose a frame is taken when encoding a next frame's candidate.
-                    let prev_dispose_method = get_previous_dispose_method(enc);
-                    debug_assert!(
-                        prev_dispose_method == WebPMuxAnimDispose::WebpMuxDisposeNone
-                            || (*enc).prev_candidate_undecided == 0
-                    );
+                // There is no carried over pixel in the disposed rectangle, if any.
+                // Note that this could not have been done earlier because the decision to
+                // dispose a frame is taken when encoding a next frame's candidate.
+                // SAFETY: `enc` is valid and `is_first_frame == 0` on the subframe path.
+                let prev_dispose_method = unsafe { get_previous_dispose_method(enc) };
+                debug_assert!(
+                    prev_dispose_method == WebPMuxAnimDispose::WebpMuxDisposeNone
+                        // SAFETY: Caller guarantees `enc` is valid for reads.
+                        || unsafe { (*enc).prev_candidate_undecided } == 0
+                );
+                // SAFETY: `(*enc).prev_rect` is an initialized `FrameRectangle` within
+                // canvas bounds, and `(*enc).canvas_carryover` is a valid, disjoint
+                // `WebPPicture` with `u32`-aligned `argb` buffer for exclusive writes.
+                unsafe {
                     dispose_frame_rectangle(
                         prev_dispose_method as c_int,
                         &(*enc).prev_rect,
                         &mut (*enc).canvas_carryover,
                     );
+                }
 
-                    // The pixels outside the current frame rectangle are not carried over.
-                    // Focus on the current frame rectangle.
-                    if WebPPictureView(
+                // The pixels outside the current frame rectangle are not carried over.
+                // Focus on the current frame rectangle.
+                // SAFETY: `curr_canvas` and `canvas_carryover` are valid `WebPPicture`s
+                // and the output view structs are fresh stack locals.
+                let view_ok = unsafe {
+                    WebPPictureView(
                         (*enc).curr_canvas,
                         curr_rect.x_offset,
                         curr_rect.y_offset,
                         curr_rect.width,
                         curr_rect.height,
                         &mut curr_canvas_in_curr_rect,
-                    ) == 0
-                        || WebPPictureView(
+                    )
+                } != 0
+                    && unsafe {
+                        WebPPictureView(
                             &mut (*enc).canvas_carryover,
                             curr_rect.x_offset,
                             curr_rect.y_offset,
                             curr_rect.width,
                             curr_rect.height,
                             &mut canvas_carryover_in_curr_rect,
-                        ) == 0
-                    {
-                        error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
-                        break 'end_block;
-                    }
+                        )
+                    } != 0;
+                if !view_ok {
+                    error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
+                    break 'end_block;
+                }
 
-                    if (*enc).best_candidate_carries_over != 0 {
-                        // Carry over the pixels that were set to fully transparent in the current
-                        // frame (meaning they are left untouched in canvas_carryover). Copy the
-                        // other pixels (the explicitly encoded ones) from the original input
-                        // canvas (curr_canvas) to next frame's canvas_carryover.
+                // SAFETY: Caller guarantees `enc` is valid for reads.
+                if unsafe { (*enc).best_candidate_carries_over } != 0 {
+                    // Carry over the pixels that were set to fully transparent in the current
+                    // frame (meaning they are left untouched in canvas_carryover). Copy the
+                    // other pixels (the explicitly encoded ones) from the original input
+                    // canvas (curr_canvas) to next frame's canvas_carryover.
+                    // SAFETY: Both views cover `curr_rect` and `best_candidate_carryover_mask`
+                    // has canvas-sized allocation.
+                    unsafe {
                         copy_masked_pixels(
                             &curr_canvas_in_curr_rect,
                             (*enc).best_candidate_carryover_mask,
                             &mut canvas_carryover_in_curr_rect,
                         );
-                    } else {
-                        // No pixel is carried over from previous frames, either because the
-                        // current subframe is not blended, or because no pixel was set to
-                        // TRANSPARENT_COLOR.
+                    }
+                } else {
+                    // No pixel is carried over from previous frames, either because the
+                    // current subframe is not blended, or because no pixel was set to
+                    // TRANSPARENT_COLOR.
+                    // SAFETY: Both views are valid `WebPPicture`s of matching dimensions.
+                    unsafe {
                         WebPCopyPixels(
                             &curr_canvas_in_curr_rect,
                             &mut canvas_carryover_in_curr_rect,
                         );
                     }
                 }
-
-                // Save the current frame environment as the previous frame environment for
-                // the next call to this function.
-                WebPCopyPixels((*enc).curr_canvas, &mut (*enc).prev_canvas);
-                (*enc).prev_candidate_undecided = candidate_undecided;
-                if candidate_undecided != 0 {
-                    // The previous frame rectangle is not known for sure. Do not save it.
-                } else {
-                    (*enc).prev_rect = if (*encoded_frame).is_key_frame != 0 {
-                        best_key_candidate_rect
-                    } else {
-                        best_sub_candidate_rect
-                    };
-                }
-                (*enc).is_first_frame = 0;
             }
 
-            ok = 1;
-            (*enc).in_frame_count += 1;
+            // Save the current frame environment as the previous frame environment for
+            // the next call to this function.
+            // SAFETY: `curr_canvas` and `prev_canvas` are valid `WebPPicture`s.
+            unsafe { WebPCopyPixels((*enc).curr_canvas, &mut (*enc).prev_canvas) };
+            // SAFETY: Caller guarantees `enc` is valid for writes.
+            unsafe { (*enc).prev_candidate_undecided = candidate_undecided };
+            if candidate_undecided != 0 {
+                // The previous frame rectangle is not known for sure. Do not save it.
+            } else {
+                let prev_rect = if is_key_frame != 0 {
+                    best_key_candidate_rect
+                } else {
+                    best_sub_candidate_rect
+                };
+                // SAFETY: Caller guarantees `enc` is valid for writes.
+                unsafe { (*enc).prev_rect = prev_rect };
+            }
+            // SAFETY: Caller guarantees `enc` is valid for writes.
+            unsafe { (*enc).is_first_frame = 0 };
         }
 
-        if ok == 0 || frame_skipped != 0 {
-            frame_release(encoded_frame);
-            if ok == 0 {
+        ok = 1;
+        // SAFETY: Caller guarantees `enc` is valid for reads and writes.
+        unsafe { (*enc).in_frame_count += 1 };
+    }
+
+    if ok == 0 || frame_skipped != 0 {
+        // SAFETY: `encoded_frame` was obtained from `get_frame(enc, position)`
+        // within the live `(*enc).encoded_frames` `webp_safe_calloc` allocation,
+        // so it is non-null, aligned, initialized, and exclusively accessible
+        // here; its bitstreams are null or owned `WebPMalloc` buffers.
+        unsafe { frame_release(&mut *encoded_frame) };
+        if ok == 0 {
+            // SAFETY: Caller guarantees `enc` is valid for writes.
+            unsafe {
                 (*enc).last_config = orig_last_config;
                 (*enc).last_config_reversed = orig_last_config_reversed;
-                if (*enc).is_first_frame == 0 {
-                    set_previous_dispose_method(enc, orig_prev_dispose);
-                }
-                mark_error2(
-                    enc,
-                    "ERROR adding frame. WebPEncodingError\0".as_ptr() as *const c_char,
-                    error_code as c_int,
-                );
             }
-            // We reset some counters, as the frame addition failed/was skipped.
+            // SAFETY: Caller guarantees `enc` is valid for reads.
+            if unsafe { (*enc).is_first_frame } == 0 {
+                // SAFETY: `enc` is valid and `is_first_frame == 0`.
+                unsafe { set_previous_dispose_method(enc, orig_prev_dispose) };
+            }
+            // SAFETY: Caller guarantees `enc` is valid for exclusive writes.
+            mark_error2(
+                unsafe { &mut *enc },
+                c"ERROR adding frame. WebPEncodingError",
+                error_code as c_int,
+            );
+        }
+        // We reset some counters, as the frame addition failed/was skipped.
+        // SAFETY: Caller guarantees `enc` is valid for reads and writes.
+        unsafe {
             (*enc).count -= 1;
             if (*enc).is_first_frame == 0 {
                 (*enc).count_since_key_frame -= 1;
             }
         }
-        (*(*enc).curr_canvas).error_code = error_code; // report error_code
-        debug_assert!(ok != 0 || error_code != WebPEncodingError::Vp8EncOk);
-        ok
     }
+    // SAFETY: Caller guarantees `enc` and `(*enc).curr_canvas` are valid for writes.
+    unsafe { (*(*enc).curr_canvas).error_code = error_code }; // report error_code
+    debug_assert!(ok != 0 || error_code != WebPEncodingError::Vp8EncOk);
+    ok
 }
 
+/// Flushes `(*enc).flush_count` ready frames into `(*enc).mux` and compacts the
+/// remaining cached frames to the front of `(*enc).encoded_frames`.
+///
+/// # Safety
+///
+/// The caller must ensure `enc` is non-null, properly aligned, initialized, and
+/// valid for exclusive reads and writes of `size_of::<WebPAnimEncoder>()` bytes
+/// for the duration of this call, with `(*enc).mux` non-null and valid, and
+/// `(*enc).encoded_frames` a live `webp_safe_calloc` allocation of `(*enc).size`
+/// `EncodedFrame`s with `(*enc).start + (*enc).count <= (*enc).size` and
+/// `(*enc).flush_count <= (*enc).count`.
 #[must_use]
 unsafe fn flush_frames(enc: *mut WebPAnimEncoder) -> c_int {
-    unsafe {
-        while (*enc).flush_count > 0 {
-            let curr = get_frame(enc, 0);
-            let info = if (*curr).is_key_frame != 0 {
+    // SAFETY: Caller guarantees `enc` is valid for reads.
+    while unsafe { (*enc).flush_count } > 0 {
+        // SAFETY: `flush_count > 0` implies `start < size`.
+        let curr = unsafe { get_frame(&*enc, 0) };
+        // SAFETY: `curr` points to an initialized `EncodedFrame` within `encoded_frames`.
+        let info = unsafe {
+            if (*curr).is_key_frame != 0 {
                 &(*curr).key_frame as *const WebPMuxFrameInfo
             } else {
                 &(*curr).sub_frame as *const WebPMuxFrameInfo
+            }
+        };
+        // SAFETY: Caller guarantees `enc` is valid for reads.
+        debug_assert!(unsafe { !(*enc).mux.is_null() });
+        // SAFETY: `(*enc).mux` and `info` are valid for `WebPMuxPushFrame`.
+        let err = unsafe { WebPMuxPushFrame((*enc).mux, info, 1) };
+        if err != WebPMuxError::WebpMuxOk {
+            // SAFETY: Caller guarantees `enc` is valid for exclusive writes.
+            mark_error2(unsafe { &mut *enc }, c"ERROR adding frame. WebPMuxError", err as c_int);
+            return 0;
+        }
+        // SAFETY: Caller guarantees `enc` is valid for reads.
+        if unsafe { (*enc).options.verbose } != 0 {
+            // SAFETY: `info` points to an initialized `WebPMuxFrameInfo` inside `*curr`.
+            let (x_offset, y_offset, dispose_method, blend_method) = unsafe {
+                ((*info).x_offset, (*info).y_offset, (*info).dispose_method, (*info).blend_method)
             };
-            debug_assert!(!(*enc).mux.is_null());
-            let err = WebPMuxPushFrame((*enc).mux, info, 1);
-            if err != WebPMuxError::WebpMuxOk {
-                mark_error2(
-                    enc,
-                    "ERROR adding frame. WebPMuxError\0".as_ptr() as *const c_char,
-                    err as c_int,
-                );
-                return 0;
-            }
-            if (*enc).options.verbose != 0 {
-                eprintln!(
-                    "INFO: Added frame. offset:{},{} dispose:{:?} blend:{:?}",
-                    (*info).x_offset,
-                    (*info).y_offset,
-                    (*info).dispose_method,
-                    (*info).blend_method
-                );
-            }
-            (*enc).out_frame_count += 1;
-            frame_release(curr);
+            eprintln!(
+                "INFO: Added frame. offset:{},{} dispose:{:?} blend:{:?}",
+                x_offset, y_offset, dispose_method, blend_method
+            );
+        }
+        // SAFETY: Caller guarantees `enc` is valid for writes.
+        unsafe { (*enc).out_frame_count += 1 };
+        // SAFETY: `curr` was obtained from `get_frame(enc, 0)` within the live
+        // `(*enc).encoded_frames` `webp_safe_calloc` allocation, so it is
+        // non-null, aligned, initialized, and exclusively accessible now that
+        // `info` is no longer used; its bitstreams are null or owned
+        // `WebPMalloc` buffers.
+        unsafe { frame_release(&mut *curr) };
+        // SAFETY: Caller guarantees `enc` is valid for reads and writes.
+        unsafe {
             (*enc).start += 1;
             (*enc).flush_count -= 1;
             (*enc).count -= 1;
@@ -2245,12 +2474,18 @@ unsafe fn flush_frames(enc: *mut WebPAnimEncoder) -> c_int {
                 (*enc).keyframe -= 1;
             }
         }
+    }
 
-        if (*enc).count > 0 && (*enc).start != 0 {
-            // Move remaining frames starting at enc->start to index 0.
-            for i in 0..(*enc).count {
-                let old_idx = (*enc).start + i;
-                let mut temp: EncodedFrame = mem::zeroed();
+    // SAFETY: Caller guarantees `enc` is valid for reads.
+    let (count, start) = unsafe { ((*enc).count, (*enc).start) };
+    if count > 0 && start != 0 {
+        // Move remaining frames starting at enc->start to index 0.
+        for i in 0..count {
+            let old_idx = start + i;
+            let mut temp = EncodedFrame::default();
+            // SAFETY: `i < old_idx < (*enc).size`, so both slots are distinct
+            // elements within the live `(*enc).encoded_frames` allocation.
+            unsafe {
                 std::ptr::copy_nonoverlapping((*enc).encoded_frames.add(i), &mut temp, 1);
                 std::ptr::copy_nonoverlapping(
                     (*enc).encoded_frames.add(old_idx),
@@ -2258,14 +2493,20 @@ unsafe fn flush_frames(enc: *mut WebPAnimEncoder) -> c_int {
                     1,
                 );
                 std::ptr::copy_nonoverlapping(&temp, (*enc).encoded_frames.add(old_idx), 1);
-                frame_release(&mut *(*enc).encoded_frames.add(old_idx));
             }
-            (*enc).start = 0;
-        } else if (*enc).count == 0 {
-            (*enc).start = 0;
+            // SAFETY: `old_idx < (*enc).size` is within the live
+            // `(*enc).encoded_frames` `webp_safe_calloc` allocation, so the
+            // slot is non-null, aligned, initialized, and exclusively
+            // accessible; its bitstreams are null or owned `WebPMalloc` buffers.
+            unsafe { frame_release(&mut *(*enc).encoded_frames.add(old_idx)) };
         }
-        1
+        // SAFETY: Caller guarantees `enc` is valid for writes.
+        unsafe { (*enc).start = 0 };
+    } else if count == 0 {
+        // SAFETY: Caller guarantees `enc` is valid for writes.
+        unsafe { (*enc).start = 0 };
     }
+    1
 }
 
 /// Optimize the given frame for WebP, encode it and add it to the
@@ -2322,10 +2563,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
             if !frame.is_null() {
                 (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
             }
-            mark_error(
-                enc,
-                "ERROR adding frame: animation already assembled\0".as_ptr() as *const c_char,
-            );
+            mark_error(&mut *enc, c"ERROR adding frame: animation already assembled");
             return 0;
         }
 
@@ -2336,11 +2574,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
                 if !frame.is_null() {
                     (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
                 }
-                mark_error(
-                    enc,
-                    "ERROR adding frame: timestamps must be non-decreasing\0".as_ptr()
-                        as *const c_char,
-                );
+                mark_error(&mut *enc, c"ERROR adding frame: timestamps must be non-decreasing");
                 return 0;
             }
         }
@@ -2349,17 +2583,14 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
             (*frame).error_code = WebPEncodingError::Vp8EncOk;
             if (*frame).width != (*enc).canvas_width || (*frame).height != (*enc).canvas_height {
                 (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
-                mark_error(
-                    enc,
-                    "ERROR adding frame: Invalid frame dimensions\0".as_ptr() as *const c_char,
-                );
+                mark_error(&mut *enc, c"ERROR adding frame: Invalid frame dimensions");
                 return 0;
             }
 
             if validate_allocated_picture(frame) == 0 {
                 mark_error2(
-                    enc,
-                    "ERROR adding frame. WebPEncodingError\0".as_ptr() as *const c_char,
+                    &mut *enc,
+                    c"ERROR adding frame. WebPEncodingError",
                     (*frame).error_code as c_int,
                 );
                 return 0;
@@ -2373,10 +2604,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
                     );
                 }
                 if crate::enc::WebPPictureYUVAToARGB(frame) == 0 {
-                    mark_error(
-                        enc,
-                        "ERROR converting frame from YUV(A) to ARGB\0".as_ptr() as *const c_char,
-                    );
+                    mark_error(&mut *enc, c"ERROR converting frame from YUV(A) to ARGB");
                     return 0;
                 }
             }
@@ -2384,17 +2612,14 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
             if !encoder_config.is_null() {
                 if WebPValidateConfig(encoder_config) == 0 {
                     (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
-                    mark_error(
-                        enc,
-                        "ERROR adding frame: Invalid WebPConfig\0".as_ptr() as *const c_char,
-                    );
+                    mark_error(&mut *enc, c"ERROR adding frame: Invalid WebPConfig");
                     return 0;
                 }
                 config = std::ptr::read(encoder_config);
             } else {
                 if webp_config_init(&mut config) == 0 {
                     (*frame).error_code = WebPEncodingError::Vp8EncErrorInvalidConfiguration;
-                    mark_error(enc, "Cannot Init config\0".as_ptr() as *const c_char);
+                    mark_error(&mut *enc, c"Cannot Init config");
                     return 0;
                 }
                 config.lossless = 1;
@@ -2402,14 +2627,14 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
         }
 
         if (*enc).is_first_frame == 0 {
-            let prev_enc_frame = get_frame(enc, (*enc).count - 1);
+            let prev_enc_frame = get_frame(&*enc, (*enc).count - 1);
             prev_duration = (*prev_enc_frame).sub_frame.duration;
             will_split = prev_duration + (prev_frame_duration as c_int) >= MAX_DURATION as c_int;
             if increase_previous_duration(enc, prev_frame_duration as c_int) == 0 {
                 if !frame.is_null() {
                     (*frame).error_code = WebPEncodingError::Vp8EncErrorOutOfMemory;
                 }
-                mark_error(enc, "ERROR adding frame: Out of memory\0".as_ptr() as *const c_char);
+                mark_error(&mut *enc, c"ERROR adding frame: Out of memory");
                 return 0;
             }
             // increase_previous_duration() may add a frame to avoid exceeding
@@ -2453,7 +2678,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
             if will_split {
                 (*enc).prev_timestamp = timestamp;
             } else {
-                let prev_enc_frame = get_frame(enc, (*enc).count - 1);
+                let prev_enc_frame = get_frame(&*enc, (*enc).count - 1);
                 (*prev_enc_frame).sub_frame.duration = prev_duration;
                 (*prev_enc_frame).key_frame.duration = prev_duration;
             }
@@ -2465,54 +2690,89 @@ pub unsafe extern "C" fn WebPAnimEncoderAdd(
 // -----------------------------------------------------------------------------
 // Bitstream assembly.
 
+/// Decodes `frame`'s bitstream onto `canvas` at `(frame.x_offset, frame.y_offset)`.
+///
+/// # Safety
+///
+/// The caller must ensure that for the duration of this call:
+/// - `frame` is non-null, properly aligned, initialized, and valid for shared
+///   reads of `size_of::<WebPMuxFrameInfo>()` bytes, with
+///   `(*frame).bitstream.bytes` valid for reads of `(*frame).bitstream.size`
+///   initialized `u8` bytes within a single live allocation.
+/// - `canvas` satisfies the `# Safety` contract of `webp_util_clear_pic` with
+///   `rect = None` (non-null, aligned, initialized `WebPPicture` valid for
+///   exclusive reads and writes of `size_of::<WebPPicture>()` bytes,
+///   non-overflowing `width`/`height`, and `u32`-aligned `argb` valid for
+///   exclusive writes over `0..(*canvas).width` by `0..(*canvas).height` with
+///   stride `(*canvas).argb_stride`), and is disjoint from `frame` and
+///   `(*frame).bitstream.bytes`.
 #[must_use]
 unsafe fn decode_frame_onto_canvas(
     frame: *const WebPMuxFrameInfo,
     canvas: *mut WebPPicture,
 ) -> c_int {
-    unsafe {
-        let image = &(*frame).bitstream as *const WebPData;
-        let mut sub_image: WebPPicture = mem::zeroed();
-        let mut config: WebPDecoderConfig = mem::zeroed();
-        if webp_init_decoder_config(&mut config) == 0 {
-            return 0;
-        }
-        webp_util_clear_pic(canvas, std::ptr::null_mut());
-        if webp_get_features((*image).bytes, (*image).size, &mut config.input)
-            != VP8StatusCode::Vp8StatusOk
-        {
-            return 0;
-        }
-        if WebPPictureView(
+    // SAFETY: Caller guarantees `frame` is non-null, aligned, and initialized.
+    let image = unsafe { &(*frame).bitstream as *const WebPData };
+    // SAFETY: All-zero bytes form a valid `WebPPicture`.
+    let mut sub_image: WebPPicture = unsafe { mem::zeroed() };
+    // SAFETY: All-zero bytes form a valid `WebPDecoderConfig`.
+    let mut config: WebPDecoderConfig = unsafe { mem::zeroed() };
+    if webp_init_decoder_config(&mut config) == 0 {
+        return 0;
+    }
+    // SAFETY: By `decode_frame_onto_canvas`'s `# Safety` contract, `canvas`
+    // satisfies `webp_util_clear_pic`'s preconditions with `rect = None` for
+    // the duration of this call.
+    unsafe { webp_util_clear_pic(canvas, None) };
+    // SAFETY: Caller guarantees `(*image).bytes` is valid for reads of
+    // `(*image).size` initialized bytes, and `config.input` is exclusively owned.
+    if unsafe { webp_get_features((*image).bytes, (*image).size, &mut config.input) }
+        != VP8StatusCode::Vp8StatusOk
+    {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `canvas` and `frame` are valid, and `sub_image`
+    // is a fresh stack local.
+    if unsafe {
+        WebPPictureView(
             canvas,
             (*frame).x_offset,
             (*frame).y_offset,
             config.input.width,
             config.input.height,
             &mut sub_image,
-        ) == 0
-        {
-            return 0;
-        }
-        config.output.is_external_memory = 1;
-        #[cfg(target_endian = "big")]
-        {
-            config.output.colorspace = WebpCspMode::MODE_ARGB;
-        }
-        #[cfg(not(target_endian = "big"))]
-        {
-            config.output.colorspace = WebpCspMode::MODE_BGRA;
-        }
+        )
+    } == 0
+    {
+        return 0;
+    }
+    config.output.is_external_memory = 1;
+    #[cfg(target_endian = "big")]
+    {
+        config.output.colorspace = WebpCspMode::MODE_ARGB;
+    }
+    #[cfg(not(target_endian = "big"))]
+    {
+        config.output.colorspace = WebpCspMode::MODE_BGRA;
+    }
+    // SAFETY: `config.output.colorspace` is an RGBA mode, so the `rgba` union
+    // variant is active.
+    unsafe {
         config.output.u.rgba.rgba = sub_image.argb as *mut u8;
         config.output.u.rgba.stride = sub_image.argb_stride * 4;
         config.output.u.rgba.size =
             config.output.u.rgba.stride as usize * sub_image.height as usize;
-
-        if WebPDecode((*image).bytes, (*image).size, &mut config) != VP8StatusCode::Vp8StatusOk {
-            return 0;
-        }
-        1
     }
+
+    // SAFETY: `(*image).bytes[..(*image).size]` is valid for reads, and
+    // `config.output.u.rgba` points to the exclusively writable `sub_image` view
+    // inside `canvas`.
+    if unsafe { WebPDecode((*image).bytes, (*image).size, &mut config) }
+        != VP8StatusCode::Vp8StatusOk
+    {
+        return 0;
+    }
+    1
 }
 
 #[must_use]
@@ -2663,13 +2923,13 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
         mark_no_error(&mut *enc);
 
         if webp_data.is_null() {
-            mark_error(enc, "ERROR assembling: NULL input\0".as_ptr() as *const c_char);
+            mark_error(&mut *enc, c"ERROR assembling: NULL input");
             return 0;
         }
         webp_data_init(webp_data);
 
         if (*enc).in_frame_count == 0 {
-            mark_error(enc, "ERROR: No frames to assemble\0".as_ptr() as *const c_char);
+            mark_error(&mut *enc, c"ERROR: No frames to assemble");
             return 0;
         }
 
@@ -2679,7 +2939,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
                 ((*enc).prev_timestamp as u32).wrapping_sub((*enc).first_timestamp as u32) as f64;
             let average_duration = (delta_time / ((*enc).in_frame_count - 1) as f64) as c_int;
             if increase_previous_duration(enc, average_duration) == 0 {
-                mark_error(enc, "ERROR assembling: Out of memory\0".as_ptr() as *const c_char);
+                mark_error(&mut *enc, c"ERROR assembling: Out of memory");
                 return 0;
             }
         }
@@ -2695,14 +2955,14 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
         let mut err = WebPMuxSetCanvasSize(mux, (*enc).canvas_width, (*enc).canvas_height);
         if err != WebPMuxError::WebpMuxOk {
             webp_data_clear(webp_data);
-            mark_error2(enc, "ERROR assembling WebP\0".as_ptr() as *const c_char, err as c_int);
+            mark_error2(&mut *enc, c"ERROR assembling WebP", err as c_int);
             return 0;
         }
 
         err = WebPMuxSetAnimationParams(mux, &(*enc).options.anim_params);
         if err != WebPMuxError::WebpMuxOk {
             webp_data_clear(webp_data);
-            mark_error2(enc, "ERROR assembling WebP\0".as_ptr() as *const c_char, err as c_int);
+            mark_error2(&mut *enc, c"ERROR assembling WebP", err as c_int);
             return 0;
         }
 
@@ -2710,7 +2970,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
         err = WebPMuxAssemble(mux, webp_data);
         if err != WebPMuxError::WebpMuxOk {
             webp_data_clear(webp_data);
-            mark_error2(enc, "ERROR assembling WebP\0".as_ptr() as *const c_char, err as c_int);
+            mark_error2(&mut *enc, c"ERROR assembling WebP", err as c_int);
             return 0;
         }
 
@@ -2718,7 +2978,7 @@ pub unsafe extern "C" fn WebPAnimEncoderAssemble(
             err = optimize_single_frame(enc, webp_data);
             if err != WebPMuxError::WebpMuxOk {
                 webp_data_clear(webp_data);
-                mark_error2(enc, "ERROR assembling WebP\0".as_ptr() as *const c_char, err as c_int);
+                mark_error2(&mut *enc, c"ERROR assembling WebP", err as c_int);
                 return 0;
             }
         }

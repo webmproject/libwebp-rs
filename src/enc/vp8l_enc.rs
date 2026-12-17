@@ -1873,8 +1873,15 @@ fn apply_cross_color_filter(
 
 // -----------------------------------------------------------------------------
 
+/// # Safety
+/// The caller must ensure:
+/// - `pic` is non-null, properly aligned for `WebPPicture`, and points to a live, initialized
+///   `WebPPicture` within a single allocation valid for reads of `size_of::<WebPPicture>()` bytes
+///   for the duration of the call.
+/// - `(*pic).writer` is `Some(writer)` and is safe to call with the 21-byte RIFF header slice and
+///   `pic` without invalidating `pic`.
 #[must_use]
-fn write_riff_header(pic: &WebPPicture, riff_size: size_t, vp8l_size: size_t) -> bool {
+unsafe fn write_riff_header(pic: *const WebPPicture, riff_size: size_t, vp8l_size: size_t) -> bool {
     let mut riff: [u8; RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE + VP8L_SIGNATURE_SIZE] = [
         b'R',
         b'I',
@@ -1898,11 +1905,17 @@ fn write_riff_header(pic: &WebPPicture, riff_size: size_t, vp8l_size: size_t) ->
         0,
         VP8L_MAGIC_BYTE,
     ];
+    // SAFETY: `riff` has length `RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE + VP8L_SIGNATURE_SIZE` (21),
+    // so both `TAG_SIZE` (4) and `RIFF_HEADER_SIZE + TAG_SIZE` (16) have at least 4 writable bytes.
     unsafe {
         put_le32(riff[TAG_SIZE..].as_mut_ptr(), riff_size as u32);
         put_le32(riff[(RIFF_HEADER_SIZE + TAG_SIZE)..].as_mut_ptr(), vp8l_size as u32);
     }
-    unsafe { pic.writer.expect("writer must be set")(riff.as_ptr(), size_of_val(&riff), pic) != 0 }
+    // SAFETY: By `# Safety`, `pic` is valid for reads and `(*pic).writer` is safe to invoke with
+    // `riff` and `pic`.
+    unsafe {
+        (*pic).writer.expect("writer must be set")(riff.as_ptr(), size_of_val(&riff), pic) != 0
+    }
 }
 
 #[must_use]
@@ -1927,9 +1940,25 @@ fn write_real_alpha_and_version(bw: &mut VP8LBitWriter, has_alpha: c_int) -> boo
     bw.error == 0
 }
 
+/// # Safety
+/// The caller must ensure:
+/// - `pic` is non-null, properly aligned for `WebPPicture`, and points to a live, initialized
+///   `WebPPicture` within a single allocation valid for reads and derived from a pointer with
+///   exclusive write provenance for writing `(*pic).error_code` (with no overlapping
+///   `&WebPPicture` reference live during the call).
+/// - If `bw.error == 0`, `(*pic).writer` is `Some(writer)` and is safe to call with the finished
+///   bit-writer slices and `pic` without invalidating `pic` or `bw`.
+/// - `bw` is an initialized `VP8LBitWriter` valid for `vp8l_bit_writer_finish` and
+///   `vp8l_bit_writer_num_bytes`.
 #[must_use]
-fn write_image(pic: &WebPPicture, bw: &mut VP8LBitWriter, coded_size: &mut size_t) -> bool {
+unsafe fn write_image(
+    pic: *const WebPPicture,
+    bw: &mut VP8LBitWriter,
+    coded_size: &mut size_t,
+) -> bool {
+    // SAFETY: `bw` is an initialized, exclusively borrowed `VP8LBitWriter` per `# Safety`.
     let webpll_data = unsafe { vp8l_bit_writer_finish(bw) };
+    // SAFETY: `bw` is an initialized `VP8LBitWriter` per `# Safety`.
     let webpll_size = unsafe { vp8l_bit_writer_num_bytes(bw) };
     let vp8l_size = VP8L_SIGNATURE_SIZE + webpll_size;
     let pad = vp8l_size & 1;
@@ -1937,20 +1966,28 @@ fn write_image(pic: &WebPPicture, bw: &mut VP8LBitWriter, coded_size: &mut size_
     *coded_size = 0;
 
     if bw.error != 0 {
+        // SAFETY: `pic` is valid for reads and exclusive writes to `error_code` per `# Safety`.
         return unsafe { webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorOutOfMemory) }
             != 0;
     }
 
-    if !write_riff_header(pic, riff_size, vp8l_size)
-        || unsafe { pic.writer.expect("writer must be set")(webpll_data, webpll_size, pic) } == 0
-    {
+    // SAFETY: `pic` is valid for reads and `(*pic).writer` is safe to invoke with the RIFF header
+    // and finished `webpll_data[..webpll_size]` buffer per `# Safety`.
+    if unsafe {
+        !write_riff_header(pic, riff_size, vp8l_size)
+            || (*pic).writer.expect("writer must be set")(webpll_data, webpll_size, pic) == 0
+    } {
+        // SAFETY: `pic` is valid for reads and exclusive writes to `error_code` per `# Safety`.
         return unsafe { webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorBadWrite) }
             != 0;
     }
 
     if pad != 0 {
         let pad_byte = [0u8; 1];
-        if unsafe { pic.writer.expect("writer must be set")(pad_byte.as_ptr(), 1, pic) } == 0 {
+        // SAFETY: `pic` is valid for reads and `(*pic).writer` is safe to invoke with `pad_byte`
+        // per `# Safety`.
+        if unsafe { (*pic).writer.expect("writer must be set")(pad_byte.as_ptr(), 1, pic) } == 0 {
+            // SAFETY: `pic` is valid for reads and exclusive writes to `error_code` per `# Safety`.
             return unsafe { webp_encoding_set_error(pic, WebPEncodingError::Vp8EncErrorBadWrite) }
                 != 0;
         }
@@ -2354,39 +2391,87 @@ fn encode_palette(
 // -----------------------------------------------------------------------------
 // VP8LEncoder
 
+/// # Safety
+/// The caller must ensure:
+/// - `picture` is non-null, properly aligned for `WebPPicture`, and points to a live, initialized
+///   `WebPPicture` within a single allocation valid for reads of `size_of::<WebPPicture>()` bytes
+///   and, if allocation fails while `(*picture).error_code == WebPEncodingError::Vp8EncOk`,
+///   derived from a pointer with exclusive write provenance for writing `(*picture).error_code`
+///   via `webp_encoding_set_error`.
+/// - `config` and `picture` are stored in the returned `VP8LEncoder` without dereferencing on
+///   success; if subsequent operations dereference them, they must remain valid for the encoder's
+///   lifetime.
+/// - On non-null return, the returned pointer is a live, exclusively owned, properly aligned,
+///   zero-initialized `VP8LEncoder` allocated by `webp_safe_calloc` and must be freed via
+///   `vp8l_encoder_delete`.
 #[must_use]
-fn vp8l_encoder_new(config: *const WebPConfig, picture: *const WebPPicture) -> *mut VP8LEncoder {
+unsafe fn vp8l_encoder_new(
+    config: *const WebPConfig,
+    picture: *const WebPPicture,
+) -> *mut VP8LEncoder {
     let enc = webp_safe_calloc(1, size_of::<VP8LEncoder>()) as *mut VP8LEncoder;
     if enc.is_null() {
+        // SAFETY: By `# Safety`, `picture` is non-null, properly aligned, and points to a live,
+        // initialized `WebPPicture` valid for reading `error_code` and exclusive writes to
+        // `error_code` when `Vp8EncOk`.
         unsafe {
             webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorOutOfMemory);
         }
         return ptr::null_mut();
     }
+    // SAFETY: `enc` is non-null (checked above), exclusively owned, properly aligned for
+    // `VP8LEncoder` (allocated by `webp_safe_calloc` for `size_of::<VP8LEncoder>()` bytes), and
+    // zero-initialized (a valid representation for all `VP8LEncoder` fields, including
+    // `VP8LEncoderARGBContent::EncoderNone == 0`).
     unsafe {
         (*enc).config = config;
         (*enc).pic = picture;
         (*enc).argb_content = VP8LEncoderARGBContent::EncoderNone;
-
+    }
+    // SAFETY: `VP8LEncDspInit` performs one-time synchronized initialization of global lossless
+    // encoder DSP function pointers.
+    unsafe {
         VP8LEncDspInit();
     }
 
     enc
 }
 
-fn vp8l_encoder_delete(enc: *mut VP8LEncoder) {
+/// # Safety
+/// The caller must ensure:
+/// - Either `enc` is null (a no-op), or:
+///   - `enc` is properly aligned for `VP8LEncoder`, points to a live, initialized `VP8LEncoder`
+///     within a single allocation of `size_of::<VP8LEncoder>()` bytes allocated by
+///     `webp_safe_calloc` / `webp_safe_malloc` (as returned by `vp8l_encoder_new`), and is
+///     exclusively accessible (no aliasing references exist) for the duration of the call.
+///   - `(*enc).hash_chain.offset_length`, every block pointer reachable from `(*enc).refs[0..4]`
+///     (`refs` and `free_blocks` lists), and `(*enc).transform_mem` are each either null or live,
+///     exclusively owned allocations from `webp_safe_malloc` / `webp_safe_calloc` not yet freed.
+///   - For each `i in 0..4`, `(*enc).refs[i].tail` is either null or a live, properly aligned,
+///     exclusively writable `*mut PixOrCopyBlock` pointer; every non-null `PixOrCopyBlock`
+///     reachable from `(*enc).refs[i].refs` or `(*enc).refs[i].free_blocks` is initialized and
+///     valid for reading `.next`; and the `refs` and `free_blocks` lists are acyclic and disjoint
+///     (no shared nodes that would cause a double-free).
+///   - `enc` is not dereferenced or freed again after this call returns.
+unsafe fn vp8l_encoder_delete(enc: *mut VP8LEncoder) {
     if !enc.is_null() {
+        // SAFETY: `enc` is non-null (checked above) and, by `# Safety`, `(*enc).hash_chain` is a
+        // live, exclusively accessible `VP8LHashChain` whose `offset_length` is null or an owned
+        // `webp_safe_malloc` allocation. Using `&raw mut` avoids retagging `(*enc).refs`.
         unsafe {
-            vp8l_hash_chain_clear(&mut (*enc).hash_chain);
+            vp8l_hash_chain_clear(&raw mut (*enc).hash_chain);
         }
         for i in 0..4 {
+            // SAFETY: `enc` is non-null and, by `# Safety`, `(*enc).refs[i]` is a live,
+            // exclusively accessible `VP8LBackwardRefs` with valid `tail` and acyclic, disjoint
+            // owned block lists. Using `&raw mut` preserves `(*enc).refs[i].tail` provenance.
             unsafe {
-                vp8l_backward_refs_clear(&mut (*enc).refs[i]);
+                vp8l_backward_refs_clear(&raw mut (*enc).refs[i]);
             }
         }
-        unsafe {
-            clear_transform_buffer(&mut *enc);
-        }
+        // SAFETY: `enc` is non-null, properly aligned, live, initialized, and exclusively
+        // accessible per `# Safety`; all `(*enc).refs[i].tail` writes above have completed.
+        clear_transform_buffer(unsafe { &mut *enc });
         webp_safe_free(enc.cast());
     }
 }
@@ -2701,12 +2786,31 @@ unsafe extern "C" fn encode_stream_hook(input: *mut c_void, data2: *mut c_void) 
 
 /// Encodes the main image stream using the supplied bit writer.
 /// Returns false in case of error (stored in picture->error_code).
+///
+/// # Safety
+/// The caller must ensure:
+/// - `config` is non-null, properly aligned for `WebPConfig`, and points to a live, initialized
+///   `WebPConfig` valid for reads for the duration of the call.
+/// - `picture` is non-null, properly aligned for `WebPPicture`, and points to a live, initialized
+///   `WebPPicture` within a single allocation valid for reads and derived from a pointer with
+///   exclusive write provenance for writing `(*picture).error_code` (with no overlapping shared
+///   `&WebPPicture` reference live during the call), and its ARGB plane is valid for reads for the
+///   duration of the call.
+/// - If `(*picture).stats` is non-null, it is properly aligned and valid for exclusive reads and
+///   writes of `WebPAuxStats` for the duration of the call (non-aliasing with `config`, `picture`,
+///   and `bw_main`).
+/// - If `(*picture).progress_hook` is `Some`, it is safe to invoke during the call without
+///   mutating or invalidating `config`, `picture`, or `bw_main`.
+/// - `bw_main` is non-null, properly aligned for `VP8LBitWriter`, and points to a live,
+///   initialized, exclusively accessible `VP8LBitWriter`.
 #[must_use]
 pub unsafe fn vp8l_encode_stream(
     config: *const WebPConfig,
     picture: *const WebPPicture,
     bw_main: *mut VP8LBitWriter,
 ) -> c_int {
+    // SAFETY: By `# Safety`, `picture` is a live, initialized, properly aligned `WebPPicture`
+    // with exclusive write provenance for `error_code`, and `config`/`picture` outlive `enc_main`.
     let enc_main = unsafe { vp8l_encoder_new(config, picture) };
     let mut enc_side = ptr::null_mut::<VP8LEncoder>();
     let mut crunch_configs: [CrunchConfig; CRUNCH_CONFIGS_MAX] =
@@ -2725,6 +2829,8 @@ pub unsafe fn vp8l_encode_stream(
     let worker_interface = unsafe { WebPGetWorkerInterface() };
 
     if enc_main.is_null() || unsafe { vp8l_bit_writer_init(bw_side.as_mut_ptr(), 0) } == 0 {
+        // SAFETY: `enc_main` is either null or freshly allocated by `vp8l_encoder_new`,
+        // exclusively owned, and not used again after this return.
         unsafe { vp8l_encoder_delete(enc_main) };
         return unsafe {
             webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorOutOfMemory)
@@ -2799,7 +2905,8 @@ pub unsafe fn vp8l_encode_stream(
                     debug_assert!(false);
                 }
                 picture_side.progress_hook = None; // Progress hook is not thread-safe.
-                param.picture = &picture_side; // No need to free a view afterwards.
+                let picture_side_ptr = (&raw mut picture_side).cast_const();
+                param.picture = picture_side_ptr; // No need to free a view afterwards.
                 param.stats = if unsafe { (*picture).stats.is_null() } {
                     ptr::null_mut()
                 } else {
@@ -2814,7 +2921,11 @@ pub unsafe fn vp8l_encode_stream(
                 }
                 param.bw = &mut bw_side;
                 // Create a side encoder.
-                enc_side = unsafe { vp8l_encoder_new(config, &picture_side) };
+                // SAFETY: `picture_side_ptr` is derived via `&raw mut picture_side` from the live,
+                // initialized local `WebPPicture` view with exclusive write provenance for
+                // `error_code` (no `&picture_side` borrow overlaps), and `config`/`picture_side`
+                // outlive `enc_side`.
+                enc_side = unsafe { vp8l_encoder_new(config, picture_side_ptr) };
                 if enc_side.is_null() || unsafe { !encoder_init(&mut *enc_side) } {
                     return unsafe {
                         webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorOutOfMemory);
@@ -2918,6 +3029,8 @@ pub unsafe fn vp8l_encode_stream(
     ) -> c_int {
         unsafe {
             vp8l_bit_writer_wipe_out(bw_side);
+            // SAFETY: `enc_main` and `enc_side` are each either null or exclusively owned
+            // `VP8LEncoder` allocations from `vp8l_encoder_new`, freed once on exit.
             vp8l_encoder_delete(enc_main);
             vp8l_encoder_delete(enc_side);
             ((*picture).error_code == WebPEncodingError::Vp8EncOk) as c_int
@@ -2930,6 +3043,25 @@ pub unsafe fn vp8l_encode_stream(
 /// Encodes the picture.
 /// Returns 0 if config or picture is NULL or picture doesn't have valid argb
 /// input.
+///
+/// # Safety
+/// The caller must ensure:
+/// - `picture` is either null (returning `0`), or properly aligned for `WebPPicture` and points to
+///   a live, initialized `WebPPicture` within a single allocation valid for reads and derived from
+///   a pointer with exclusive write provenance for writing `(*picture).error_code` (with no
+///   overlapping `&WebPPicture` reference live during the call), and its ARGB plane (when valid)
+///   is readable for the duration of the call.
+/// - If `(*picture).stats` is non-null, it is properly aligned and valid for exclusive reads and
+///   writes of `WebPAuxStats` for the duration of the call (non-aliasing with `config` and
+///   `picture`).
+/// - If `(*picture).extra_info` is non-null, it is valid for writes of at least
+///   `(((*picture).width + 15) / 16) * (((*picture).height + 15) / 16)` bytes (non-aliasing with
+///   `config`, `picture`, and `(*picture).stats`).
+/// - If `(*picture).writer` or `(*picture).progress_hook` is `Some`, it is safe to invoke during
+///   the call without mutating or invalidating `config`, `picture`, `(*picture).stats`, or
+///   `(*picture).extra_info`.
+/// - `config` is either null (recording `Vp8EncErrorNullParameter` and returning `0`), or properly
+///   aligned and points to a live, initialized `WebPConfig` valid for reads for the call.
 #[must_use]
 pub unsafe fn vp8l_encode_image(config: *const WebPConfig, picture: *const WebPPicture) -> c_int {
     let mut coded_size = 0;
@@ -2939,16 +3071,21 @@ pub unsafe fn vp8l_encode_image(config: *const WebPConfig, picture: *const WebPP
     if picture.is_null() {
         return 0;
     }
-    let picture = unsafe { &*picture };
 
-    if config.is_null() || picture.argb.is_null() {
+    // SAFETY: `picture` is non-null (checked above), properly aligned, live, and initialized with
+    // no conflicting mutable borrow per `# Safety`.
+    if config.is_null() || unsafe { (*picture).argb.is_null() } {
         return unsafe {
             webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorNullParameter)
         };
     }
 
-    let width = picture.width;
-    let height = picture.height;
+    // SAFETY: `picture` is non-null, properly aligned, live, and initialized with no conflicting
+    // mutable borrow per `# Safety`.
+    let width = unsafe { (*picture).width };
+    // SAFETY: `picture` is non-null, properly aligned, live, and initialized with no conflicting
+    // mutable borrow per `# Safety`.
+    let height = unsafe { (*picture).height };
     // Initialize BitWriter with size corresponding to 16 bpp to photo images and
     // 8 bpp for graphical images.
     let initial_size = if unsafe { (*config).image_hint == WebPImageHint::WebPHintGraph } {
@@ -2960,25 +3097,42 @@ pub unsafe fn vp8l_encode_image(config: *const WebPConfig, picture: *const WebPP
         unsafe {
             webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorOutOfMemory);
         }
-        return goto_error(bw.as_mut_ptr(), picture);
+        // SAFETY: `bw` is a zero-initialized local `VP8LBitWriter` and `picture` is valid for
+        // reads and exclusive `error_code` writes per `# Safety`.
+        return unsafe { goto_error(bw.as_mut_ptr(), picture) };
     }
     let mut bw = unsafe { bw.assume_init() };
 
     if unsafe { webp_report_progress(picture, 1, &mut percent) } == 0 {
-        return goto_user_abort(&mut bw, picture);
+        // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+        return unsafe { goto_user_abort(&mut bw, picture) };
     }
-    fn goto_user_abort(bw: *mut VP8LBitWriter, picture: &WebPPicture) -> c_int {
+    /// # Safety
+    /// The caller must ensure:
+    /// - `bw` is non-null, properly aligned for `VP8LBitWriter`, and points to a live,
+    ///   initialized, exclusively accessible `VP8LBitWriter` valid for `vp8l_bit_writer_wipe_out`.
+    /// - `picture` is non-null, properly aligned for `WebPPicture`, and points to a live,
+    ///   initialized `WebPPicture` valid for reads and derived from a pointer with exclusive write
+    ///   provenance for writing `(*picture).error_code` (with no overlapping `&WebPPicture` live).
+    unsafe fn goto_user_abort(bw: *mut VP8LBitWriter, picture: *const WebPPicture) -> c_int {
+        // SAFETY: `picture` is valid for reading and writing `error_code` per `# Safety`.
         unsafe {
             webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorUserAbort);
         }
-        return goto_error(bw, picture);
+        // SAFETY: `bw` and `picture` satisfy `goto_error`'s `# Safety` preconditions.
+        unsafe { goto_error(bw, picture) }
     }
     // Reset stats (for pure lossless coding)
-    if !picture.stats.is_null() {
+    // SAFETY: `picture` is non-null, properly aligned, live, and initialized with no conflicting
+    // mutable borrow per `# Safety`.
+    let stats_ptr = unsafe { (*picture).stats };
+    if !stats_ptr.is_null() {
         unsafe {
-            memset(picture.stats.cast(), 0, size_of::<WebPAuxStats>());
+            memset(stats_ptr.cast(), 0, size_of::<WebPAuxStats>());
         }
-        let stats = unsafe { &mut *picture.stats };
+        // SAFETY: `stats_ptr` is non-null (checked above), zero-initialized by `memset` above,
+        // and valid for exclusive writes to `WebPAuxStats` per `# Safety`.
+        let stats = unsafe { &mut *stats_ptr };
         stats.psnr[0] = 99.;
         stats.psnr[1] = 99.;
         stats.psnr[2] = 99.;
@@ -2987,11 +3141,15 @@ pub unsafe fn vp8l_encode_image(config: *const WebPConfig, picture: *const WebPP
     }
 
     // Write image size.
-    if !write_image_size(picture, &mut bw) {
+    // SAFETY: `picture` is non-null, properly aligned, live, and initialized per `# Safety`;
+    // `write_image_size` only reads `width`/`height` without mutating `picture`, and the temporary
+    // shared borrow ends on return.
+    if !write_image_size(unsafe { &*picture }, &mut bw) {
         unsafe {
             webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorOutOfMemory);
         }
-        return goto_error(&mut bw, picture);
+        // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+        return unsafe { goto_error(&mut bw, picture) };
     }
 
     let has_alpha = WebPPictureHasTransparency(picture);
@@ -3000,59 +3158,93 @@ pub unsafe fn vp8l_encode_image(config: *const WebPConfig, picture: *const WebPP
         unsafe {
             webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorOutOfMemory);
         }
-        return goto_error(&mut bw, picture);
+        // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+        return unsafe { goto_error(&mut bw, picture) };
     }
 
     if unsafe { webp_report_progress(picture, 2, &mut percent) } == 0 {
-        return goto_user_abort(&mut bw, picture);
+        // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+        return unsafe { goto_user_abort(&mut bw, picture) };
     }
 
     // Encode main image stream.
+    // SAFETY: `config` and `picture` are non-null, valid, and `picture` retains the caller's
+    // raw pointer write provenance for `error_code` (no `&WebPPicture` borrow is live), and
+    // `&mut bw` is a live, initialized, exclusively borrowed `VP8LBitWriter`.
     if unsafe { vp8l_encode_stream(config, picture, &mut bw) } == 0 {
-        return goto_error(&mut bw, picture);
+        // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+        return unsafe { goto_error(&mut bw, picture) };
     }
 
     if unsafe { webp_report_progress(picture, 99, &mut percent) } == 0 {
-        return goto_user_abort(&mut bw, picture);
+        // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+        return unsafe { goto_user_abort(&mut bw, picture) };
     }
 
     // Finish the RIFF chunk.
-    if !write_image(picture, &mut bw, &mut coded_size) {
-        return goto_error(&mut bw, picture);
+    // SAFETY: `picture` is non-null, properly aligned, live, and initialized with exclusive write
+    // provenance for `error_code` (no `&WebPPicture` borrow is live), `(*picture).writer` is valid
+    // per `# Safety`, and `bw` is an initialized `VP8LBitWriter`.
+    if unsafe { !write_image(picture, &mut bw, &mut coded_size) } {
+        // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+        return unsafe { goto_error(&mut bw, picture) };
     }
 
     if unsafe { webp_report_progress(picture, 100, &mut percent) } == 0 {
-        return goto_user_abort(&mut bw, picture);
+        // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+        return unsafe { goto_user_abort(&mut bw, picture) };
     }
 
     if cfg!(not(feature = "webp_disable_stats")) {
         // Save size.
-        if !picture.stats.is_null() {
+        // SAFETY: `picture` is non-null, properly aligned, live, and initialized with no
+        // conflicting mutable borrow per `# Safety`.
+        let stats_ptr = unsafe { (*picture).stats };
+        if !stats_ptr.is_null() {
             unsafe {
-                (*picture.stats).coded_size += coded_size as c_int;
-                (*picture.stats).lossless_size = coded_size as c_int;
+                (*stats_ptr).coded_size += coded_size as c_int;
+                (*stats_ptr).lossless_size = coded_size as c_int;
             }
         }
     }
 
-    if !picture.extra_info.is_null() {
+    // SAFETY: `picture` is non-null, properly aligned, live, and initialized with no conflicting
+    // mutable borrow per `# Safety`.
+    let extra_info = unsafe { (*picture).extra_info };
+    if !extra_info.is_null() {
         let mb_w = (width + 15) >> 4;
         let mb_h = (height + 15) >> 4;
         unsafe {
-            memset(picture.extra_info.cast(), 0, mb_w as usize * mb_h as usize * size_of::<u8>());
+            memset(extra_info.cast(), 0, mb_w as usize * mb_h as usize * size_of::<u8>());
         }
     }
 
     // TODO: b/425837989 - To be replaced with RAII
-    fn goto_error(bw: *mut VP8LBitWriter, picture: &WebPPicture) -> c_int {
-        unsafe {
-            if (*bw).error != 0 {
+    /// # Safety
+    /// The caller must ensure:
+    /// - `bw` is non-null, properly aligned for `VP8LBitWriter`, and points to a live,
+    ///   initialized, exclusively accessible `VP8LBitWriter` valid for reading `error` and for
+    ///   `vp8l_bit_writer_wipe_out`.
+    /// - `picture` is non-null, properly aligned for `WebPPicture`, and points to a live,
+    ///   initialized `WebPPicture` valid for reads and derived from a pointer with exclusive write
+    ///   provenance for writing `(*picture).error_code` (with no overlapping `&WebPPicture` live).
+    unsafe fn goto_error(bw: *mut VP8LBitWriter, picture: *const WebPPicture) -> c_int {
+        // SAFETY: `bw` is non-null, properly aligned, live, and initialized per `# Safety`.
+        if unsafe { (*bw).error != 0 } {
+            // SAFETY: `picture` is valid for reading and writing `error_code` per `# Safety`.
+            unsafe {
                 webp_encoding_set_error(picture, WebPEncodingError::Vp8EncErrorOutOfMemory);
             }
+        }
+        // SAFETY: `bw` is valid and exclusively accessible for `vp8l_bit_writer_wipe_out` per
+        // `# Safety`.
+        unsafe {
             vp8l_bit_writer_wipe_out(bw);
         }
-        (picture.error_code == WebPEncodingError::Vp8EncOk) as c_int
+        // SAFETY: `picture` is non-null, properly aligned, live, and initialized per `# Safety`.
+        unsafe { ((*picture).error_code == WebPEncodingError::Vp8EncOk) as c_int }
     }
-    goto_error(&mut bw, picture)
+    // SAFETY: `bw` is an initialized local `VP8LBitWriter` and `picture` satisfies `# Safety`.
+    unsafe { goto_error(&mut bw, picture) }
 }
 //------------------------------------------------------------------------------

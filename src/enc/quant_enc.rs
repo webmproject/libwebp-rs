@@ -487,37 +487,31 @@ const WEIGHT_TRELLIS: [u16; 16] = if USE_TDISTO {
 };
 
 /// Init/Copy the common fields in score.
-fn init_score(rd: *mut VP8ModeScore) {
-    unsafe {
-        (*rd).d = 0;
-        (*rd).sd = 0;
-        (*rd).r = 0;
-        (*rd).h = 0;
-        (*rd).nz = 0;
-        (*rd).score = MAX_COST;
-    }
+fn init_score(rd: &mut VP8ModeScore) {
+    rd.d = 0;
+    rd.sd = 0;
+    rd.r = 0;
+    rd.h = 0;
+    rd.nz = 0;
+    rd.score = MAX_COST;
 }
 
-fn copy_score(dst: *mut VP8ModeScore, src: *const VP8ModeScore) {
-    unsafe {
-        (*dst).d = (*src).d;
-        (*dst).sd = (*src).sd;
-        (*dst).r = (*src).r;
-        (*dst).h = (*src).h;
-        (*dst).nz = (*src).nz; // note that nz is not accumulated, but just copied.
-        (*dst).score = (*src).score;
-    }
+fn copy_score(dst: &mut VP8ModeScore, src: &VP8ModeScore) {
+    dst.d = src.d;
+    dst.sd = src.sd;
+    dst.r = src.r;
+    dst.h = src.h;
+    dst.nz = src.nz; // note that nz is not accumulated, but just copied.
+    dst.score = src.score;
 }
 
-fn add_score(dst: *mut VP8ModeScore, src: *const VP8ModeScore) {
-    unsafe {
-        (*dst).d += (*src).d;
-        (*dst).sd += (*src).sd;
-        (*dst).r += (*src).r;
-        (*dst).h += (*src).h;
-        (*dst).nz |= (*src).nz; // here, new nz bits are accumulated.
-        (*dst).score += (*src).score;
-    }
+fn add_score(dst: &mut VP8ModeScore, src: &VP8ModeScore) {
+    dst.d += src.d;
+    dst.sd += src.sd;
+    dst.r += src.r;
+    dst.h += src.h;
+    dst.nz |= src.nz; // here, new nz bits are accumulated.
+    dst.score += src.score;
 }
 
 //------------------------------------------------------------------------------
@@ -1339,7 +1333,9 @@ fn pick_best_intra_4(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) -> c_int {
         }
 
         // finalize state
-        copy_score(rd, &rd_best);
+        // SAFETY: `rd` is non-null, aligned, initialized, valid for reads/writes, and exclusively
+        // accessible during the call per `vp8_decimate`; `rd_best` is a disjoint local.
+        copy_score(&mut *rd, &rd_best);
         vp8_set_intra4_mode(it, &(*rd).modes_i4[0]);
         swap_out(it);
         libc::memcpy(
@@ -1401,7 +1397,9 @@ fn pick_best_uv(it: *mut VP8EncIterator, rd: *mut VP8ModeScore) {
             }
         }
         vp8_set_intra_uv_mode(it, (*rd).mode_uv);
-        add_score(rd, &rd_best);
+        // SAFETY: `rd` is non-null, aligned, initialized, valid for reads/writes, and exclusively
+        // accessible during the call per `vp8_decimate`; `rd_best` is a disjoint local.
+        add_score(&mut *rd, &rd_best);
         if (dst != dst0) {
             // copy 16x8 block if needed
             VP8Copy16x8.expect("VP8Copy16x8 must be set")(dst, dst0);
@@ -1597,7 +1595,9 @@ fn refine_using_distortion(
 /// # Safety
 /// - `it` must be a valid, aligned, non-null pointer to an initialized `VP8EncIterator` with a
 ///   valid `enc` pointer.
-/// - `rd` must be a valid, aligned, non-null pointer to a `VP8ModeScore`.
+/// - `rd` must be a non-null, aligned pointer valid for reads and writes of an initialized
+///   `VP8ModeScore`, and must not be aliased or accessed via any other pointer (such as `it`)
+///   for the duration of the call.
 pub unsafe fn vp8_decimate(
     it: *mut VP8EncIterator,
     rd: *mut VP8ModeScore,
@@ -1605,7 +1605,9 @@ pub unsafe fn vp8_decimate(
 ) -> c_int {
     let method = unsafe { (*(*it).enc).method };
 
-    init_score(rd);
+    // SAFETY: `rd` is non-null, aligned, initialized, valid for reads/writes, and exclusively
+    // accessible for the duration of the borrow per the caller contract.
+    init_score(unsafe { &mut *rd });
 
     // We can perform predictions for Luma16x16 and Chroma8x8 already.
     // Luma4x4 predictions needs to be done as-we-go.

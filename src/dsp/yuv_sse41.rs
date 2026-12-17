@@ -403,9 +403,10 @@ unsafe fn store_16(v: __m128i, dst: *mut u8) {
     unsafe { _mm_storeu_si128(dst as *mut __m128i, v) }
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn webp_sse41_shuff_helper(
+#[target_feature(enable = "sse4.1")]
+fn webp_sse41_shuff_helper(
     out: &mut [__m128i; 6],
     out_idx: usize,
     a0: __m128i,
@@ -418,20 +419,18 @@ unsafe fn webp_sse41_shuff_helper(
     shuff1: __m128i,
     shuff2: __m128i,
 ) {
-    unsafe {
-        let tmp0 = _mm_shuffle_epi8(a0, shuff0);
-        let tmp1 = _mm_shuffle_epi8(a1, shuff1);
-        let tmp2 = _mm_shuffle_epi8(a2, shuff2);
-        let tmp3 = _mm_shuffle_epi8(a3, shuff0);
-        let tmp4 = _mm_shuffle_epi8(a4, shuff1);
-        let tmp5 = _mm_shuffle_epi8(a5, shuff2);
+    let tmp0 = _mm_shuffle_epi8(a0, shuff0);
+    let tmp1 = _mm_shuffle_epi8(a1, shuff1);
+    let tmp2 = _mm_shuffle_epi8(a2, shuff2);
+    let tmp3 = _mm_shuffle_epi8(a3, shuff0);
+    let tmp4 = _mm_shuffle_epi8(a4, shuff1);
+    let tmp5 = _mm_shuffle_epi8(a5, shuff2);
 
-        /* OR everything to get one channel */
-        let tmp6 = _mm_or_si128(tmp0, tmp1);
-        let tmp7 = _mm_or_si128(tmp3, tmp4);
-        out[out_idx + 0] = _mm_or_si128(tmp6, tmp2);
-        out[out_idx + 1] = _mm_or_si128(tmp7, tmp5);
-    }
+    /* OR everything to get one channel */
+    let tmp6 = _mm_or_si128(tmp0, tmp1);
+    let tmp7 = _mm_or_si128(tmp3, tmp4);
+    out[out_idx + 0] = _mm_or_si128(tmp6, tmp2);
+    out[out_idx + 1] = _mm_or_si128(tmp7, tmp5);
 }
 
 /// Unpack the 8b input rgbrgbrgbrgb ... as contiguous registers:
@@ -528,9 +527,11 @@ unsafe fn argb_packed_to_rgb_planar16_sse41(
 }
 
 /// This function computes (RG * MULT_RG + GB * MULT_GB + ROUNDER) >> DESCALE_FIX
-#[inline(always)]
+#[inline]
+#[must_use]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn transform<const DESCALE_FIX: c_int>(
+#[target_feature(enable = "sse4.1")]
+fn transform<const DESCALE_FIX: c_int>(
     rg_lo: __m128i,
     rg_hi: __m128i,
     gb_lo: __m128i,
@@ -538,68 +539,62 @@ unsafe fn transform<const DESCALE_FIX: c_int>(
     mult_rg: __m128i,
     mult_gb: __m128i,
     rounder: __m128i,
-    out: &mut __m128i,
-) {
-    unsafe {
-        let v0_lo = _mm_madd_epi16(rg_lo, mult_rg);
-        let v0_hi = _mm_madd_epi16(rg_hi, mult_rg);
-        let v1_lo = _mm_madd_epi16(gb_lo, mult_gb);
-        let v1_hi = _mm_madd_epi16(gb_hi, mult_gb);
-        let v2_lo = _mm_add_epi32(v0_lo, v1_lo);
-        let v2_hi = _mm_add_epi32(v0_hi, v1_hi);
-        let v3_lo = _mm_add_epi32(v2_lo, rounder);
-        let v3_hi = _mm_add_epi32(v2_hi, rounder);
-        let v5_lo = _mm_srai_epi32(v3_lo, DESCALE_FIX);
-        let v5_hi = _mm_srai_epi32(v3_hi, DESCALE_FIX);
-        *out = _mm_packs_epi32(v5_lo, v5_hi);
-    }
+) -> __m128i {
+    let v0_lo = _mm_madd_epi16(rg_lo, mult_rg);
+    let v0_hi = _mm_madd_epi16(rg_hi, mult_rg);
+    let v1_lo = _mm_madd_epi16(gb_lo, mult_gb);
+    let v1_hi = _mm_madd_epi16(gb_hi, mult_gb);
+    let v2_lo = _mm_add_epi32(v0_lo, v1_lo);
+    let v2_hi = _mm_add_epi32(v0_hi, v1_hi);
+    let v3_lo = _mm_add_epi32(v2_lo, rounder);
+    let v3_hi = _mm_add_epi32(v2_hi, rounder);
+    let v5_lo = _mm_srai_epi32(v3_lo, DESCALE_FIX);
+    let v5_hi = _mm_srai_epi32(v3_hi, DESCALE_FIX);
+    _mm_packs_epi32(v5_lo, v5_hi)
 }
 
-#[inline(always)]
+#[inline]
+#[must_use]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn mk_cst_16(a: i16, b: i16) -> __m128i {
-    unsafe { _mm_set_epi16(b, a, b, a, b, a, b, a) }
+#[target_feature(enable = "sse4.1")]
+fn mk_cst_16(a: i16, b: i16) -> __m128i {
+    _mm_set_epi16(b, a, b, a, b, a, b, a)
 }
 
-#[inline(always)]
+#[inline]
+#[must_use]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn convert_rgb_to_y_impl_sse41(r: &__m128i, g: &__m128i, b: &__m128i, y: &mut __m128i) {
-    unsafe {
-        let rg_y = mk_cst_16(16839, (33059 - 16384) as i16);
-        let gb_y = mk_cst_16(16384, 6420);
-        let half_y = _mm_set1_epi32(((16 << YUV_FIX) + YUV_HALF) as i32);
+#[target_feature(enable = "sse4.1")]
+fn convert_rgb_to_y_impl_sse41(r: __m128i, g: __m128i, b: __m128i) -> __m128i {
+    let rg_y = mk_cst_16(16839, (33059 - 16384) as i16);
+    let gb_y = mk_cst_16(16384, 6420);
+    let half_y = _mm_set1_epi32(((16 << YUV_FIX) + YUV_HALF) as i32);
 
-        let rg_lo = _mm_unpacklo_epi16(*r, *g);
-        let rg_hi = _mm_unpackhi_epi16(*r, *g);
-        let gb_lo = _mm_unpacklo_epi16(*g, *b);
-        let gb_hi = _mm_unpackhi_epi16(*g, *b);
-        transform::<YUV_FIX>(rg_lo, rg_hi, gb_lo, gb_hi, rg_y, gb_y, half_y, y);
-    }
+    let rg_lo = _mm_unpacklo_epi16(r, g);
+    let rg_hi = _mm_unpackhi_epi16(r, g);
+    let gb_lo = _mm_unpacklo_epi16(g, b);
+    let gb_hi = _mm_unpackhi_epi16(g, b);
+    transform::<YUV_FIX>(rg_lo, rg_hi, gb_lo, gb_hi, rg_y, gb_y, half_y)
 }
 
-#[inline(always)]
+#[inline]
+#[must_use]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn convert_rgb_to_uv_sse41(
-    r: &__m128i,
-    g: &__m128i,
-    b: &__m128i,
-    u: &mut __m128i,
-    v: &mut __m128i,
-) {
-    unsafe {
-        let rg_u = mk_cst_16(-9719, -19081);
-        let gb_u = mk_cst_16(0, 28800);
-        let rg_v = mk_cst_16(28800, 0);
-        let gb_v = mk_cst_16(-24116, -4684);
-        let half_uv = _mm_set1_epi32((((128 << YUV_FIX) + YUV_HALF) << 2) as i32);
+#[target_feature(enable = "sse4.1")]
+fn convert_rgb_to_uv_sse41(r: __m128i, g: __m128i, b: __m128i) -> (__m128i, __m128i) {
+    let rg_u = mk_cst_16(-9719, -19081);
+    let gb_u = mk_cst_16(0, 28800);
+    let rg_v = mk_cst_16(28800, 0);
+    let gb_v = mk_cst_16(-24116, -4684);
+    let half_uv = _mm_set1_epi32((((128 << YUV_FIX) + YUV_HALF) << 2) as i32);
 
-        let rg_lo = _mm_unpacklo_epi16(*r, *g);
-        let rg_hi = _mm_unpackhi_epi16(*r, *g);
-        let gb_lo = _mm_unpacklo_epi16(*g, *b);
-        let gb_hi = _mm_unpackhi_epi16(*g, *b);
-        transform::<{ YUV_FIX + 2 }>(rg_lo, rg_hi, gb_lo, gb_hi, rg_u, gb_u, half_uv, u);
-        transform::<{ YUV_FIX + 2 }>(rg_lo, rg_hi, gb_lo, gb_hi, rg_v, gb_v, half_uv, v);
-    }
+    let rg_lo = _mm_unpacklo_epi16(r, g);
+    let rg_hi = _mm_unpackhi_epi16(r, g);
+    let gb_lo = _mm_unpacklo_epi16(g, b);
+    let gb_hi = _mm_unpackhi_epi16(g, b);
+    let u = transform::<{ YUV_FIX + 2 }>(rg_lo, rg_hi, gb_lo, gb_hi, rg_u, gb_u, half_uv);
+    let v = transform::<{ YUV_FIX + 2 }>(rg_lo, rg_hi, gb_lo, gb_hi, rg_v, gb_v, half_uv);
+    (u, v)
 }
 
 #[cfg(target_feature = "sse4.1")]
@@ -613,20 +608,18 @@ unsafe fn convert_rgb_to_y_helper_sse41(
     unsafe {
         for j in 0..2 {
             let zero = _mm_setzero_si128();
-            let mut y0 = _mm_setzero_si128();
-            let mut y1 = _mm_setzero_si128();
 
             // Convert to 16-bit Y.
             let r = _mm_unpacklo_epi8(rgb_plane[if swap_rb { 4 } else { 0 } + j], zero);
             let g = _mm_unpacklo_epi8(rgb_plane[2 + j], zero);
             let b = _mm_unpacklo_epi8(rgb_plane[if swap_rb { 0 } else { 4 } + j], zero);
-            convert_rgb_to_y_impl_sse41(&r, &g, &b, &mut y0);
+            let y0 = convert_rgb_to_y_impl_sse41(r, g, b);
 
             // Convert to 16-bit Y.
             let r = _mm_unpackhi_epi8(rgb_plane[if swap_rb { 4 } else { 0 } + j], zero);
             let g = _mm_unpackhi_epi8(rgb_plane[2 + j], zero);
             let b = _mm_unpackhi_epi8(rgb_plane[if swap_rb { 0 } else { 4 } + j], zero);
-            convert_rgb_to_y_impl_sse41(&r, &g, &b, &mut y1);
+            let y1 = convert_rgb_to_y_impl_sse41(r, g, b);
 
             // Cast to 8-bit and store.
             store_16(_mm_packus_epi16(y0, y1), y.add(*i as usize));
@@ -723,12 +716,10 @@ unsafe fn convert_argb_to_y_sse41(
         let max_width = width & !15;
         let mut i = 0;
         while i < max_width {
-            let mut y0 = _mm_setzero_si128();
-            let mut y1 = _mm_setzero_si128();
             let mut rgb = [_mm_setzero_si128(); 6];
             argb_packed_to_rgb_planar16_sse41(argb.add(i as usize), &mut rgb);
-            convert_rgb_to_y_impl_sse41(&rgb[0], &rgb[2], &rgb[4], &mut y0);
-            convert_rgb_to_y_impl_sse41(&rgb[1], &rgb[3], &rgb[5], &mut y1);
+            let y0 = convert_rgb_to_y_impl_sse41(rgb[0], rgb[2], rgb[4]);
+            let y1 = convert_rgb_to_y_impl_sse41(rgb[1], rgb[3], rgb[5]);
             store_16(_mm_packus_epi16(y0, y1), y.add(i as usize));
             i += 16;
         }
@@ -748,14 +739,15 @@ unsafe fn convert_argb_to_y_sse41(
 
 /// Horizontal add (doubled) of two 16b values, result is 16b.
 /// in: A | B | C | D | ... -> out: 2*(A+B) | 2*(C+D) | ...
+#[inline]
+#[must_use]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn horizontal_add_pack_sse41(a: __m128i, b: __m128i, out: &mut __m128i) {
-    unsafe {
-        let k2 = _mm_set1_epi16(2);
-        let c = _mm_madd_epi16(a, k2);
-        let d = _mm_madd_epi16(b, k2);
-        *out = _mm_packs_epi32(c, d)
-    }
+#[target_feature(enable = "sse4.1")]
+fn horizontal_add_pack_sse41(a: __m128i, b: __m128i) -> __m128i {
+    let k2 = _mm_set1_epi16(2);
+    let c = _mm_madd_epi16(a, k2);
+    let d = _mm_madd_epi16(b, k2);
+    _mm_packs_epi32(c, d)
 }
 
 #[cfg(target_feature = "sse4.1")]
@@ -771,25 +763,21 @@ unsafe fn convert_argb_to_uv_sse41(
         let mut i = 0;
         while i < max_width {
             let mut rgb = [_mm_setzero_si128(); 6];
-            let mut u0 = _mm_setzero_si128();
-            let mut v0 = _mm_setzero_si128();
-            let mut u1 = _mm_setzero_si128();
-            let mut v1 = _mm_setzero_si128();
 
             argb_packed_to_rgb_planar16_sse41(argb.add(i as usize), &mut rgb);
-            horizontal_add_pack_sse41(rgb[0], rgb[1], &mut rgb[0]);
-            horizontal_add_pack_sse41(rgb[2], rgb[3], &mut rgb[2]);
-            horizontal_add_pack_sse41(rgb[4], rgb[5], &mut rgb[4]);
-            convert_rgb_to_uv_sse41(&rgb[0], &rgb[2], &rgb[4], &mut u0, &mut v0);
+            let r = horizontal_add_pack_sse41(rgb[0], rgb[1]);
+            let g = horizontal_add_pack_sse41(rgb[2], rgb[3]);
+            let b = horizontal_add_pack_sse41(rgb[4], rgb[5]);
+            let (u0, v0) = convert_rgb_to_uv_sse41(r, g, b);
 
             argb_packed_to_rgb_planar16_sse41(argb.add((i + 16) as usize), &mut rgb);
-            horizontal_add_pack_sse41(rgb[0], rgb[1], &mut rgb[0]);
-            horizontal_add_pack_sse41(rgb[2], rgb[3], &mut rgb[2]);
-            horizontal_add_pack_sse41(rgb[4], rgb[5], &mut rgb[4]);
-            convert_rgb_to_uv_sse41(&rgb[0], &rgb[2], &rgb[4], &mut u1, &mut v1);
+            let r = horizontal_add_pack_sse41(rgb[0], rgb[1]);
+            let g = horizontal_add_pack_sse41(rgb[2], rgb[3]);
+            let b = horizontal_add_pack_sse41(rgb[4], rgb[5]);
+            let (u1, v1) = convert_rgb_to_uv_sse41(r, g, b);
 
-            u0 = _mm_packus_epi16(u0, u1);
-            v0 = _mm_packus_epi16(v0, v1);
+            let mut u0 = _mm_packus_epi16(u0, u1);
+            let mut v0 = _mm_packus_epi16(v0, v1);
             if do_store == 0 {
                 let prev_u = load_16(u);
                 let prev_v = load_16(v);
@@ -861,15 +849,11 @@ unsafe fn convert_rgba32_to_uv_sse41(
             let mut r = _mm_setzero_si128();
             let mut g = _mm_setzero_si128();
             let mut b = _mm_setzero_si128();
-            let mut u0 = _mm_setzero_si128();
-            let mut v0 = _mm_setzero_si128();
-            let mut u1 = _mm_setzero_si128();
-            let mut v1 = _mm_setzero_si128();
 
             rgba_32_packed_to_planar_16b_sse41(rgb.add(0), &mut r, &mut g, &mut b);
-            convert_rgb_to_uv_sse41(&r, &g, &b, &mut u0, &mut v0);
+            let (u0, v0) = convert_rgb_to_uv_sse41(r, g, b);
             rgba_32_packed_to_planar_16b_sse41(rgb.add(32), &mut r, &mut g, &mut b);
-            convert_rgb_to_uv_sse41(&r, &g, &b, &mut u1, &mut v1);
+            let (u1, v1) = convert_rgb_to_uv_sse41(r, g, b);
             store_16(_mm_packus_epi16(u0, u1), u);
             store_16(_mm_packus_epi16(v0, v1), v);
             u = u.add(16);

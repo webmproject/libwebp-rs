@@ -77,10 +77,11 @@ unsafe fn subtract_green_from_blue_and_red_sse2(argb_data: *mut u32, num_pixels:
 //------------------------------------------------------------------------------
 // Color Transform
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn mk_cst_16(hi: i16, lo: i16) -> __m128i {
-    unsafe { _mm_set1_epi32((((hi as u32) << 16) | ((lo as u32) & 0xffff)) as c_int) }
+#[target_feature(enable = "sse2")]
+fn mk_cst_16(hi: i16, lo: i16) -> __m128i {
+    _mm_set1_epi32((((hi as u32) << 16) | ((lo as u32) & 0xffff)) as c_int)
 }
 
 #[cfg(target_feature = "sse2")]
@@ -552,16 +553,15 @@ unsafe fn bundle_color_map_sse2(
 //------------------------------------------------------------------------------
 // Batch version of Predictor Transform subtraction
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn average2_m128i(a0: &__m128i, a1: &__m128i) -> __m128i {
-    unsafe {
-        // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
-        let ones = _mm_set1_epi8(1);
-        let avg1 = _mm_avg_epu8(*a0, *a1);
-        let one = _mm_and_si128(_mm_xor_si128(*a0, *a1), ones);
-        _mm_sub_epi8(avg1, one)
-    }
+#[target_feature(enable = "sse2")]
+fn average2_m128i(a0: __m128i, a1: __m128i) -> __m128i {
+    // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
+    let ones = _mm_set1_epi8(1);
+    let avg1 = _mm_avg_epu8(a0, a1);
+    let one = _mm_and_si128(_mm_xor_si128(a0, a1), ones);
+    _mm_sub_epi8(avg1, one)
 }
 
 /// Predictor0: ARGB_BLACK.
@@ -647,8 +647,8 @@ unsafe fn predictor_sub5_sse2(
             let t = _mm_loadu_si128(upper.add(i as usize).cast());
             let tr = _mm_loadu_si128(upper.add(i as usize + 1).cast());
             let src = _mm_loadu_si128(in_.add(i as usize).cast());
-            let avg = average2_m128i(&l, &tr);
-            let pred = average2_m128i(&avg, &t);
+            let avg = average2_m128i(l, tr);
+            let pred = average2_m128i(avg, t);
             let res = _mm_sub_epi8(src, pred);
             _mm_storeu_si128(out.add(i as usize).cast(), res);
             i += 4;
@@ -687,7 +687,7 @@ macro_rules! generate_predictor_2 {
                         upper.offset(i as isize + $offset_b).cast()
                     });
                     let src = _mm_loadu_si128(in_.add(i as usize).cast());
-                    let pred = average2_m128i(&ta, &tb);
+                    let pred = average2_m128i(ta, tb);
                     let res = _mm_sub_epi8(src, pred);
                     _mm_storeu_si128(out.add(i as usize).cast(), res);
                     i += 4;
@@ -726,9 +726,9 @@ unsafe fn predictor_sub10_sse2(
             let tl = _mm_loadu_si128(upper.offset(i as isize - 1).cast());
             let t = _mm_loadu_si128(upper.add(i as usize).cast());
             let tr = _mm_loadu_si128(upper.add(i as usize + 1).cast());
-            let avg_ttr = average2_m128i(&t, &tr);
-            let avg_ltl = average2_m128i(&l, &tl);
-            let avg = average2_m128i(&avg_ttr, &avg_ltl);
+            let avg_ttr = average2_m128i(t, tr);
+            let avg_ltl = average2_m128i(l, tl);
+            let avg = average2_m128i(avg_ttr, avg_ltl);
 
             let res = _mm_sub_epi8(src, avg);
             _mm_storeu_si128(out.add(i as usize).cast(), res);
@@ -746,19 +746,19 @@ unsafe fn predictor_sub10_sse2(
 }
 
 /// Predictor11: select.
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn get_sum_abs_diff32_sse2(a: &__m128i, b: &__m128i) -> __m128i {
-    unsafe {
-        // We can unpack with any value on the upper 32 bits, provided it's the same
-        // on both operands (to that their sum of abs diff is zero). Here we use *A.
-        let a_lo = _mm_unpacklo_epi32(*a, *a);
-        let b_lo = _mm_unpacklo_epi32(*b, *a);
-        let a_hi = _mm_unpackhi_epi32(*a, *a);
-        let b_hi = _mm_unpackhi_epi32(*b, *a);
-        let s_lo = _mm_sad_epu8(a_lo, b_lo);
-        let s_hi = _mm_sad_epu8(a_hi, b_hi);
-        _mm_packs_epi32(s_lo, s_hi)
-    }
+#[target_feature(enable = "sse2")]
+fn get_sum_abs_diff32_sse2(a: __m128i, b: __m128i) -> __m128i {
+    // We can unpack with any value on the upper 32 bits, provided it's the same
+    // on both operands (so that their sum of abs diff is zero). Here we use a.
+    let a_lo = _mm_unpacklo_epi32(a, a);
+    let b_lo = _mm_unpacklo_epi32(b, a);
+    let a_hi = _mm_unpackhi_epi32(a, a);
+    let b_hi = _mm_unpackhi_epi32(b, a);
+    let s_lo = _mm_sad_epu8(a_lo, b_lo);
+    let s_hi = _mm_sad_epu8(a_hi, b_hi);
+    _mm_packs_epi32(s_lo, s_hi)
 }
 
 #[cfg(target_feature = "sse2")]
@@ -775,8 +775,8 @@ unsafe fn predictor_sub11_sse2(
             let t = _mm_loadu_si128(upper.add(i as usize).cast());
             let tl = _mm_loadu_si128(upper.offset(i as isize - 1).cast());
             let src = _mm_loadu_si128(in_.add(i as usize).cast());
-            let pa = get_sum_abs_diff32_sse2(&t, &tl); // pa = sum |T-TL|
-            let pb = get_sum_abs_diff32_sse2(&l, &tl); // pb = sum |L-TL|
+            let pa = get_sum_abs_diff32_sse2(t, tl); // pa = sum |T-TL|
+            let pb = get_sum_abs_diff32_sse2(l, tl); // pb = sum |L-TL|
 
             {
                 let mask = _mm_cmpgt_epi32(pb, pa);

@@ -184,6 +184,7 @@ unsafe fn write_using_wic(
     hr
 }
 
+/// Save to PNG.
 #[cfg(feature = "have_wincodec")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn WebPWritePNG(
@@ -221,6 +222,7 @@ extern "C" fn png_error_function(png: png_structp, _unused: png_const_charp) {
     unsafe { longjmp(png_jmpbuf(png), 1) };
 }
 
+/// Save to PNG.
 #[cfg(all(not(feature = "have_wincodec"), feature = "have_png"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn WebPWritePNG(out_file: *mut FILE, buffer: *const WebPDecBuffer) -> c_int {
@@ -284,6 +286,7 @@ pub unsafe extern "C" fn WebPWritePNG(out_file: *mut FILE, buffer: *const WebPDe
     }
 }
 
+/// Save to PNG.
 #[cfg(all(not(feature = "have_wincodec"), not(feature = "have_png")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn WebPWritePNG(fout: *mut FILE, buffer: *const WebPDecBuffer) -> c_int {
@@ -844,6 +847,7 @@ unsafe fn put_le32(dst: *mut u8, value: u32) {
 const BMP_HEADER_SIZE: usize = 54;
 const BMP_HEADER_ALPHA_EXTRA_SIZE: usize = 16; // for alpha info
 
+/// Save as BMP
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn WebPWriteBMP(fout: *mut FILE, buffer: *const WebPDecBuffer) -> c_int {
     let has_alpha: bool;
@@ -943,6 +947,7 @@ const EXTRA_DATA_SIZE: usize = 16;
 const EXTRA_DATA_OFFSET: u8 = 10 + 12 * NUM_IFD_ENTRIES + 4;
 const TIFF_HEADER_SIZE: usize = EXTRA_DATA_OFFSET as usize + EXTRA_DATA_SIZE;
 
+/// Save as TIFF
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn WebPWriteTIFF(fout: *mut FILE, buffer: *const WebPDecBuffer) -> c_int {
     let has_alpha: bool;
@@ -1154,6 +1159,11 @@ pub unsafe extern "C" fn WebPWriteYUV(fout: *mut FILE, buffer: *const WebPDecBuf
 //------------------------------------------------------------------------------
 // Generic top-level call
 
+/// General all-purpose call.
+/// Most formats expect a 'buffer' containing RGBA-like samples, except
+/// RAW_YUV, YUV and YUVA formats.
+/// If 'out_file_name' is "-", data is saved to stdout.
+/// Returns false if an error occurred, true otherwise.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn WebPSaveImage(
     buffer: *const WebPDecBuffer,

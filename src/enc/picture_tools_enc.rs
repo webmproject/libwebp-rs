@@ -19,41 +19,103 @@ use libc::{c_int, c_void, memset};
 
 const SIZE: c_int = 8;
 const SIZE2: c_int = SIZE / 2;
-fn is_transparent_argb_area(mut ptr: *const u32, stride: c_int, size: c_int) -> c_int {
-    for y in 0..size {
+/// Returns `1` if every pixel in the `size x size` ARGB block at `ptr` has
+/// alpha equal to `0`, or `0` otherwise.
+///
+/// # Safety
+///
+/// When `size > 0`, for the duration of this call:
+/// - `ptr` must be non-null, properly aligned for `u32`, and point into a
+///   single live allocation.
+/// - For every `y` in `0..size`:
+///   - `y as isize * stride as isize` must not overflow `isize`.
+///   - `ptr.wrapping_offset(y as isize * stride as isize)` must point to at
+///     least `size` initialized `u32` elements within that same allocation,
+///     without concurrent mutation.
+unsafe fn is_transparent_argb_area(mut ptr: *const u32, stride: c_int, size: c_int) -> c_int {
+    for _y in 0..size {
         for x in 0..size {
-            if unsafe { (*ptr.add(x as usize) & 0xff000000) != 0 } {
+            // SAFETY: `0 <= _y < size` and `0 <= x < size`, so `ptr` points to
+            // row `_y` with at least `size` aligned, initialized `u32` elements
+            // in bounds without concurrent mutation.
+            if (unsafe { *ptr.add(x as usize) } & 0xff000000) != 0 {
                 return 0;
             }
         }
-        ptr = unsafe { ptr.offset(stride as isize) };
+        ptr = ptr.wrapping_offset(stride as isize);
     }
     1
 }
 
-fn flatten(mut ptr: *mut u8, v: c_int, stride: c_int, size: c_int) {
-    for y in 0..size {
+/// Fills a `size x size` byte block at `ptr` with `v as u8`.
+///
+/// # Safety
+///
+/// When `size > 0`, for the duration of this call:
+/// - `ptr` must be non-null and point into a single live allocation.
+/// - For every `y` in `0..size`:
+///   - `y as isize * stride as isize` must not overflow `isize`.
+///   - `ptr.wrapping_offset(y as isize * stride as isize)` must point to at
+///     least `size` writable `u8` bytes within that same allocation, without
+///     concurrent reads or writes.
+unsafe fn flatten(mut ptr: *mut u8, v: c_int, stride: c_int, size: c_int) {
+    for _y in 0..size {
+        // SAFETY: `0 <= _y < size`, so `ptr` points to row `_y` with at least
+        // `size` exclusively writable bytes in bounds.
         unsafe {
             memset(ptr as *mut c_void, v, size as usize);
-            ptr = ptr.offset(stride as isize);
         }
+        ptr = ptr.wrapping_offset(stride as isize);
     }
 }
 
-fn flatten_argb(mut ptr: *mut u32, v: u32, stride: c_int, size: c_int) {
-    for y in 0..size {
+/// Fills a `size x size` ARGB block at `ptr` with `v`.
+///
+/// # Safety
+///
+/// When `size > 0`, for the duration of this call:
+/// - `ptr` must be non-null, properly aligned for `u32`, and point into a
+///   single live allocation.
+/// - For every `y` in `0..size`:
+///   - `y as isize * stride as isize` must not overflow `isize`.
+///   - `ptr.wrapping_offset(y as isize * stride as isize)` must point to at
+///     least `size` writable `u32` elements within that same allocation,
+///     without concurrent reads or writes.
+unsafe fn flatten_argb(mut ptr: *mut u32, v: u32, stride: c_int, size: c_int) {
+    for _y in 0..size {
         for x in 0..size {
+            // SAFETY: `0 <= _y < size` and `0 <= x < size`, so `ptr.add(x as usize)`
+            // is aligned and within row `_y`'s `size` exclusively writable `u32`
+            // elements.
             unsafe {
                 *ptr.add(x as usize) = v;
             }
         }
-        ptr = unsafe { ptr.offset(stride as isize) };
+        ptr = ptr.wrapping_offset(stride as isize);
     }
 }
 
 /// Smoothen the luma components of transparent pixels. Return true if the whole
 /// block is transparent.
-fn smoothen_block(
+///
+/// # Safety
+///
+/// When `width > 0` and `height > 0`, for the duration of this call:
+/// - **A. Alpha plane (`a_ptr`)**: `a_ptr` is non-null and points into a single
+///   live allocation where, for every `y` in `0..height`,
+///   `y as isize * a_stride as isize` does not overflow `isize` and
+///   `a_ptr.wrapping_offset(y as isize * a_stride as isize)` points to at least
+///   `width` initialized `u8` bytes, not written through any other pointer or
+///   reference.
+/// - **B. Luma plane (`y_ptr`)**: `y_ptr` is non-null and points into a single
+///   live allocation where, for every `y` in `0..height`,
+///   `y as isize * y_stride as isize` does not overflow `isize` and
+///   `y_ptr.wrapping_offset(y as isize * y_stride as isize)` points to at least
+///   `width` writable `u8` bytes (initialized wherever the corresponding alpha
+///   byte is non-zero), not accessed through any other pointer or reference.
+/// - **C. Non-overlap**: none of the `width`-byte luma rows at `y_ptr` overlap
+///   any of the `width`-byte alpha rows at `a_ptr`.
+unsafe fn smoothen_block(
     a_ptr: *const u8,
     a_stride: c_int,
     y_ptr: *mut u8,
@@ -65,32 +127,38 @@ fn smoothen_block(
     let mut count = 0;
     let mut alpha_ptr = a_ptr;
     let mut luma_ptr = y_ptr;
-    for y in 0..height {
-        unsafe {
-            for x in 0..width {
-                if *alpha_ptr.add(x as usize) != 0 {
-                    count += 1;
-                    sum += *luma_ptr.add(x as usize) as u32;
-                }
+    for _y in 0..height {
+        for x in 0..width {
+            // SAFETY: By `# Safety A`, `0 <= _y < height` and `0 <= x < width`,
+            // so `alpha_ptr.add(x)` is in bounds and initialized.
+            if unsafe { *alpha_ptr.add(x as usize) } != 0 {
+                count += 1;
+                // SAFETY: By `# Safety B`, `0 <= _y < height`, `0 <= x < width`,
+                // and alpha at `(x, _y)` is non-zero, so `luma_ptr.add(x)` is
+                // in bounds and initialized.
+                sum += unsafe { *luma_ptr.add(x as usize) } as u32;
             }
-            alpha_ptr = alpha_ptr.offset(a_stride as isize);
-            luma_ptr = luma_ptr.offset(y_stride as isize);
         }
+        alpha_ptr = alpha_ptr.wrapping_offset(a_stride as isize);
+        luma_ptr = luma_ptr.wrapping_offset(y_stride as isize);
     }
     if count > 0 && count < width as u32 * height as u32 {
         let avg_u8 = (sum / count) as u8;
         alpha_ptr = a_ptr;
         luma_ptr = y_ptr;
-        for y in 0..height {
-            unsafe {
-                for x in 0..width {
+        for _y in 0..height {
+            for x in 0..width {
+                // SAFETY: By `# Safety A, B, C`, `0 <= _y < height` and
+                // `0 <= x < width`, and `alpha_ptr` (initialized) and `luma_ptr`
+                // (writable) are in bounds and non-overlapping.
+                unsafe {
                     if *alpha_ptr.add(x as usize) == 0 {
                         *luma_ptr.add(x as usize) = avg_u8;
                     }
                 }
-                alpha_ptr = alpha_ptr.offset(a_stride as isize);
-                luma_ptr = luma_ptr.offset(y_stride as isize);
             }
+            alpha_ptr = alpha_ptr.wrapping_offset(a_stride as isize);
+            luma_ptr = luma_ptr.wrapping_offset(y_stride as isize);
         }
     }
     (count == 0) as c_int
@@ -123,11 +191,47 @@ pub unsafe extern "C" fn WebPReplaceTransparentPixels(pic: *mut WebPPicture, mut
 /// Helper function: given a width x height plane of RGBA or YUV(A) samples
 /// clean-up or smoothen the YUV or RGB samples under fully transparent area,
 /// to help compressibility (no guarantee, though).
+///
+/// # Safety
+///
+/// If `pic` is non-null, **A** must hold for the duration of this call. If
+/// `webp_validate_allocated_picture(pic)` succeeds (which ensures
+/// `0 < width, height <= INT_MAX / 4` and non-null required plane pointers),
+/// **B** and **C** must also hold:
+/// - **A. Picture struct (`pic`)**: `pic` is properly aligned and points to an
+///   initialized, writable `WebPPicture` within a single live allocation, not
+///   accessed through any other pointer or reference (and disjoint from the
+///   plane buffers below).
+/// - **B. ARGB plane** (when `(*pic).use_argb != 0` and
+///   `width >= 8 && height >= 8`): `(*pic).argb` is properly aligned for `u32`
+///   and valid for reads and writes of `height` rows of `width` initialized
+///   `u32` pixels at stride `(*pic).argb_stride` within a single live
+///   allocation, not accessed through any other pointer or reference, with
+///   every row/block offset (including `off = (y * argb_stride + x) * SIZE` for
+///   `0 <= y < height / 8`, `0 <= x < width / 8`, and each per-row offset in
+///   `0..height`) fitting in `isize` without overflow.
+/// - **C. YUVA planes** (when `(*pic).use_argb == 0` and `(*pic).a` is
+///   non-null):
+///   - `a` and `y` each point into a single live allocation covering `height`
+///     rows of `width` `u8` bytes at strides `a_stride` and `y_stride`, and `u`
+///     and `v` each cover `(height + 1) / 2` rows of `(width + 1) / 2` `u8`
+///     bytes at stride `uv_stride`, with no `isize` row-offset overflow.
+///   - `a` is initialized and not written through any other pointer or
+///     reference.
+///   - `y`, `u`, and `v` are not accessed through any other pointer or
+///     reference, `y` rows do not overlap `a` rows, and they are initialized at
+///     all pixels read (`y` where `a != 0`, and the top-left pixel of each
+///     all-transparent `8x8` block in `y`, `u`, `v`).
 #[unsafe(export_name = prefix!(WebPCleanupTransparentArea))]
 pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
+    // SAFETY: Either `pic` is null (handled by `webp_validate_allocated_picture`)
+    // or `# Safety A` holds.
     if unsafe { webp_validate_allocated_picture(pic) } == 0 {
         return;
     }
+    // SAFETY: `webp_validate_allocated_picture` confirmed `pic` is non-null; by
+    // `# Safety A`, `pic` is aligned, initialized, exclusively writable, and
+    // disjoint from the plane buffers accessed below.
     let pic = unsafe { &mut *pic };
     let w = pic.width / SIZE;
     let h = pic.height / SIZE;
@@ -139,13 +243,22 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
             let mut need_reset = true;
             for x in 0..w {
                 let off = (y as isize * pic.argb_stride as isize + x as isize) * SIZE as isize;
+                // SAFETY: By `# Safety A, B`, `0 <= x < w` and `0 <= y < h`, so
+                // `off` does not overflow `isize` and `pic.argb.offset(off)` is
+                // in bounds and starts an aligned, initialized `SIZE x SIZE`
+                // block.
                 if unsafe { is_transparent_argb_area(pic.argb.offset(off), pic.argb_stride, SIZE) }
                     != 0
                 {
                     if need_reset {
+                        // SAFETY: By `# Safety B`, `pic.argb.offset(off)` is in
+                        // bounds, aligned, and initialized.
                         argb_value = unsafe { *pic.argb.offset(off) };
                         need_reset = false;
                     }
+                    // SAFETY: By `# Safety A, B`, `off` does not overflow
+                    // `isize` and `pic.argb.offset(off)` starts the same
+                    // in-bounds, exclusively writable `SIZE x SIZE` block.
                     unsafe {
                         flatten_argb(pic.argb.offset(off), argb_value, pic.argb_stride, SIZE);
                     }
@@ -173,6 +286,10 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
             let mut need_reset = true;
             let mut x = 0;
             while x + SIZE <= width {
+                // SAFETY: By `# Safety A, C`, `y + SIZE <= height` and
+                // `0 <= x`, `x + SIZE <= width`, so the `.offset(x as isize)`
+                // pointers stay in bounds without `isize` overflow and start a
+                // `SIZE x SIZE` block in non-overlapping `a` and `y` planes.
                 if unsafe {
                     smoothen_block(
                         a_ptr.offset(x as isize),
@@ -185,6 +302,9 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
                 } != 0
                 {
                     if need_reset {
+                        // SAFETY: By `# Safety C`, `(x, y)` is the top-left pixel
+                        // of an in-bounds, all-transparent `SIZE x SIZE` block, so
+                        // `y`, `u`, and `v` are initialized and readable here.
                         unsafe {
                             values[0] = *y_ptr.add(x as usize) as c_int;
                             values[1] = *u_ptr.add(x as usize >> 1) as c_int;
@@ -192,6 +312,11 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
                         }
                         need_reset = false;
                     }
+                    // SAFETY: By `# Safety A, C`, `y + SIZE <= height` and
+                    // `0 <= x`, `x + SIZE <= width`, so the `.offset(...)`
+                    // pointers stay in bounds without `isize` overflow and
+                    // start writable `SIZE x SIZE` (`y`) and `SIZE2 x SIZE2`
+                    // (`u`, `v`, called sequentially) blocks.
                     unsafe {
                         flatten(y_ptr.offset(x as isize), values[0], y_stride, SIZE);
                         flatten(u_ptr.offset((x >> 1) as isize), values[1], uv_stride, SIZE2);
@@ -204,6 +329,10 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
                 x += SIZE;
             }
             if x < width {
+                // SAFETY: By `# Safety A, C`, `y + SIZE <= height` and
+                // `0 <= x < width`, so `.add(x as usize)` stays in bounds
+                // without overflow and starts the `(width - x) x SIZE`
+                // right-edge block in non-overlapping `a` and `y` planes.
                 unsafe {
                     smoothen_block(
                         a_ptr.add(x as usize),
@@ -215,12 +344,13 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
                     );
                 }
             }
-            unsafe {
-                a_ptr = a_ptr.offset(SIZE as isize * a_stride as isize);
-                y_ptr = y_ptr.offset(SIZE as isize * y_stride as isize);
-                u_ptr = u_ptr.offset(SIZE2 as isize * uv_stride as isize);
-                v_ptr = v_ptr.offset(SIZE2 as isize * uv_stride as isize);
-            }
+            // Use `wrapping_offset` because when `height % SIZE == 0` the final
+            // iteration advances past the last row (which can overshoot or step
+            // before the allocation with negative strides or `WebPPictureView`).
+            a_ptr = a_ptr.wrapping_offset(SIZE as isize * a_stride as isize);
+            y_ptr = y_ptr.wrapping_offset(SIZE as isize * y_stride as isize);
+            u_ptr = u_ptr.wrapping_offset(SIZE2 as isize * uv_stride as isize);
+            v_ptr = v_ptr.wrapping_offset(SIZE2 as isize * uv_stride as isize);
 
             y += SIZE;
         }
@@ -228,6 +358,10 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
             let sub_height = height - y;
             let mut x = 0;
             while x + SIZE <= width {
+                // SAFETY: By `# Safety A, C`, `sub_height = height - y > 0` and
+                // `0 <= x`, `x + SIZE <= width`, so `.add(x as usize)` stays in
+                // bounds without overflow and starts the `SIZE x sub_height`
+                // bottom-edge block in non-overlapping `a` and `y` planes.
                 unsafe {
                     smoothen_block(
                         a_ptr.add(x as usize),
@@ -241,6 +375,10 @@ pub unsafe extern "C" fn WebPCleanupTransparentArea(pic: *mut WebPPicture) {
                 x += SIZE;
             }
             if x < width {
+                // SAFETY: By `# Safety A, C`, `sub_height = height - y > 0` and
+                // `0 <= x < width`, so `.add(x as usize)` stays in bounds
+                // without overflow and starts the `(width - x) x sub_height`
+                // corner block in non-overlapping `a` and `y` planes.
                 unsafe {
                     smoothen_block(
                         a_ptr.add(x as usize),
@@ -609,11 +747,13 @@ mod tests {
     fn test_is_transparent_argb_area() -> Result<()> {
         let mut pic = Picture::new_argb(10, 10)?;
         pic.fill_argb(0x00123456);
-        verify_eq!(is_transparent_argb_area(pic.pic.argb, pic.pic.argb_stride, 10), 1)?;
+        // SAFETY: `pic` is an allocated, initialized 10x10 ARGB picture.
+        verify_eq!(unsafe { is_transparent_argb_area(pic.pic.argb, pic.pic.argb_stride, 10) }, 1)?;
         unsafe {
             *pic.pic.argb.offset((5 * pic.pic.argb_stride + 5) as isize) = 0x01000000;
         };
-        verify_eq!(is_transparent_argb_area(pic.pic.argb, pic.pic.argb_stride, 10), 0)?;
+        // SAFETY: `pic` remains an allocated, initialized 10x10 ARGB picture.
+        verify_eq!(unsafe { is_transparent_argb_area(pic.pic.argb, pic.pic.argb_stride, 10) }, 0)?;
         Ok(())
     }
 }

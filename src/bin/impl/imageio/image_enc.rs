@@ -7,9 +7,6 @@
 //
 //! All-in-one library to save PNG/JPEG/WebP/TIFF/WIC images.
 
-use libc::{c_char, c_int, FILE};
-use webp_rs::webp::decode::WebPDecBuffer;
-
 /// Output types
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -41,15 +38,15 @@ pub enum WebPOutputFileFormat {
 }
 
 pub use crate::example_format_decode::image_enc_impl::{
-    WebPWrite16bAsPGM, WebPWriteAlphaPlane, WebPWritePAM, WebPWritePGM, WebPWritePPM, WebPWriteYUV,
+    WebPSaveImage, WebPWrite16bAsPGM, WebPWriteAlphaPlane, WebPWriteBMP, WebPWritePAM, WebPWritePGM,
+    WebPWritePNG, WebPWritePPM, WebPWriteTIFF, WebPWriteYUV,
 };
-
-pub use super::image_enc_impl::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use libc::c_int;
 
     #[gtest]
     fn test_webp_output_file_format_values() {

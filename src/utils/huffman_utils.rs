@@ -13,8 +13,9 @@ use crate::webp::format_constants::{
     NUM_LITERAL_CODES,
 };
 use libc::{c_int, c_void};
-use std::mem;
+use std::mem::{self, MaybeUninit};
 use std::ptr;
+use std::slice;
 
 /// Huffman data read via DecodeImageStream is represented in two (red and green)
 /// bytes.
@@ -136,13 +137,16 @@ fn get_next_key(key: u32, len: c_int) -> u32 {
 /// Stores code in table[0], table[step], table[2*step], ..., table[end-step].
 /// Assumes that end is an integer multiple of step.
 #[inline(always)]
-fn replicate_value(table: *mut HuffmanCode, step: c_int, mut end: c_int, code: HuffmanCode) {
+fn replicate_value(
+    table: &mut [MaybeUninit<HuffmanCode>],
+    step: c_int,
+    mut end: c_int,
+    code: HuffmanCode,
+) {
     debug_assert!(end % step == 0);
     loop {
         end -= step;
-        unsafe {
-            *table.add(end as usize) = code.clone();
-        }
+        table[end as usize].write(code);
         if end <= 0 {
             break;
         }
@@ -172,7 +176,16 @@ fn next_table_bit_size(
 
 /// sorted[code_lengths_size] is a pre-allocated array for sorting symbols
 /// by code length.
-pub fn build_huffman_table(
+///
+/// # Safety
+/// - `1 <= root_bits <= MAX_ALLOWED_CODE_LENGTH as c_int` and `code_lengths_size > 0`.
+/// - `code_lengths` is non-null, aligned, and valid for reads of `code_lengths_size` initialized
+///   `c_int` values within a single live allocation.
+/// - `root_table` and `sorted` are either both null or both non-null and aligned; when non-null,
+///   `sorted` is valid for reads and writes of `code_lengths_size` `u16` elements and `root_table`
+///   is exclusively accessible and valid for reads and writes of the full table size (at most
+///   `isize::MAX` bytes) within a single live allocation.
+pub unsafe fn build_huffman_table(
     root_table: *mut HuffmanCode,
     root_bits: c_int,
     code_lengths: *const c_int,
@@ -193,6 +206,7 @@ pub fn build_huffman_table(
         (!root_table.is_null() && !sorted.is_null()) || (root_table.is_null() && sorted.is_null())
     );
     debug_assert!(root_bits > 0);
+    debug_assert!(root_bits <= MAX_ALLOWED_CODE_LENGTH as c_int);
 
     // Build histogram of code lengths.
     for symbol in 0..(code_lengths_size as usize) {
@@ -244,7 +258,16 @@ pub fn build_huffman_table(
     if offset[MAX_ALLOWED_CODE_LENGTH] == 1 {
         if !sorted.is_null() {
             let code = HuffmanCode { bits: 0, value: unsafe { *sorted } };
-            replicate_value(table, /* step= */ 1, total_size, code);
+            // SAFETY: `!sorted.is_null()` implies `table` (`root_table`) is non-null and aligned
+            // per `# Safety`, exclusively valid for reads/writes of `total_size` slots (<=
+            // `isize::MAX` bytes) in one live allocation; `MaybeUninit` needs no initialization.
+            let dst = unsafe {
+                slice::from_raw_parts_mut(
+                    table.cast::<MaybeUninit<HuffmanCode>>(),
+                    total_size as usize,
+                )
+            };
+            replicate_value(dst, /* step= */ 1, total_size, code);
         }
         return total_size;
     }
@@ -279,7 +302,17 @@ pub fn build_huffman_table(
                     value: unsafe { *sorted.add(symbol as usize) },
                 };
                 symbol += 1;
-                replicate_value(unsafe { table.add(key as usize) }, step, table_size, code);
+                // SAFETY: `table` (`root_table`) is non-null and aligned per `# Safety`, with
+                // `key < step <= table_size`, so `table.add(key)` and the remaining
+                // `table_size - key` slots stay in one live exclusively-owned read/write
+                // allocation (<= `isize::MAX` bytes); `MaybeUninit` needs no initialization.
+                let dst = unsafe {
+                    slice::from_raw_parts_mut(
+                        table.add(key as usize).cast::<MaybeUninit<HuffmanCode>>(),
+                        (table_size as usize) - (key as usize),
+                    )
+                };
+                replicate_value(dst, step, table_size, code);
                 key = get_next_key(key, len);
                 *current_len_count -= 1;
             }
@@ -328,12 +361,18 @@ pub fn build_huffman_table(
                         value: unsafe { *sorted.add(symbol as usize) },
                     };
                     symbol += 1;
-                    replicate_value(
-                        unsafe { table.add((key >> root_bits) as usize) },
-                        step,
-                        table_size,
-                        code,
-                    );
+                    let sub_key = (key >> root_bits) as usize;
+                    // SAFETY: `table` points to a non-null, aligned `table_size`-slot subtable
+                    // within `root_table`'s single live exclusive read/write allocation (<=
+                    // `isize::MAX` bytes), and `sub_key < step <= table_size`, so `table.add` and
+                    // the slice stay in bounds; `MaybeUninit` needs no initialization.
+                    let dst = unsafe {
+                        slice::from_raw_parts_mut(
+                            table.add(sub_key).cast::<MaybeUninit<HuffmanCode>>(),
+                            (table_size as usize) - sub_key,
+                        )
+                    };
+                    replicate_value(dst, step, table_size, code);
                 }
                 key = get_next_key(key, len);
                 count[len as usize] -= 1;
@@ -409,20 +448,33 @@ pub unsafe fn vp8l_huffman_tables_ensure_capacity(
 /// the huffman table.
 /// Returns the built table size, 0 for an invalid tree, or a negative value
 /// in case of memory error.
+///
+/// # Safety
+/// - `1 <= root_bits <= MAX_ALLOWED_CODE_LENGTH as c_int` and
+///   `0 < code_lengths_size <= MAX_CODE_LENGTHS_SIZE`.
+/// - `code_lengths` is non-null, aligned, and valid for reads of `code_lengths_size` initialized
+///   `c_int` values within a single live allocation.
+/// - `root_table` is either null or a valid, exclusively accessible pointer to a
+///   `HuffmanTables` initialized by `vp8l_huffman_tables_allocate` (so `curr_segment` is
+///   non-null and its `start`/`size`/`curr_table` describe a live allocation).
 #[must_use]
-pub fn vp8l_build_huffman_table(
+pub unsafe fn vp8l_build_huffman_table(
     root_table: *mut HuffmanTables,
     root_bits: c_int,
     code_lengths: *const c_int,
     code_lengths_size: c_int,
 ) -> c_int {
-    let total_size = build_huffman_table(
-        /* root_table= */ ptr::null_mut(),
-        root_bits,
-        code_lengths,
-        code_lengths_size,
-        /* sorted= */ ptr::null_mut(),
-    );
+    // SAFETY: By `# Safety`, `code_lengths`, `code_lengths_size`, and `root_bits` are valid;
+    // both `root_table` and `sorted` are null for this size-computation pass.
+    let total_size = unsafe {
+        build_huffman_table(
+            /* root_table= */ ptr::null_mut(),
+            root_bits,
+            code_lengths,
+            code_lengths_size,
+            /* sorted= */ ptr::null_mut(),
+        )
+    };
 
     debug_assert!(code_lengths_size <= MAX_CODE_LENGTHS_SIZE);
     if total_size == 0 || root_table.is_null() {
@@ -436,25 +488,34 @@ pub fn vp8l_build_huffman_table(
     if code_lengths_size as usize <= SORTED_SIZE_CUTOFF {
         // use local stack-allocated array.
         let mut sorted: [u16; SORTED_SIZE_CUTOFF] = [0; SORTED_SIZE_CUTOFF];
-        build_huffman_table(
-            /* root_table= */ unsafe { (*(*root_table).curr_segment).curr_table },
-            root_bits,
-            code_lengths,
-            code_lengths_size,
-            sorted.as_mut_ptr(),
-        );
+        // SAFETY: `vp8l_huffman_tables_ensure_capacity` ensured `total_size` contiguous slots at
+        // `curr_table`, `sorted` has at least `code_lengths_size` elements, and `code_lengths` is
+        // valid per caller contract.
+        unsafe {
+            build_huffman_table(
+                /* root_table= */ (*(*root_table).curr_segment).curr_table,
+                root_bits,
+                code_lengths,
+                code_lengths_size,
+                sorted.as_mut_ptr(),
+            );
+        }
     } else {
         // rare case. Use heap allocation.
         let Some(mut sorted) = try_vec_filled(code_lengths_size as usize, 0) else {
             return -1;
         };
-        build_huffman_table(
-            /* root_table= */ unsafe { (*(*root_table).curr_segment).curr_table },
-            root_bits,
-            code_lengths,
-            code_lengths_size,
-            sorted.as_mut_ptr(),
-        );
+        // SAFETY: `vp8l_huffman_tables_ensure_capacity` ensured `total_size` contiguous slots at
+        // `curr_table`, `sorted` has `code_lengths_size` elements, and `code_lengths` is valid.
+        unsafe {
+            build_huffman_table(
+                /* root_table= */ (*(*root_table).curr_segment).curr_table,
+                root_bits,
+                code_lengths,
+                code_lengths_size,
+                sorted.as_mut_ptr(),
+            );
+        }
     }
     total_size
 }
@@ -546,13 +607,16 @@ mod tests {
         let code_lengths: [c_int; LEN] = [0; LEN];
         let mut table: [HuffmanCode; 1 << 8] = unsafe { mem::zeroed() };
         let mut sorted: [u16; LEN] = [0; LEN];
-        let total_size = build_huffman_table(
-            table.as_mut_ptr(),
-            /* root_table_bits= */ 8,
-            code_lengths.as_ptr(),
-            /* num_symbols= */ LEN as c_int,
-            sorted.as_mut_ptr(),
-        );
+        // SAFETY: Local stack arrays satisfy all `build_huffman_table` pointer and size contracts.
+        let total_size = unsafe {
+            build_huffman_table(
+                table.as_mut_ptr(),
+                /* root_table_bits= */ 8,
+                code_lengths.as_ptr(),
+                /* num_symbols= */ LEN as c_int,
+                sorted.as_mut_ptr(),
+            )
+        };
         verify_that!(total_size, eq(0))?;
         Ok(())
     }
@@ -564,13 +628,16 @@ mod tests {
         let code_lengths: [c_int; LEN] = [1, 1];
         let mut table: [HuffmanCode; 1 << ROOT_BITS] = unsafe { mem::zeroed() };
         let mut sorted: [u16; LEN] = [0; LEN];
-        let total_size = build_huffman_table(
-            table.as_mut_ptr(),
-            ROOT_BITS,
-            code_lengths.as_ptr(),
-            /* num_symbols= */ LEN as c_int,
-            sorted.as_mut_ptr(),
-        );
+        // SAFETY: Local stack arrays satisfy all `build_huffman_table` pointer and size contracts.
+        let total_size = unsafe {
+            build_huffman_table(
+                table.as_mut_ptr(),
+                ROOT_BITS,
+                code_lengths.as_ptr(),
+                /* num_symbols= */ LEN as c_int,
+                sorted.as_mut_ptr(),
+            )
+        };
         verify_that!(total_size, eq(1 << ROOT_BITS))?;
         verify_that!(table[0].bits, eq(1))?;
         verify_that!(table[0].value, eq(0))?;
@@ -586,13 +653,16 @@ mod tests {
         let code_lengths: [c_int; NUM_SYMBOLS] = [1, 2, 2];
         let mut table: [HuffmanCode; 4] = unsafe { mem::zeroed() };
         let mut sorted: [u16; NUM_SYMBOLS] = [0; NUM_SYMBOLS];
-        let total_size = build_huffman_table(
-            table.as_mut_ptr(),
-            ROOT_BITS,
-            code_lengths.as_ptr(),
-            NUM_SYMBOLS as c_int,
-            sorted.as_mut_ptr(),
-        );
+        // SAFETY: Local stack arrays satisfy all `build_huffman_table` pointer and size contracts.
+        let total_size = unsafe {
+            build_huffman_table(
+                table.as_mut_ptr(),
+                ROOT_BITS,
+                code_lengths.as_ptr(),
+                NUM_SYMBOLS as c_int,
+                sorted.as_mut_ptr(),
+            )
+        };
         verify_that!(total_size, eq(4))?;
         verify_that!(table[0].bits, eq(1))?;
         verify_that!(table[0].value, eq(0))?;
@@ -613,12 +683,16 @@ mod tests {
         let mut tables: HuffmanTables = unsafe { mem::zeroed() };
         let result = vp8l_huffman_tables_allocate(/* max_table_size= */ 1024, &mut tables);
         verify_that!(result, eq(1))?;
-        let total_size = vp8l_build_huffman_table(
-            &mut tables,
-            ROOT_BITS,
-            code_lengths.as_ptr(),
-            /* num_symbols= */ LEN as c_int,
-        );
+        // SAFETY: `tables` was initialized by `vp8l_huffman_tables_allocate`, `ROOT_BITS` is in
+        // `1..=MAX_ALLOWED_CODE_LENGTH`, and `code_lengths` has `LEN` initialized elements.
+        let total_size = unsafe {
+            vp8l_build_huffman_table(
+                &mut tables,
+                ROOT_BITS,
+                code_lengths.as_ptr(),
+                /* num_symbols= */ LEN as c_int,
+            )
+        };
         verify_that!(total_size, eq(1 << ROOT_BITS))?;
         let table = tables.root.start;
         verify_that!(unsafe { (*table.add(0)).bits }, eq(1))?;

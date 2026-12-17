@@ -2625,6 +2625,39 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "have_png")]
+    #[gtest]
+    fn encodes_png_without_size_flag_to_valid_webp() -> Result<()> {
+        const PNG_1X1_RGBA: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+            6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192,
+            208, 0, 0, 4, 129, 1, 128, 44, 85, 206, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+
+        let tmp_dir = temp_dir();
+        let png_path = tmp_dir.join("unit_test_1x1_rgba.png");
+        let out_path = tmp_dir.join("unit_test_1x1_rgba.webp");
+        fs::write(&png_path, PNG_1X1_RGBA)?;
+
+        let code = run_cwebp(&[
+            "cwebp",
+            "-quiet",
+            "-metadata",
+            "all",
+            png_path.to_str().unwrap(),
+            "-o",
+            out_path.to_str().unwrap(),
+        ]);
+        expect_eq!(code, EXIT_SUCCESS);
+        let webp_bytes = fs::read(&out_path)?;
+        expect_eq!(webp_dimensions(&webp_bytes), (1, 1));
+
+        let _ = fs::remove_file(&png_path);
+        let _ = fs::remove_file(&out_path);
+        Ok(())
+    }
+
     #[gtest]
     fn apply_resize_mode_respects_up_and_down_constraints() {
         // SAFETY: Zeroed `WebPPicture` initialized with `webp_picture_init`.

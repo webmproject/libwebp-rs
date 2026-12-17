@@ -216,9 +216,6 @@ pub unsafe extern "C" fn vp8_delete(dec: *mut VP8Decoder) {
 /// during this call, and when `(*dec).status == VP8StatusCode::Vp8StatusOk`, that `(*dec).status`,
 /// `(*dec).error_msg`, and `(*dec).ready` are valid for writes with no concurrent reads or writes
 /// during this call.
-// TODO(b/588304727): `idec_dec::decode_remaining` currently passes `&*dec` to `save_context` on
-// the main thread while a worker thread may call `vp8_set_error`. Remove that whole-struct `&*dec`
-// borrow in `idec_dec.rs` so multi-threaded incremental decoding satisfies this contract.
 pub unsafe fn vp8_set_error(
     dec: *mut VP8Decoder,
     error: VP8StatusCode,

@@ -340,12 +340,20 @@ pub unsafe extern "C" fn WebPMuxSetChunk(
 }
 
 /// Creates a chunk from given 'data' and sets it as 1st chunk in 'chunk_list'.
+///
+/// # Safety
+///
+/// `data.bytes` must be valid for reads of `data.size` bytes (and remain live
+/// until the chunk is released when `copy_data == 0`), and `*chunk_list` must
+/// be null or a valid `WebPChunk` list head.
 unsafe fn add_data_to_chunk_list(
-    data: *const WebPData,
+    data: &WebPData,
     copy_data: c_int,
     tag: u32,
-    chunk_list: *mut *mut WebPChunk,
+    chunk_list: &mut *mut WebPChunk,
 ) -> WebPMuxError {
+    // SAFETY: `chunk` is initialized by `chunk_init`; caller guarantees `data`
+    // and `*chunk_list` satisfy `chunk_assign_data` and `chunk_set_head`.
     unsafe {
         let mut chunk = mem::MaybeUninit::<WebPChunk>::uninit();
         chunk_init(chunk.as_mut_ptr());
@@ -471,7 +479,7 @@ pub unsafe extern "C" fn WebPMuxSetImage(
         }
 
         let mut wpi = mem::MaybeUninit::<WebPMuxImage>::uninit();
-        mux_image_init(wpi.as_mut_ptr());
+        mux_image_init(&mut wpi);
         let mut wpi = wpi.assume_init();
 
         let goto_err = |wpi: &mut WebPMuxImage, err: WebPMuxError| -> WebPMuxError {
@@ -553,7 +561,7 @@ pub unsafe extern "C" fn WebPMuxPushFrame(
         }
 
         let mut wpi = mem::MaybeUninit::<WebPMuxImage>::uninit();
-        mux_image_init(wpi.as_mut_ptr());
+        mux_image_init(&mut wpi);
         let mut wpi = wpi.assume_init();
 
         let goto_err = |wpi: &mut WebPMuxImage, err: WebPMuxError| -> WebPMuxError {

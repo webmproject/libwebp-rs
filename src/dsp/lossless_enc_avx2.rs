@@ -70,7 +70,7 @@ fn cst_5b(x: u8) -> i16 {
 #[inline]
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn mk_cst_16(hi: i16, lo: i16) -> __m256i {
+fn mk_cst_16(hi: i16, lo: i16) -> __m256i {
     _mm256_set1_epi32((((hi as u32) << 16) | ((lo as u32) & 0xffff)) as i32)
 }
 
@@ -601,11 +601,11 @@ unsafe fn bundle_color_map_avx2(
 #[inline]
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn average2_m256i(a0: &__m256i, a1: &__m256i) -> __m256i {
+fn average2_m256i(a0: __m256i, a1: __m256i) -> __m256i {
     // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
     let ones = _mm256_set1_epi8(1);
-    let avg1 = _mm256_avg_epu8(*a0, *a1);
-    let one = _mm256_and_si256(_mm256_xor_si256(*a0, *a1), ones);
+    let avg1 = _mm256_avg_epu8(a0, a1);
+    let one = _mm256_and_si256(_mm256_xor_si256(a0, a1), ones);
     _mm256_sub_epi8(avg1, one)
 }
 
@@ -698,8 +698,8 @@ unsafe fn predictor_sub5_avx2(
             let t = _mm256_loadu_si256(upper.add(i as usize) as *const __m256i);
             let tr = _mm256_loadu_si256(upper.add(i as usize + 1) as *const __m256i);
             let src = _mm256_loadu_si256(in_.add(i as usize) as *const __m256i);
-            let avg = average2_m256i(&l, &tr);
-            let pred = average2_m256i(&avg, &t);
+            let avg = average2_m256i(l, tr);
+            let pred = average2_m256i(avg, t);
             let res = _mm256_sub_epi8(src, pred);
             _mm256_storeu_si256(out.add(i as usize) as *mut __m256i, res);
             i += 8;
@@ -733,7 +733,7 @@ macro_rules! generate_predictor_2 {
                     let tb =
                         _mm256_loadu_si256($b.add(i as usize).offset($b_offset) as *const __m256i);
                     let src = _mm256_loadu_si256($in_var.add(i as usize) as *const __m256i);
-                    let pred = average2_m256i(&ta, &tb);
+                    let pred = average2_m256i(ta, tb);
                     let res = _mm256_sub_epi8(src, pred);
                     _mm256_storeu_si256(out.add(i as usize) as *mut __m256i, res);
                     i += 8;
@@ -777,9 +777,9 @@ unsafe fn predictor_sub10_avx2(
             let tl = _mm256_loadu_si256(upper.offset(i as isize - 1) as *const __m256i);
             let t = _mm256_loadu_si256(upper.offset(i as isize) as *const __m256i);
             let tr = _mm256_loadu_si256(upper.offset(i as isize + 1) as *const __m256i);
-            let avg_t_tr = average2_m256i(&t, &tr);
-            let avg_l_tl = average2_m256i(&l, &tl);
-            let avg = average2_m256i(&avg_t_tr, &avg_l_tl);
+            let avg_t_tr = average2_m256i(t, tr);
+            let avg_l_tl = average2_m256i(l, tl);
+            let avg = average2_m256i(avg_t_tr, avg_l_tl);
             let res = _mm256_sub_epi8(src, avg);
             _mm256_storeu_si256(out.add(i as usize) as *mut __m256i, res);
             i += 8;
@@ -799,13 +799,13 @@ unsafe fn predictor_sub10_avx2(
 #[inline]
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn get_sum_abs_diff32_avx2(a: &__m256i, b: &__m256i) -> __m256i {
+fn get_sum_abs_diff32_avx2(a: __m256i, b: __m256i) -> __m256i {
     // We can unpack with any value on the upper 32 bits, provided it's the same
-    // on both operands (to that their sum of abs diff is zero). Here we use *A.
-    let a_lo = _mm256_unpacklo_epi32(*a, *a);
-    let b_lo = _mm256_unpacklo_epi32(*b, *a);
-    let a_hi = _mm256_unpackhi_epi32(*a, *a);
-    let b_hi = _mm256_unpackhi_epi32(*b, *a);
+    // on both operands (so that their sum of abs diff is zero). Here we use a.
+    let a_lo = _mm256_unpacklo_epi32(a, a);
+    let b_lo = _mm256_unpacklo_epi32(b, a);
+    let a_hi = _mm256_unpackhi_epi32(a, a);
+    let b_hi = _mm256_unpackhi_epi32(b, a);
     let s_lo = _mm256_sad_epu8(a_lo, b_lo);
     let s_hi = _mm256_sad_epu8(a_hi, b_hi);
     _mm256_packs_epi32(s_lo, s_hi)
@@ -826,8 +826,8 @@ unsafe fn predictor_sub11_avx2(
             let t = _mm256_loadu_si256(upper.offset(i as isize) as *const __m256i);
             let tl = _mm256_loadu_si256(upper.offset(i as isize - 1) as *const __m256i);
             let src = _mm256_loadu_si256(in_.offset(i as isize) as *const __m256i);
-            let pa = get_sum_abs_diff32_avx2(&t, &tl); // pa = sum |T-TL|
-            let pb = get_sum_abs_diff32_avx2(&l, &tl); // pb = sum |L-TL|
+            let pa = get_sum_abs_diff32_avx2(t, tl); // pa = sum |T-TL|
+            let pb = get_sum_abs_diff32_avx2(l, tl); // pb = sum |L-TL|
             {
                 let mask = _mm256_cmpgt_epi32(pb, pa);
                 let a = _mm256_and_si256(mask, l);

@@ -105,42 +105,39 @@ unsafe fn select_sse2(a: u32, b: u32, c: u32) -> u32 {
     }
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn average2_m128i(a0: &__m128i, a1: &__m128i) -> __m128i {
-    unsafe {
-        // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
-        let ones = _mm_set1_epi8(1);
-        let avg1 = _mm_avg_epu8(*a0, *a1);
-        let one = _mm_and_si128(_mm_xor_si128(*a0, *a1), ones);
-        _mm_sub_epi8(avg1, one)
-    }
+#[target_feature(enable = "sse2")]
+fn average2_m128i(a0: __m128i, a1: __m128i) -> __m128i {
+    // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
+    let ones = _mm_set1_epi8(1);
+    let avg1 = _mm_avg_epu8(a0, a1);
+    let one = _mm_and_si128(_mm_xor_si128(a0, a1), ones);
+    _mm_sub_epi8(avg1, one)
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn average2_uint32_sse2(a0: u32, a1: u32) -> __m128i {
-    unsafe {
-        // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
-        let ones = _mm_set1_epi8(1);
-        let a0 = _mm_cvtsi32_si128(a0 as i32);
-        let a1 = _mm_cvtsi32_si128(a1 as i32);
-        let avg1 = _mm_avg_epu8(a0, a1);
-        let one = _mm_and_si128(_mm_xor_si128(a0, a1), ones);
-        _mm_sub_epi8(avg1, one)
-    }
+#[target_feature(enable = "sse2")]
+fn average2_uint32_sse2(a0: u32, a1: u32) -> __m128i {
+    // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
+    let ones = _mm_set1_epi8(1);
+    let a0 = _mm_cvtsi32_si128(a0 as i32);
+    let a1 = _mm_cvtsi32_si128(a1 as i32);
+    let avg1 = _mm_avg_epu8(a0, a1);
+    let one = _mm_and_si128(_mm_xor_si128(a0, a1), ones);
+    _mm_sub_epi8(avg1, one)
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn average2_uint32_16_sse2(a0: u32, a1: u32) -> __m128i {
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let a0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(a0 as i32), zero);
-        let a1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(a1 as i32), zero);
-        let sum = _mm_add_epi16(a1, a0);
-        _mm_srli_epi16(sum, 1)
-    }
+#[target_feature(enable = "sse2")]
+fn average2_uint32_16_sse2(a0: u32, a1: u32) -> __m128i {
+    let zero = _mm_setzero_si128();
+    let a0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(a0 as i32), zero);
+    let a1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(a1 as i32), zero);
+    let sum = _mm_add_epi16(a1, a0);
+    _mm_srli_epi16(sum, 1)
 }
 
 #[inline(always)]
@@ -348,7 +345,7 @@ macro_rules! generate_predictor_2 {
                         _mm_loadu_si128(upper.offset(i as isize + $offset) as *const __m128i);
                     let t = _mm_loadu_si128(upper.add(i) as *const __m128i);
                     let src = _mm_loadu_si128(in_.add(i) as *const __m128i);
-                    let avg = average2_m128i(&t, &tother);
+                    let avg = average2_m128i(t, tother);
                     let res = _mm_add_epi8(avg, src);
                     _mm_storeu_si128(out.add(i) as *mut __m128i, res);
                 }
@@ -386,11 +383,11 @@ unsafe fn predictor_add10_sse2(
             let mut tl = _mm_loadu_si128(upper.offset(i as isize - 1) as *const __m128i);
             let t = _mm_loadu_si128(upper.add(i) as *const __m128i);
             let tr = _mm_loadu_si128(upper.offset(i as isize + 1) as *const __m128i);
-            let mut avg_ttr = average2_m128i(&t, &tr);
+            let mut avg_ttr = average2_m128i(t, tr);
 
             for out_idx in 0..4 {
-                let avg_ltl = average2_m128i(&l, &tl);
-                let avg = average2_m128i(&avg_ttr, &avg_ltl);
+                let avg_ltl = average2_m128i(l, tl);
+                let avg = average2_m128i(avg_ttr, avg_ltl);
                 l = _mm_add_epi8(avg, src);
                 *out.offset(i as isize + out_idx) = _mm_cvtsi128_si32(l) as u32;
 

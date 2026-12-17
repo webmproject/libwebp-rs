@@ -222,29 +222,29 @@ unsafe fn disto16x16_sse41(
 //
 
 /// Generates a pshufb constant for shuffling 16b words.
+#[must_use]
 #[inline]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn pshufb_cst(a: i8, b: i8, c: i8, d: i8, e: i8, f: i8, g: i8, h: i8) -> __m128i {
-    unsafe {
-        _mm_set_epi8(
-            2 * h + 1,
-            2 * h + 0,
-            2 * g + 1,
-            2 * g + 0,
-            2 * f + 1,
-            2 * f + 0,
-            2 * e + 1,
-            2 * e + 0,
-            2 * d + 1,
-            2 * d + 0,
-            2 * c + 1,
-            2 * c + 0,
-            2 * b + 1,
-            2 * b + 0,
-            2 * a + 1,
-            2 * a + 0,
-        )
-    }
+#[target_feature(enable = "sse4.1")]
+fn pshufb_cst(a: i8, b: i8, c: i8, d: i8, e: i8, f: i8, g: i8, h: i8) -> __m128i {
+    _mm_set_epi8(
+        2 * h + 1,
+        2 * h + 0,
+        2 * g + 1,
+        2 * g + 0,
+        2 * f + 1,
+        2 * f + 0,
+        2 * e + 1,
+        2 * e + 0,
+        2 * d + 1,
+        2 * d + 0,
+        2 * c + 1,
+        2 * c + 0,
+        2 * b + 1,
+        2 * b + 0,
+        2 * a + 1,
+        2 * a + 0,
+    )
 }
 
 #[cfg(target_feature = "sse4.1")]

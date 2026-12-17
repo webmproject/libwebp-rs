@@ -8,21 +8,26 @@
 //  simple tool to convert animated GIFs to WebP
 
 #![deny(rust_2024_compatibility)]
+#![deny(unsafe_code)]
 #![allow(dead_code, unused_imports)]
 
 mod r#impl;
 pub(crate) use r#impl::*;
 
-use libc::{c_char, c_int, EXIT_FAILURE, EXIT_SUCCESS};
+use libc::{c_int, EXIT_FAILURE};
 use std::ffi::{CStr, CString, OsStr};
 use std::process::ExitCode;
-use std::ptr;
 
 #[cfg(feature = "webp_have_gif")]
+#[allow(unsafe_code)]
 mod gif_impl {
     use super::*;
     use crate::example_format_decode::imageio_util::ImgIoUtilWriteFile;
-    use crate::example_utils_rs::{ExUtilGetFloat, ExUtilGetInt};
+    #[cfg(target_os = "windows")]
+    use crate::example_utils_rs::cstr_to_wide_nul;
+    use crate::example_utils_rs::{ex_util_get_float, ex_util_get_int};
+    use libc::c_char;
+    use std::slice;
     #[cfg(not(target_os = "windows"))]
     use crate::gifdec_rs::gif_ffi::DGifOpenFileName;
     #[cfg(target_os = "windows")]
@@ -37,10 +42,11 @@ mod gif_impl {
         GIFDisposeMethod, GIFFrameRect, GIFGetBackgroundColor, GIFReadFrame,
         GIFReadGraphicsExtension, GIFReadLoopCount, GIFReadMetadata, GIF_INDEX_INVALID,
     };
+    use libc::EXIT_SUCCESS;
     use sharpyuv_rs::SharpYuvGetVersion;
     use std::io::{self, Write as _};
     use std::mem::MaybeUninit;
-    use std::slice;
+    use std::ptr;
     use webp_rs::webp::encode::{
         webp_config_init, webp_picture_init, WebPConfig, WebPGetEncoderVersion, WebPPicture,
         WebPPictureAlloc, WebPPictureCopy, WebPPictureFree, WebPValidateConfig,
@@ -179,22 +185,16 @@ mod gif_impl {
     ///
     /// # Safety
     ///
-    /// `file_name` must be a valid non-null NUL-terminated C string, and `error` must be a valid
-    /// out-pointer (or null if permitted by giflib).
-    unsafe fn dgif_open_file_unicode(
-        file_name: *const c_char,
-        error: *mut c_int,
-    ) -> *mut GifFileType {
-        // SAFETY: Caller guarantees `file_name` is a valid non-null NUL-terminated C string.
-        if unsafe { CStr::from_ptr(file_name) }.to_bytes() == b"-" {
+    /// `error` must be a valid out-pointer (or null if permitted by giflib).
+    unsafe fn dgif_open_file_unicode(file_name: &CStr, error: *mut c_int) -> *mut GifFileType {
+        if file_name.to_bytes() == b"-" {
             // SAFETY: `STDIN_FILENO` is standard input and `error` is a valid out-pointer.
             return unsafe { DGifOpenFileHandle(STDIN_FILENO, error) };
         }
 
         #[cfg(target_os = "windows")]
         {
-            // SAFETY: `file_name` is a valid NUL-terminated C string.
-            let wide_name = unsafe { cstr_to_wide_nul(file_name) };
+            let wide_name = cstr_to_wide_nul(file_name);
             // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 string and `_O_RDONLY` does not
             // require a third `pmode` argument.
             let file_handle = unsafe { _wopen(wide_name.as_ptr(), _O_RDONLY | _O_BINARY) };
@@ -210,8 +210,9 @@ mod gif_impl {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            // SAFETY: `file_name` is a valid NUL-terminated C string and `error` is valid.
-            unsafe { DGifOpenFileName(file_name, error) }
+            // SAFETY: `file_name.as_ptr()` is a valid NUL-terminated C string and `error` is
+            // valid per caller's `# Safety` contract.
+            unsafe { DGifOpenFileName(file_name.as_ptr(), error) }
         }
     }
 
@@ -234,21 +235,16 @@ mod gif_impl {
 
     //------------------------------------------------------------------------------
 
-    /// Entry point matching C `main(argc, argv)` in `gif2webp.c`.
+    /// CLI entry point matching `gif2webp.c` logic over validated C-string arguments.
     /// Returns `EXIT_SUCCESS` on success, `EXIT_FAILURE` on failure.
-    ///
-    /// # Safety
-    ///
-    /// `argv` must point to at least `argc` valid, non-null NUL-terminated C string pointers
-    /// when `argc > 0`.
     #[must_use]
-    pub unsafe fn gif2webp_main_impl(argc: c_int, argv: *const *const c_char) -> c_int {
+    pub fn gif2webp_main_impl(args: &[&CStr]) -> c_int {
         let mut transparent_index: c_int = GIF_INDEX_INVALID; // Opaque by default.
         let mut verbose = false;
         let mut gif_error: c_int = GIF_ERROR;
         let mut ok = false;
-        let mut in_file: *const c_char = ptr::null();
-        let mut out_file: *const c_char = ptr::null();
+        let mut in_file: Option<&CStr> = None;
+        let mut out_file: Option<&CStr> = None;
         let mut gif: *mut GifFileType = ptr::null_mut();
         let mut frame_duration: c_int = 0;
         let mut frame_timestamp: c_int = 0;
@@ -304,18 +300,14 @@ mod gif_impl {
         // SAFETY: `xmp_data` is a valid stack-allocated `WebPData`.
         unsafe { webp_data_init(&raw mut xmp_data) };
 
-        if argc == 1 {
+        if args.len() <= 1 {
             help();
             return EXIT_FAILURE;
         }
 
-        let mut c: c_int = 1;
-        while c < argc {
+        let mut args_iter = args[1..].iter();
+        while let Some(&arg_cstr) = args_iter.next() {
             let mut parse_error: c_int = 0;
-            // SAFETY: Caller guarantees `argv` has `argc` valid non-null C string pointers.
-            let arg_ptr = unsafe { *argv.add(c as usize) };
-            // SAFETY: `arg_ptr` is a valid NUL-terminated C string.
-            let arg_cstr = unsafe { CStr::from_ptr(arg_ptr) };
             let arg_bytes = arg_cstr.to_bytes();
 
             match arg_bytes {
@@ -323,10 +315,8 @@ mod gif_impl {
                     help();
                     return EXIT_SUCCESS;
                 }
-                b"-o" if c < argc - 1 => {
-                    c += 1;
-                    // SAFETY: `c < argc` was checked before incrementing.
-                    out_file = unsafe { *argv.add(c as usize) };
+                b"-o" if !args_iter.as_slice().is_empty() => {
+                    out_file = args_iter.next().copied();
                 }
                 b"-lossy" => {
                     config.lossless = 0;
@@ -335,11 +325,11 @@ mod gif_impl {
                     enc_options.allow_mixed = 1;
                     config.lossless = 0;
                 }
-                b"-near_lossless" if c < argc - 1 => {
-                    c += 1;
-                    // SAFETY: `c < argc` was checked and `argv[c]` is a valid C string.
-                    config.near_lossless =
-                        unsafe { ExUtilGetInt(*argv.add(c as usize), 0, &raw mut parse_error) };
+                b"-near_lossless" if !args_iter.as_slice().is_empty() => {
+                    if let Some(&val) = args_iter.next() {
+                        config.near_lossless =
+                            ex_util_get_int(Some(val), 0, Some(&mut parse_error));
+                    }
                 }
                 b"-sharp_yuv" => {
                     config.use_sharp_yuv = 1;
@@ -347,75 +337,72 @@ mod gif_impl {
                 b"-loop_compatibility" => {
                     loop_compatibility = true;
                 }
-                b"-q" if c < argc - 1 => {
-                    c += 1;
-                    // SAFETY: `c < argc` was checked and `argv[c]` is a valid C string.
-                    config.quality =
-                        unsafe { ExUtilGetFloat(*argv.add(c as usize), &raw mut parse_error) };
+                b"-q" if !args_iter.as_slice().is_empty() => {
+                    if let Some(&val) = args_iter.next() {
+                        config.quality = ex_util_get_float(Some(val), Some(&mut parse_error));
+                    }
                 }
-                b"-m" if c < argc - 1 => {
-                    c += 1;
-                    // SAFETY: `c < argc` was checked and `argv[c]` is a valid C string.
-                    config.method =
-                        unsafe { ExUtilGetInt(*argv.add(c as usize), 0, &raw mut parse_error) };
+                b"-m" if !args_iter.as_slice().is_empty() => {
+                    if let Some(&val) = args_iter.next() {
+                        config.method = ex_util_get_int(Some(val), 0, Some(&mut parse_error));
+                    }
                 }
                 b"-min_size" => {
                     enc_options.minimize_size = 1;
                 }
-                b"-kmax" if c < argc - 1 => {
-                    c += 1;
-                    // SAFETY: `c < argc` was checked and `argv[c]` is a valid C string.
-                    enc_options.kmax =
-                        unsafe { ExUtilGetInt(*argv.add(c as usize), 0, &raw mut parse_error) };
+                b"-kmax" if !args_iter.as_slice().is_empty() => {
+                    if let Some(&val) = args_iter.next() {
+                        enc_options.kmax = ex_util_get_int(Some(val), 0, Some(&mut parse_error));
+                    }
                     default_kmax = false;
                 }
-                b"-kmin" if c < argc - 1 => {
-                    c += 1;
-                    // SAFETY: `c < argc` was checked and `argv[c]` is a valid C string.
-                    enc_options.kmin =
-                        unsafe { ExUtilGetInt(*argv.add(c as usize), 0, &raw mut parse_error) };
+                b"-kmin" if !args_iter.as_slice().is_empty() => {
+                    if let Some(&val) = args_iter.next() {
+                        enc_options.kmin = ex_util_get_int(Some(val), 0, Some(&mut parse_error));
+                    }
                     default_kmin = false;
                 }
-                b"-f" if c < argc - 1 => {
-                    c += 1;
-                    // SAFETY: `c < argc` was checked and `argv[c]` is a valid C string.
-                    config.filter_strength =
-                        unsafe { ExUtilGetInt(*argv.add(c as usize), 0, &raw mut parse_error) };
+                b"-f" if !args_iter.as_slice().is_empty() => {
+                    if let Some(&val) = args_iter.next() {
+                        config.filter_strength =
+                            ex_util_get_int(Some(val), 0, Some(&mut parse_error));
+                    }
                 }
-                b"-metadata" if c < argc - 1 => {
+                b"-metadata" if !args_iter.as_slice().is_empty() => {
                     const TOKENS: [(&[u8], c_int); 4] = [
                         (b"all", METADATA_ALL),
                         (b"none", 0),
                         (b"icc", METADATA_ICC),
                         (b"xmp", METADATA_XMP),
                     ];
-                    c += 1;
-                    // SAFETY: `c < argc` was checked and `argv[c]` is a valid C string.
-                    let meta_bytes = unsafe { CStr::from_ptr(*argv.add(c as usize)) }.to_bytes();
-                    keep_metadata = 0;
-                    let mut pos = 0;
-                    while pos < meta_bytes.len() {
-                        let end_pos = meta_bytes[pos..]
-                            .iter()
-                            .position(|&b| b == b',')
-                            .map_or(meta_bytes.len(), |rel| pos + rel);
-                        let token = &meta_bytes[pos..end_pos];
-                        if let Some(&(_, flag)) = TOKENS.iter().find(|&&(opt, _)| opt == token) {
-                            if flag != 0 {
-                                keep_metadata |= flag;
+                    if let Some(&val) = args_iter.next() {
+                        let meta_bytes = val.to_bytes();
+                        keep_metadata = 0;
+                        let mut pos = 0;
+                        while pos < meta_bytes.len() {
+                            let end_pos = meta_bytes[pos..]
+                                .iter()
+                                .position(|&b| b == b',')
+                                .map_or(meta_bytes.len(), |rel| pos + rel);
+                            let token = &meta_bytes[pos..end_pos];
+                            if let Some(&(_, flag)) = TOKENS.iter().find(|&&(opt, _)| opt == token)
+                            {
+                                if flag != 0 {
+                                    keep_metadata |= flag;
+                                } else {
+                                    keep_metadata = 0;
+                                }
                             } else {
-                                keep_metadata = 0;
+                                let mut stderr = io::stderr().lock();
+                                let _ = stderr.write_all(b"Error! Unknown metadata type '");
+                                let _ = stderr.write_all(token);
+                                let _ = stderr.write_all(b"'\n");
+                                drop(stderr);
+                                help();
+                                return EXIT_FAILURE;
                             }
-                        } else {
-                            let mut stderr = io::stderr().lock();
-                            let _ = stderr.write_all(b"Error! Unknown metadata type '");
-                            let _ = stderr.write_all(token);
-                            let _ = stderr.write_all(b"'\n");
-                            drop(stderr);
-                            help();
-                            return EXIT_FAILURE;
+                            pos = end_pos + 1;
                         }
-                        pos = end_pos + 1;
                     }
                 }
                 b"-mt" => {
@@ -453,10 +440,8 @@ mod gif_impl {
                     enc_options.verbose = 1;
                 }
                 b"--" => {
-                    if c < argc - 1 {
-                        c += 1;
-                        // SAFETY: `c < argc` was checked before incrementing.
-                        in_file = unsafe { *argv.add(c as usize) };
+                    if let Some(&file) = args_iter.next() {
+                        in_file = Some(file);
                     }
                     break;
                 }
@@ -470,7 +455,7 @@ mod gif_impl {
                     return EXIT_FAILURE;
                 }
                 _ => {
-                    in_file = arg_ptr;
+                    in_file = Some(arg_cstr);
                 }
             }
 
@@ -478,7 +463,6 @@ mod gif_impl {
                 help();
                 return EXIT_FAILURE;
             }
-            c += 1;
         }
 
         // Appropriate default kmin, kmax values for lossy and lossless.
@@ -496,14 +480,14 @@ mod gif_impl {
                 break 'end;
             }
 
-            if in_file.is_null() {
+            let Some(in_file) = in_file else {
                 let _ = writeln!(io::stderr(), "No input file specified!");
                 help();
                 break 'end;
-            }
+            };
 
             // Start the decoder object.
-            // SAFETY: `in_file` is non-null and points to a valid C string from `argv`.
+            // SAFETY: `gif_error` is a valid out-pointer.
             gif = unsafe { dgif_open_file_unicode(in_file, &raw mut gif_error) };
             if gif.is_null() {
                 break 'end;
@@ -942,22 +926,19 @@ mod gif_impl {
                 }
             }
 
-            if !out_file.is_null() {
+            if let Some(out_cstr) = out_file {
                 let _ = io::stdout().flush();
                 #[cfg(target_os = "windows")]
-                // SAFETY: `out_file` is a valid NUL-terminated C string from `argv`.
-                let out_file_wide = unsafe { cstr_to_wide_nul(out_file) };
+                let out_file_wide = cstr_to_wide_nul(out_cstr);
                 #[cfg(target_os = "windows")]
                 let out_file_platform: *const c_char = out_file_wide.as_ptr().cast::<c_char>();
                 #[cfg(not(target_os = "windows"))]
-                let out_file_platform: *const c_char = out_file;
+                let out_file_platform: *const c_char = out_cstr.as_ptr();
                 // SAFETY: `out_file_platform` is a valid NUL-terminated platform string (`W_CHAR*`)
                 // and `webp_data` buffer is valid.
                 let written = unsafe {
                     ImgIoUtilWriteFile(out_file_platform, webp_data.bytes, webp_data.size)
                 };
-                // SAFETY: `out_file` is a valid C string from `argv`.
-                let out_cstr = unsafe { CStr::from_ptr(out_file) };
                 if written == 0 {
                     let mut stderr = io::stderr().lock();
                     let _ = stderr.write_all(b"Error writing output file: ");
@@ -1034,51 +1015,73 @@ mod gif_impl {
             EXIT_FAILURE
         }
     }
-
-    /// Converts a NUL-terminated C string pointer to a NUL-terminated UTF-16 buffer (`W_CHAR*`)
-    /// for Windows wide-character file APIs in `imageio_util` and `_wopen`.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must be non-null and point to a valid NUL-terminated C string.
-    #[cfg(target_os = "windows")]
-    unsafe fn cstr_to_wide_nul(ptr: *const c_char) -> Vec<u16> {
-        // SAFETY: Caller guarantees `ptr` points to a valid NUL-terminated C string.
-        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().encode_utf16().chain(Some(0)).collect()
-    }
 }
 
-/// Entry point matching C `main(argc, argv)` in `gif2webp.c`.
+/// Safe slice-based CLI entry point matching `gif2webp.c` behavior.
 /// Returns `EXIT_SUCCESS` on success, `EXIT_FAILURE` on failure.
-///
-/// # Safety
-///
-/// `argv` must point to at least `argc` valid, non-null NUL-terminated C string pointers
-/// when `argc > 0`.
 #[cfg(feature = "webp_have_gif")]
 #[must_use]
-pub unsafe fn gif2webp_main(argc: c_int, argv: *const *const c_char) -> c_int {
-    // SAFETY: Caller upholds the `argc` / `argv` validity contract.
-    unsafe { gif_impl::gif2webp_main_impl(argc, argv) }
+pub fn gif2webp_run(args: &[&CStr]) -> c_int {
+    gif_impl::gif2webp_main_impl(args)
 }
 
-/// Fallback entry point when built without `webp_have_gif`.
-///
-/// # Safety
-///
-/// `argv` must be non-null and `argv[0]` must be a valid non-null NUL-terminated C string.
+#[cfg(all(test, not(feature = "webp_have_gif")))]
+thread_local! {
+    static TEST_NOGIF_STDERR: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(feature = "webp_have_gif"))]
+fn write_nogif_stderr(prog_name: &[u8]) {
+    #[cfg(test)]
+    {
+        let captured = TEST_NOGIF_STDERR.with(|buf| {
+            if let Some(vec) = buf.borrow_mut().as_mut() {
+                vec.extend_from_slice(b"GIF support not enabled in ");
+                vec.extend_from_slice(prog_name);
+                vec.extend_from_slice(b".\n");
+                true
+            } else {
+                false
+            }
+        });
+        if captured {
+            return;
+        }
+    }
+    let mut stderr = std::io::stderr().lock();
+    let _ = std::io::Write::write_all(&mut stderr, b"GIF support not enabled in ");
+    let _ = std::io::Write::write_all(&mut stderr, prog_name);
+    let _ = std::io::Write::write_all(&mut stderr, b".\n");
+}
+
+/// Fallback safe CLI entry point when built without `webp_have_gif`.
 #[cfg(not(feature = "webp_have_gif"))]
 #[must_use]
-pub unsafe fn gif2webp_main(_argc: c_int, argv: *const *const c_char) -> c_int {
-    use std::io::{self, Write as _};
-    // SAFETY: Caller guarantees `argv` is non-null and `argv[0]` is a valid NUL-terminated C
-    // string.
-    let prog_name = unsafe { CStr::from_ptr(*argv) }.to_bytes();
-    let mut stderr = io::stderr().lock();
-    let _ = stderr.write_all(b"GIF support not enabled in ");
-    let _ = stderr.write_all(prog_name);
-    let _ = stderr.write_all(b".\n");
+pub fn gif2webp_run(args: &[&CStr]) -> c_int {
+    let prog_name = args
+        .first()
+        .filter(|s| !s.to_bytes().is_empty())
+        .map_or(&b"gif2webp"[..], |s| s.to_bytes());
+    write_nogif_stderr(prog_name);
     EXIT_FAILURE
+}
+
+/// Runs `gif2webp` with an iterator of OS-string arguments.
+///
+/// # Panics
+///
+/// Panics if any argument contains an interior NUL byte.
+#[must_use]
+pub fn gif2webp_run_os_args<I, S>(args: I) -> c_int
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let c_args: Vec<CString> =
+        args.into_iter().map(|arg| os_str_to_cstring(arg.as_ref())).collect();
+    let c_refs: Vec<&CStr> = c_args.iter().map(CString::as_c_str).collect();
+    gif2webp_run(&c_refs)
 }
 
 //------------------------------------------------------------------------------
@@ -1104,11 +1107,9 @@ pub fn os_str_to_cstring(arg: &OsStr) -> CString {
     }
 }
 
-// Allowed because examples/gif2webp.rs is compiled both as the :gif2webp_rs_no_prefix library
-// crate and as the :gif2webp binary crate.
-#[allow(dead_code)]
-fn main() -> ExitCode {
-    #[cfg(unix)]
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn reset_sigpipe() {
     // Rust's runtime sets SIGPIPE to SIG_IGN before main; restore the default so piping to head
     // exits on broken pipe like C.
     // SAFETY: called at the start of main() before any threads exist; SIG_DFL is a valid
@@ -1116,23 +1117,65 @@ fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let c_args: Vec<CString> =
-        std::env::args_os().map(|arg| os_str_to_cstring(arg.as_os_str())).collect();
-    let mut c_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-    c_ptrs.push(ptr::null());
-    let argc = (c_ptrs.len() - 1) as c_int;
-    // SAFETY: `c_ptrs` holds `argc` valid NUL-terminated C string pointers (followed by a
-    // trailing null pointer) backed by `c_args` for the duration of the call.
-    let ret = unsafe { gif2webp_main(argc, c_ptrs.as_ptr()) };
-    ExitCode::from(ret as u8)
+}
+
+// Allowed because examples/gif2webp.rs is compiled both as the :gif2webp_rs_no_prefix library
+// crate and as the :gif2webp binary crate.
+#[allow(dead_code)]
+fn main() -> ExitCode {
+    #[cfg(unix)]
+    reset_sigpipe();
+    ExitCode::from(gif2webp_run_os_args(std::env::args_os()) as u8)
+}
+
+#[cfg(all(test, not(feature = "webp_have_gif")))]
+mod nogif_tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    fn capture_stderr(f: impl FnOnce() -> c_int) -> (c_int, String) {
+        TEST_NOGIF_STDERR.with(|buf| *buf.borrow_mut() = Some(Vec::new()));
+        let code = f();
+        let bytes = TEST_NOGIF_STDERR.with(|buf| buf.borrow_mut().take().unwrap_or_default());
+        (code, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[gtest]
+    fn nogif_fallback_entries_fail_gracefully() {
+        expect_eq!(
+            capture_stderr(|| gif2webp_run(&[])),
+            (EXIT_FAILURE, "GIF support not enabled in gif2webp.\n".to_string())
+        );
+        expect_eq!(
+            capture_stderr(|| gif2webp_run(&[c"gif2webp"])),
+            (EXIT_FAILURE, "GIF support not enabled in gif2webp.\n".to_string())
+        );
+        expect_eq!(
+            capture_stderr(|| gif2webp_run(&[c""])),
+            (EXIT_FAILURE, "GIF support not enabled in gif2webp.\n".to_string())
+        );
+        expect_eq!(
+            capture_stderr(|| gif2webp_run(&[c"custom_bin"])),
+            (EXIT_FAILURE, "GIF support not enabled in custom_bin.\n".to_string())
+        );
+        expect_eq!(
+            capture_stderr(|| gif2webp_run_os_args(Vec::<&OsStr>::new())),
+            (EXIT_FAILURE, "GIF support not enabled in gif2webp.\n".to_string())
+        );
+        expect_eq!(
+            capture_stderr(|| gif2webp_run_os_args(["gif2webp", "-version"])),
+            (EXIT_FAILURE, "GIF support not enabled in gif2webp.\n".to_string())
+        );
+    }
 }
 
 #[cfg(all(test, feature = "webp_have_gif"))]
+#[allow(unsafe_code)]
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use libc::EXIT_SUCCESS;
     use sharpyuv_rs::SharpYuvGetVersion;
-    use std::ffi::CString;
     use webp_rs::webp::encode::WebPGetEncoderVersion;
     use webp_rs::webp::mux::WebPGetMuxVersion;
 
@@ -1191,21 +1234,18 @@ mod tests {
     // Test Utilities
 
     fn run_gif2webp(args: &[&str]) -> c_int {
-        let c_args: Vec<CString> =
-            args.iter().map(|s| CString::new(*s).expect("valid CString")).collect();
-        let mut c_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-        c_ptrs.push(ptr::null());
-        let argc = (c_ptrs.len() - 1) as c_int;
-        // SAFETY: `c_ptrs` points to `argc` valid NUL-terminated CStrings (plus a trailing null
-        // pointer) alive across the call.
-        unsafe { gif2webp_main(argc, c_ptrs.as_ptr()) }
+        gif2webp_run_os_args(args)
+    }
+
+    fn capture_stdout(f: impl FnOnce() -> c_int) -> (c_int, String) {
+        gif_impl::TEST_STDOUT.with(|buf| *buf.borrow_mut() = Some(Vec::new()));
+        let code = f();
+        let bytes = gif_impl::TEST_STDOUT.with(|buf| buf.borrow_mut().take().unwrap_or_default());
+        (code, String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn run_gif2webp_stdout(args: &[&str]) -> (c_int, String) {
-        gif_impl::TEST_STDOUT.with(|buf| *buf.borrow_mut() = Some(Vec::new()));
-        let code = run_gif2webp(args);
-        let bytes = gif_impl::TEST_STDOUT.with(|buf| buf.borrow_mut().take().unwrap_or_default());
-        (code, String::from_utf8_lossy(&bytes).into_owned())
+        capture_stdout(|| run_gif2webp(args))
     }
 }
 

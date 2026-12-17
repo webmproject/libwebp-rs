@@ -355,54 +355,49 @@ unsafe fn itransform_sse2(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn ftransform_pass1_sse2(
-    in01: &__m128i,
-    in23: &__m128i,
-    out01: &mut __m128i,
-    out32: &mut __m128i,
-) {
-    unsafe {
-        let k937 = _mm_set1_epi32(937);
-        let k1812 = _mm_set1_epi32(1812);
+#[target_feature(enable = "sse2")]
+fn ftransform_pass1_sse2(in01: __m128i, in23: __m128i) -> (__m128i, __m128i) {
+    let k937 = _mm_set1_epi32(937);
+    let k1812 = _mm_set1_epi32(1812);
 
-        let k88p = _mm_set_epi16(8, 8, 8, 8, 8, 8, 8, 8);
-        let k88m = _mm_set_epi16(-8, 8, -8, 8, -8, 8, -8, 8);
-        let k5352_2217p = _mm_set_epi16(2217, 5352, 2217, 5352, 2217, 5352, 2217, 5352);
-        let k5352_2217m = _mm_set_epi16(-5352, 2217, -5352, 2217, -5352, 2217, -5352, 2217);
+    let k88p = _mm_set_epi16(8, 8, 8, 8, 8, 8, 8, 8);
+    let k88m = _mm_set_epi16(-8, 8, -8, 8, -8, 8, -8, 8);
+    let k5352_2217p = _mm_set_epi16(2217, 5352, 2217, 5352, 2217, 5352, 2217, 5352);
+    let k5352_2217m = _mm_set_epi16(-5352, 2217, -5352, 2217, -5352, 2217, -5352, 2217);
 
-        // *in01 = 00 01 10 11 02 03 12 13
-        // *in23 = 20 21 30 31 22 23 32 33
-        let shuf01_p = _mm_shufflehi_epi16(*in01, _MM_SHUFFLE(2, 3, 0, 1));
-        let shuf23_p = _mm_shufflehi_epi16(*in23, _MM_SHUFFLE(2, 3, 0, 1));
-        // 00 01 10 11 03 02 13 12
-        // 20 21 30 31 23 22 33 32
-        let s01 = _mm_unpacklo_epi64(shuf01_p, shuf23_p);
-        let s32 = _mm_unpackhi_epi64(shuf01_p, shuf23_p);
-        // 00 01 10 11 20 21 30 31
-        // 03 02 13 12 23 22 33 32
-        let a01 = _mm_add_epi16(s01, s32);
-        let a32 = _mm_sub_epi16(s01, s32);
-        // [d0 + d3 | d1 + d2 | ...] = [a0 a1 | a0' a1' | ... ]
-        // [d0 - d3 | d1 - d2 | ...] = [a3 a2 | a3' a2' | ... ]
+    // in01 = 00 01 10 11 02 03 12 13
+    // in23 = 20 21 30 31 22 23 32 33
+    let shuf01_p = _mm_shufflehi_epi16(in01, _MM_SHUFFLE(2, 3, 0, 1));
+    let shuf23_p = _mm_shufflehi_epi16(in23, _MM_SHUFFLE(2, 3, 0, 1));
+    // 00 01 10 11 03 02 13 12
+    // 20 21 30 31 23 22 33 32
+    let s01 = _mm_unpacklo_epi64(shuf01_p, shuf23_p);
+    let s32 = _mm_unpackhi_epi64(shuf01_p, shuf23_p);
+    // 00 01 10 11 20 21 30 31
+    // 03 02 13 12 23 22 33 32
+    let a01 = _mm_add_epi16(s01, s32);
+    let a32 = _mm_sub_epi16(s01, s32);
+    // [d0 + d3 | d1 + d2 | ...] = [a0 a1 | a0' a1' | ... ]
+    // [d0 - d3 | d1 - d2 | ...] = [a3 a2 | a3' a2' | ... ]
 
-        let tmp0 = _mm_madd_epi16(a01, k88p); // [ (a0 + a1) << 3, ... ]
-        let tmp2 = _mm_madd_epi16(a01, k88m); // [ (a0 - a1) << 3, ... ]
-        let tmp1_1 = _mm_madd_epi16(a32, k5352_2217p);
-        let tmp3_1 = _mm_madd_epi16(a32, k5352_2217m);
-        let tmp1_2 = _mm_add_epi32(tmp1_1, k1812);
-        let tmp3_2 = _mm_add_epi32(tmp3_1, k937);
-        let tmp1 = _mm_srai_epi32(tmp1_2, 9);
-        let tmp3 = _mm_srai_epi32(tmp3_2, 9);
-        let s03 = _mm_packs_epi32(tmp0, tmp2);
-        let s12 = _mm_packs_epi32(tmp1, tmp3);
-        let s_lo = _mm_unpacklo_epi16(s03, s12); // 0 1 0 1 0 1...
-        let s_hi = _mm_unpackhi_epi16(s03, s12); // 2 3 2 3 2 3
-        let v23 = _mm_unpackhi_epi32(s_lo, s_hi);
-        *out01 = _mm_unpacklo_epi32(s_lo, s_hi);
-        *out32 = _mm_shuffle_epi32(v23, _MM_SHUFFLE(1, 0, 3, 2)); // 3 2 3 2 3 2..
-    }
+    let tmp0 = _mm_madd_epi16(a01, k88p); // [ (a0 + a1) << 3, ... ]
+    let tmp2 = _mm_madd_epi16(a01, k88m); // [ (a0 - a1) << 3, ... ]
+    let tmp1_1 = _mm_madd_epi16(a32, k5352_2217p);
+    let tmp3_1 = _mm_madd_epi16(a32, k5352_2217m);
+    let tmp1_2 = _mm_add_epi32(tmp1_1, k1812);
+    let tmp3_2 = _mm_add_epi32(tmp3_1, k937);
+    let tmp1 = _mm_srai_epi32(tmp1_2, 9);
+    let tmp3 = _mm_srai_epi32(tmp3_2, 9);
+    let s03 = _mm_packs_epi32(tmp0, tmp2);
+    let s12 = _mm_packs_epi32(tmp1, tmp3);
+    let s_lo = _mm_unpacklo_epi16(s03, s12); // 0 1 0 1 0 1...
+    let s_hi = _mm_unpackhi_epi16(s03, s12); // 2 3 2 3 2 3
+    let v23 = _mm_unpackhi_epi32(s_lo, s_hi);
+    let out01 = _mm_unpacklo_epi32(s_lo, s_hi);
+    let out32 = _mm_shuffle_epi32(v23, _MM_SHUFFLE(1, 0, 3, 2)); // 3 2 3 2 3 2..
+    (out01, out32)
 }
 
 #[inline(always)]
@@ -498,11 +493,9 @@ unsafe fn ftransform_sse2(
         // Compute the difference.
         let row01 = _mm_sub_epi16(src_0_16b, ref_0_16b);
         let row23 = _mm_sub_epi16(src_1_16b, ref_1_16b);
-        let mut v01: __m128i = _mm_setzero_si128();
-        let mut v32: __m128i = _mm_setzero_si128();
 
         // First pass
-        ftransform_pass1_sse2(&row01, &row23, &mut v01, &mut v32);
+        let (v01, v32) = ftransform_pass1_sse2(row01, row23);
 
         // Second pass
         ftransform_pass2_sse2(&v01, &v32, out);
@@ -551,14 +544,10 @@ unsafe fn ftransform2_sse2(
         let shuf23l = _mm_unpacklo_epi32(diff2, diff3);
         let shuf01h = _mm_unpackhi_epi32(diff0, diff1);
         let shuf23h = _mm_unpackhi_epi32(diff2, diff3);
-        let mut v01l: __m128i = _mm_setzero_si128();
-        let mut v32l: __m128i = _mm_setzero_si128();
-        let mut v01h: __m128i = _mm_setzero_si128();
-        let mut v32h: __m128i = _mm_setzero_si128();
 
         // First pass
-        ftransform_pass1_sse2(&shuf01l, &shuf23l, &mut v01l, &mut v32l);
-        ftransform_pass1_sse2(&shuf01h, &shuf23h, &mut v01h, &mut v32h);
+        let (v01l, v32l) = ftransform_pass1_sse2(shuf01l, shuf23l);
+        let (v01h, v32h) = ftransform_pass1_sse2(shuf01h, shuf23h);
 
         // Second pass
         ftransform_pass2_sse2(&v01l, &v32l, out.add(0));
@@ -1419,23 +1408,22 @@ unsafe fn intra16_preds_sse2(
 //------------------------------------------------------------------------------
 // Metric
 
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn subtract_and_accumulate_sse2(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        // take abs(a-b) in 8b
-        let a_b = _mm_subs_epu8(a, b);
-        let b_a = _mm_subs_epu8(b, a);
-        let abs_a_b = _mm_or_si128(a_b, b_a);
-        // zero-extend to 16b
-        let zero = _mm_setzero_si128();
-        let c0 = _mm_unpacklo_epi8(abs_a_b, zero);
-        let c1 = _mm_unpackhi_epi8(abs_a_b, zero);
-        // multiply with self
-        let sum1 = _mm_madd_epi16(c0, c0);
-        let sum2 = _mm_madd_epi16(c1, c1);
-        _mm_add_epi32(sum1, sum2)
-    }
+#[target_feature(enable = "sse2")]
+fn subtract_and_accumulate_sse2(a: __m128i, b: __m128i) -> __m128i {
+    // take abs(a-b) in 8b
+    let a_b = _mm_subs_epu8(a, b);
+    let b_a = _mm_subs_epu8(b, a);
+    let abs_a_b = _mm_or_si128(a_b, b_a);
+    // zero-extend to 16b
+    let zero = _mm_setzero_si128();
+    let c0 = _mm_unpacklo_epi8(abs_a_b, zero);
+    let c1 = _mm_unpackhi_epi8(abs_a_b, zero);
+    // multiply with self
+    let sum1 = _mm_madd_epi16(c0, c0);
+    let sum2 = _mm_madd_epi16(c1, c1);
+    _mm_add_epi32(sum1, sum2)
 }
 
 #[inline(always)]

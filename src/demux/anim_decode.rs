@@ -313,17 +313,8 @@ fn is_full_frame(width: c_int, height: c_int, canvas_width: c_int, canvas_height
 }
 
 /// Clear the canvas to transparent.
-#[must_use]
-fn zero_fill_canvas(buf: *mut u8, canvas_width: u32, canvas_height: u32) -> bool {
-    let size = (canvas_width as u64)
-        .wrapping_mul(canvas_height as u64)
-        .wrapping_mul(NUM_CHANNELS as u64)
-        .wrapping_mul(mem::size_of::<u8>() as u64);
-    if !check_size_overflow(size) {
-        return false;
-    }
-    unsafe { buf.write_bytes(0u8, size as usize) };
-    true
+fn zero_fill_canvas(buf: &mut [u8]) {
+    buf.fill(0);
 }
 
 /// Clear given frame rectangle to transparent.
@@ -346,15 +337,8 @@ fn zero_fill_frame_rect(
 }
 
 /// Copy width * height pixels from 'src' to 'dst'.
-#[must_use]
-fn copy_canvas(src: *const u8, dst: *mut u8, width: u32, height: u32) -> bool {
-    let size = (width as u64).wrapping_mul(height as u64).wrapping_mul(NUM_CHANNELS as u64);
-    if !check_size_overflow(size) {
-        return false;
-    }
-    debug_assert!(!src.is_null() && !dst.is_null());
-    unsafe { dst.copy_from(src, size as usize) };
-    true
+fn copy_canvas(src: &[u8], dst: &mut [u8]) {
+    dst.copy_from_slice(src);
 }
 
 /// Returns true if the current frame is a key-frame.
@@ -583,19 +567,18 @@ pub unsafe fn webp_anim_decoder_get_next(
         width as c_int,
         height as c_int,
     );
+    let canvas_size = width as usize * height as usize * NUM_CHANNELS as usize;
     if is_key_frame {
-        if !zero_fill_canvas(unsafe { (*dec).curr_frame }, width, height) {
-            return goto_err(iter);
-        }
+        // SAFETY: `curr_frame` is a non-null, live, initialized `canvas_size`-byte (`<= isize::MAX`)
+        // `webp_safe_calloc` allocation, exclusively accessed via `dec` per `# Safety`.
+        zero_fill_canvas(unsafe { slice::from_raw_parts_mut((*dec).curr_frame, canvas_size) });
     } else {
-        if !copy_canvas(
-            unsafe { (*dec).prev_frame_disposed },
-            unsafe { (*dec).curr_frame },
-            width,
-            height,
-        ) {
-            return goto_err(iter);
-        }
+        // SAFETY: `prev_frame_disposed` and `curr_frame` are distinct, non-null, initialized
+        // `canvas_size`-byte (`<= isize::MAX`) `webp_safe_calloc` allocations, exclusively accessed via `dec`.
+        copy_canvas(
+            unsafe { slice::from_raw_parts((*dec).prev_frame_disposed, canvas_size) },
+            unsafe { slice::from_raw_parts_mut((*dec).curr_frame, canvas_size) },
+        );
     }
 
     // Decode.
@@ -690,9 +673,11 @@ pub unsafe fn webp_anim_decoder_get_next(
     unsafe { WebPDemuxReleaseIterator(&raw mut (*dec).prev_iter) };
     unsafe { (*dec).prev_iter = iter };
     unsafe { (*dec).prev_frame_was_keyframe = is_key_frame as c_int };
-    if unsafe { !copy_canvas((*dec).curr_frame, (*dec).prev_frame_disposed, width, height) } {
-        return goto_err(iter);
-    }
+    // SAFETY: `curr_frame` and `prev_frame_disposed` are distinct, non-null, initialized
+    // `canvas_size`-byte (`<= isize::MAX`) `webp_safe_calloc` allocations, exclusively accessed via `dec`.
+    copy_canvas(unsafe { slice::from_raw_parts((*dec).curr_frame, canvas_size) }, unsafe {
+        slice::from_raw_parts_mut((*dec).prev_frame_disposed, canvas_size)
+    });
     if unsafe { (*dec).prev_iter.dispose_method == WebPMuxAnimDispose::WebpMuxDisposeBackground } {
         zero_fill_frame_rect(
             unsafe { (*dec).prev_frame_disposed },
@@ -1154,8 +1139,7 @@ mod tests {
         let width = 10;
         let height = 10;
         let mut buf = vec![1u8; (width * height * 4) as usize];
-        let result = zero_fill_canvas(buf.as_mut_ptr(), width, height);
-        expect_true!(result);
+        zero_fill_canvas(&mut buf);
         expect_true!(buf.iter().all(|&x| x == 0));
     }
 
@@ -1202,8 +1186,7 @@ mod tests {
         let src = vec![2u8; (width * height * 4) as usize];
         let mut dst = vec![0u8; (width * height * 4) as usize];
 
-        let result = copy_canvas(src.as_ptr(), dst.as_mut_ptr(), width, height);
-        expect_true!(result);
+        copy_canvas(&src, &mut dst);
         expect_eq!(dst, src);
     }
 

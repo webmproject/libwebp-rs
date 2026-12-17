@@ -242,6 +242,17 @@ unsafe fn mux_image_parse(chunk: &WebPChunk, copy_data: c_int, wpi: *mut WebPMux
 // Create a mux object from WebP-RIFF data.
 
 /// Internal, version-checked, entry point.
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `bitstream` is either null or properly aligned for `WebPData`, dereferenceable for reads of
+///   `size_of::<WebPData>()` bytes within a single live allocation, initialized, and not
+///   concurrently mutated.
+/// - If `bitstream` is non-null and `(*bitstream).bytes` is non-null, `(*bitstream).bytes` is
+///   valid for reads of `(*bitstream).size` initialized bytes within a single live allocation and
+///   is not concurrently mutated (and if `copy_data == 0`, remains valid while the returned mux
+///   references it).
 #[unsafe(export_name = prefix!(WebPMuxCreateInternal))]
 #[must_use]
 pub unsafe extern "C" fn WebPMuxCreateInternal(
@@ -249,181 +260,257 @@ pub unsafe extern "C" fn WebPMuxCreateInternal(
     copy_data: c_int,
     version: c_int,
 ) -> *mut WebPMux {
-    unsafe {
-        let wpi = ptr::null_mut();
-        let mut chunk = MaybeUninit::<WebPChunk>::uninit();
-        // Stores the end of the chunk lists so that it is faster to append data to
-        // their ends.
-        let mut chunk_list_ends =
-            [ptr::null_mut() as *mut *mut WebPChunk; WebpChunkNil as usize + 1];
-        chunk_init(chunk.as_mut_ptr());
-        let mut chunk = chunk.assume_init();
+    let wpi = ptr::null_mut();
+    let mut chunk = MaybeUninit::<WebPChunk>::uninit();
+    // Stores the end of the chunk lists so that it is faster to append data to
+    // their ends.
+    let mut chunk_list_ends = [ptr::null_mut() as *mut *mut WebPChunk; WebpChunkNil as usize + 1];
+    // SAFETY: `chunk.as_mut_ptr()` is non-null, aligned, and exclusively writable for
+    // `size_of::<WebPChunk>()` bytes; `chunk_init` initializes all fields.
+    unsafe { chunk_init(chunk.as_mut_ptr()) };
+    // SAFETY: `chunk_init` initialized all fields of `chunk` above.
+    let mut chunk = unsafe { chunk.assume_init() };
 
-        if webp_abi_is_incompatible(version, WEBP_MUX_ABI_VERSION) {
-            return ptr::null_mut(); // version mismatch
-        }
-        if bitstream.is_null() {
-            return ptr::null_mut();
-        }
+    if webp_abi_is_incompatible(version, WEBP_MUX_ABI_VERSION) {
+        return ptr::null_mut(); // version mismatch
+    }
+    if bitstream.is_null() {
+        return ptr::null_mut();
+    }
 
-        let mut data = (*bitstream).bytes;
-        let mut size = (*bitstream).size;
+    // SAFETY: `bitstream` is non-null; by `# Safety`, it is aligned, dereferenceable for reads,
+    // initialized, and not concurrently mutated.
+    let (mut data, mut size) = unsafe { ((*bitstream).bytes, (*bitstream).size) };
 
-        if data.is_null() {
-            return ptr::null_mut();
-        }
-        if size < RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE {
-            return ptr::null_mut();
-        }
-        if get_le32(data) != mkfourcc(b'R', b'I', b'F', b'F')
-            || get_le32(data.add(CHUNK_HEADER_SIZE)) != mkfourcc(b'W', b'E', b'B', b'P')
+    if data.is_null() {
+        return ptr::null_mut();
+    }
+    if size < RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE {
+        return ptr::null_mut();
+    }
+    // SAFETY: `data` is non-null and `size >= RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE` (20 bytes),
+    // so reads at offsets 0..4 and `CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + 4` are in bounds.
+    let riff_ok = unsafe {
+        get_le32(data) == mkfourcc(b'R', b'I', b'F', b'F')
+            && get_le32(data.add(CHUNK_HEADER_SIZE)) == mkfourcc(b'W', b'E', b'B', b'P')
+    };
+    if !riff_ok {
+        return ptr::null_mut();
+    }
+
+    let mux = webp_mux_new();
+    if mux.is_null() {
+        return ptr::null_mut();
+    }
+
+    // SAFETY: `size >= RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE`, so reading 4 bytes at
+    // `RIFF_HEADER_SIZE` is within `data`'s live allocation.
+    let tag = unsafe { get_le32(data.add(RIFF_HEADER_SIZE)) };
+    if tag != kChunks[IdxVp8 as usize].tag
+        && tag != kChunks[IdxVp8l as usize].tag
+        && tag != kChunks[IdxVp8x as usize].tag
+    {
+        // SAFETY: `chunk` is initialized, `wpi` is null, and `mux` was allocated by `webp_mux_new`.
+        return unsafe { goto_error(chunk, wpi, mux) }; // First chunk should be VP8, VP8L or VP8X.
+    }
+
+    // SAFETY: `size >= RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE`, so reading 4 bytes at `TAG_SIZE`
+    // is within `data`'s live allocation.
+    let riff_size = unsafe { get_le32(data.add(TAG_SIZE)) } as size_t;
+    if riff_size > MAX_CHUNK_PAYLOAD {
+        // SAFETY: `chunk` is initialized, `wpi` is null, and `mux` was allocated by `webp_mux_new`.
+        return unsafe { goto_error(chunk, wpi, mux) };
+    }
+
+    // Note this padding is historical and differs from demux.c which does not
+    // pad the file size.
+    let riff_size = size_with_padding(riff_size);
+    // Make sure the whole RIFF header is available.
+    if riff_size < RIFF_HEADER_SIZE {
+        // SAFETY: `chunk` is initialized, `wpi` is null, and `mux` was allocated by `webp_mux_new`.
+        return unsafe { goto_error(chunk, wpi, mux) };
+    }
+    if riff_size > size {
+        // SAFETY: `chunk` is initialized, `wpi` is null, and `mux` was allocated by `webp_mux_new`.
+        return unsafe { goto_error(chunk, wpi, mux) };
+    }
+    // There's no point in reading past the end of the RIFF chunk. Note riff_size
+    // includes CHUNK_HEADER_SIZE after size_with_padding().
+    if size > riff_size {
+        size = riff_size;
+    }
+
+    // SAFETY: `size <= (*bitstream).size` and `RIFF_HEADER_SIZE <= size`, so both `data.add(size)`
+    // and `data.add(RIFF_HEADER_SIZE)` stay within (or one past the end of) `data`'s allocation.
+    let end = unsafe { data.add(size) };
+    // SAFETY: `RIFF_HEADER_SIZE <= size`, so advancing `data` stays within the same allocation.
+    data = unsafe { data.add(RIFF_HEADER_SIZE) };
+    size -= RIFF_HEADER_SIZE;
+
+    let wpi = webp_safe_malloc(1, size_of::<WebPMuxImage>()) as *mut WebPMuxImage;
+    if wpi.is_null() {
+        // SAFETY: `chunk` is initialized, `wpi` is null, and `mux` was allocated by `webp_mux_new`.
+        return unsafe { goto_error(chunk, wpi, mux) };
+    }
+    // SAFETY: `wpi` is non-null (checked above), freshly allocated via `webp_safe_malloc` for
+    // `size_of::<WebPMuxImage>()` bytes with suitable alignment, and exclusively owned here.
+    mux_image_init(unsafe { &mut *wpi.cast::<MaybeUninit<WebPMuxImage>>() });
+
+    // Loop over chunks.
+    while data != end {
+        // SAFETY: `chunk` is initialized, and `data` has `size` readable bytes remaining.
+        if unsafe { chunk_verify_and_assign(&mut chunk, data, size, riff_size, copy_data) }
+            != WebpMuxOk
         {
-            return ptr::null_mut();
+            // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+            return unsafe { goto_error(chunk, wpi, mux) };
         }
-
-        let mux = webp_mux_new();
-        if mux.is_null() {
-            return ptr::null_mut();
-        }
-
-        let tag = get_le32(data.add(RIFF_HEADER_SIZE));
-        if tag != kChunks[IdxVp8 as usize].tag
-            && tag != kChunks[IdxVp8l as usize].tag
-            && tag != kChunks[IdxVp8x as usize].tag
-        {
-            return goto_error(chunk, wpi, mux); // First chunk should be VP8, VP8L or VP8X.
-        }
-
-        let riff_size = get_le32(data.add(TAG_SIZE)) as size_t;
-        if riff_size > MAX_CHUNK_PAYLOAD {
-            return goto_error(chunk, wpi, mux);
-        }
-
-        // Note this padding is historical and differs from demux.c which does not
-        // pad the file size.
-        let riff_size = size_with_padding(riff_size);
-        // Make sure the whole RIFF header is available.
-        if riff_size < RIFF_HEADER_SIZE {
-            return goto_error(chunk, wpi, mux);
-        }
-        if riff_size > size {
-            return goto_error(chunk, wpi, mux);
-        }
-        // There's no point in reading past the end of the RIFF chunk. Note riff_size
-        // includes CHUNK_HEADER_SIZE after size_with_padding().
-        if size > riff_size {
-            size = riff_size;
-        }
-
-        let end = data.add(size);
-        data = data.add(RIFF_HEADER_SIZE);
-        size -= RIFF_HEADER_SIZE;
-
-        let wpi = webp_safe_malloc(1, size_of::<WebPMuxImage>()) as *mut WebPMuxImage;
-        if wpi.is_null() {
-            return goto_error(chunk, wpi, mux);
-        }
-        mux_image_init(wpi);
-
-        // Loop over chunks.
-        while data != end {
-            if chunk_verify_and_assign(&mut chunk, data, size, riff_size, copy_data) != WebpMuxOk {
-                return goto_error(chunk, wpi, mux);
+        // SAFETY: `chunk` is initialized and exclusively owned.
+        let data_size = unsafe { chunk_disk_size(&chunk) };
+        let id = chunk_get_id_from_tag(chunk.tag);
+        match id {
+            WebpChunkAlpha => {
+                // SAFETY: `wpi` is live, aligned, initialized, and exclusively owned here.
+                if !unsafe { (*wpi).alpha }.is_null() {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) }; // Consecutive ALPH chunks.
+                }
+                // SAFETY: `chunk` and `(*wpi).alpha` are initialized and exclusively owned here.
+                if unsafe { chunk_set_head(&mut chunk, &mut (*wpi).alpha) } != WebpMuxOk {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) };
+                }
+                // SAFETY: `wpi` is live, aligned, initialized, and exclusively owned here.
+                unsafe { (*wpi).is_partial = true }; // Waiting for a VP8 chunk.
             }
-            let data_size = chunk_disk_size(&chunk);
-            let id = chunk_get_id_from_tag(chunk.tag);
-            match id {
-                WebpChunkAlpha => {
-                    if !(*wpi).alpha.is_null() {
-                        return goto_error(chunk, wpi, mux); // Consecutive ALPH chunks.
-                    }
-                    if chunk_set_head(&mut chunk, &mut (*wpi).alpha) != WebpMuxOk {
-                        return goto_error(chunk, wpi, mux);
-                    }
-                    (*wpi).is_partial = true; // Waiting for a VP8 chunk.
+            WebpChunkImage => {
+                // SAFETY: `chunk` and `(*wpi).img` are initialized and exclusively owned here.
+                if unsafe { chunk_set_head(&mut chunk, &mut (*wpi).img) } != WebpMuxOk {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) };
                 }
-                WebpChunkImage => {
-                    if chunk_set_head(&mut chunk, &mut (*wpi).img) != WebpMuxOk {
-                        return goto_error(chunk, wpi, mux);
-                    }
-                    if !mux_image_finalize(wpi) {
-                        return goto_error(chunk, wpi, mux);
-                    }
-                    (*wpi).is_partial = false; // wpi is completely filled.
-                                               // Add this to (*mux).images list.
-                    if mux_image_push(wpi, &mut (*mux).images) != WebpMuxOk {
-                        return goto_error(chunk, wpi, mux);
-                    }
-                    mux_image_init(wpi); // Reset for reading next image.
+                // SAFETY: `wpi` is live, aligned, initialized, and exclusively owned here.
+                if !unsafe { mux_image_finalize(wpi) } {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) };
                 }
-                WebpChunkAnmf => {
-                    if (*wpi).is_partial {
-                        return goto_error(chunk, wpi, mux); // Previous wpi is still incomplete.
-                    }
-                    if !mux_image_parse(&chunk, copy_data, wpi) {
-                        return goto_error(chunk, wpi, mux);
-                    }
-                    chunk_release(&mut chunk);
-                    // Add this to (*mux).images list.
-                    if mux_image_push(wpi, &mut (*mux).images) != WebpMuxOk {
-                        return goto_error(chunk, wpi, mux);
-                    }
-                    mux_image_init(wpi); // Reset for reading next image.
+                // SAFETY: `wpi` is live, aligned, initialized, and exclusively owned here.
+                unsafe { (*wpi).is_partial = false }; // wpi is completely filled.
+                                                      // Add this to (*mux).images list.
+                                                      // SAFETY: `wpi` and `mux` are live, aligned, initialized, and exclusively owned.
+                if unsafe { mux_image_push(wpi, &mut (*mux).images) } != WebpMuxOk {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) };
                 }
-                _ => {
-                    // A non-image chunk.
-                    if (*wpi).is_partial {
-                        return goto_error(chunk, wpi, mux); // Encountered a non-image chunk before
-                                                            // getting all chunks of an image.
+                // SAFETY: `wpi` is the live, aligned, exclusively owned `WebPMuxImage`
+                // allocation from `webp_safe_malloc` above.
+                mux_image_init(unsafe { &mut *wpi.cast::<MaybeUninit<WebPMuxImage>>() }); // Reset for reading next image.
+            }
+            WebpChunkAnmf => {
+                // SAFETY: `wpi` is live, aligned, initialized, and exclusively owned here.
+                if unsafe { (*wpi).is_partial } {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) }; // Previous wpi is still incomplete.
+                }
+                // SAFETY: `chunk` and `wpi` are live, aligned, initialized, and exclusively owned.
+                if !unsafe { mux_image_parse(&chunk, copy_data, wpi) } {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) };
+                }
+                // SAFETY: `chunk` is initialized and exclusively owned here.
+                unsafe { chunk_release(&mut chunk) };
+                // Add this to (*mux).images list.
+                // SAFETY: `wpi` and `mux` are live, aligned, initialized, and exclusively owned.
+                if unsafe { mux_image_push(wpi, &mut (*mux).images) } != WebpMuxOk {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) };
+                }
+                // SAFETY: `wpi` is the live, aligned, exclusively owned `WebPMuxImage`
+                // allocation from `webp_safe_malloc` above.
+                mux_image_init(unsafe { &mut *wpi.cast::<MaybeUninit<WebPMuxImage>>() }); // Reset for reading next image.
+            }
+            _ => {
+                // A non-image chunk.
+                // SAFETY: `wpi` is live, aligned, initialized, and exclusively owned here.
+                if unsafe { (*wpi).is_partial } {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) }; // Encountered a non-image chunk before
+                                                                   // getting all chunks of an image.
+                }
+                if chunk_list_ends[id as usize].is_null() {
+                    // SAFETY: `mux` is non-null, aligned, initialized, and exclusively owned here.
+                    chunk_list_ends[id as usize] = unsafe { mux_get_chunk_list_from_id(mux, id) };
+                    // List to add this chunk.
+                }
+                // SAFETY: `chunk` is initialized and `chunk_list_ends[id as usize]` points to a
+                // valid chunk list head/tail pointer inside `mux`.
+                if unsafe { chunk_append(&mut chunk, &mut chunk_list_ends[id as usize]) }
+                    != WebpMuxOk
+                {
+                    // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                    return unsafe { goto_error(chunk, wpi, mux) };
+                }
+                if id == WebpChunkVp8x {
+                    // grab global specs
+                    if chunk.data.size < VP8X_CHUNK_SIZE {
+                        // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+                        return unsafe { goto_error(chunk, wpi, mux) };
                     }
-                    if chunk_list_ends[id as usize].is_null() {
-                        chunk_list_ends[id as usize] = mux_get_chunk_list_from_id(mux, id);
-                        // List to add this chunk.
-                    }
-                    if chunk_append(&mut chunk, &mut chunk_list_ends[id as usize]) != WebpMuxOk {
-                        return goto_error(chunk, wpi, mux);
-                    }
-                    if id == WebpChunkVp8x {
-                        // grab global specs
-                        if chunk.data.size < VP8X_CHUNK_SIZE {
-                            return goto_error(chunk, wpi, mux);
-                        }
+                    // SAFETY: `chunk.data.size >= VP8X_CHUNK_SIZE` (10), so `data` has at least
+                    // `CHUNK_HEADER_SIZE + VP8X_CHUNK_SIZE` (18) readable bytes, covering offsets
+                    // 12..15 and 15..18; `mux` is live, aligned, and exclusively owned.
+                    unsafe {
                         (*mux).canvas_width = get_le24(data.add(12)) + 1;
                         (*mux).canvas_height = get_le24(data.add(15)) + 1;
                     }
                 }
             }
-            data = data.add(data_size);
-            size -= data_size;
-            chunk_init(&mut chunk);
         }
+        // SAFETY: `chunk_verify_and_assign` verified `data_size <= size`, so advancing `data` by
+        // `data_size` stays within (or one past the end of) the live bitstream allocation.
+        data = unsafe { data.add(data_size) };
+        size -= data_size;
+        // SAFETY: `chunk` is exclusively owned and valid for writes of `size_of::<WebPChunk>()`.
+        unsafe { chunk_init(&mut chunk) };
+    }
 
-        // Incomplete image.
-        if (*wpi).is_partial {
-            return goto_error(chunk, wpi, mux);
-        }
+    // Incomplete image.
+    // SAFETY: `wpi` is live, aligned, initialized, and exclusively owned here.
+    if unsafe { (*wpi).is_partial } {
+        // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+        return unsafe { goto_error(chunk, wpi, mux) };
+    }
 
-        // Validate mux if complete.
-        if mux_validate(mux) != WebpMuxOk {
-            return goto_error(chunk, wpi, mux);
-        }
+    // Validate mux if complete.
+    // SAFETY: `mux` is live, aligned, initialized, and exclusively owned here.
+    if unsafe { mux_validate(mux) } != WebpMuxOk {
+        // SAFETY: `chunk`, `wpi`, and `mux` are valid and exclusively owned here.
+        return unsafe { goto_error(chunk, wpi, mux) };
+    }
 
-        mux_image_delete(wpi);
-        return mux; // All OK;
+    // SAFETY: `wpi` was allocated via `webp_safe_malloc` and is exclusively owned here.
+    unsafe { mux_image_delete(wpi) };
+    return mux; // All OK;
 
-        /// Something bad happened.
-        unsafe fn goto_error(
-            mut chunk: WebPChunk,
-            wpi: *mut WebPMuxImage,
-            mux: *mut WebPMux,
-        ) -> *mut WebPMux {
-            unsafe {
-                chunk_release(&mut chunk);
-                mux_image_delete(wpi);
-                WebPMuxDelete(mux);
-                ptr::null_mut()
-            }
-        }
+    /// Something bad happened.
+    ///
+    /// # Safety
+    ///
+    /// `chunk` must be initialized, `wpi` must be null or a `webp_safe_malloc`-allocated
+    /// `WebPMuxImage` exclusively owned by the caller, and `mux` must be null or a
+    /// `webp_mux_new`-allocated `WebPMux` exclusively owned by the caller.
+    unsafe fn goto_error(
+        mut chunk: WebPChunk,
+        wpi: *mut WebPMuxImage,
+        mux: *mut WebPMux,
+    ) -> *mut WebPMux {
+        // SAFETY: `chunk` is an owned local `WebPChunk`.
+        unsafe { chunk_release(&mut chunk) };
+        // SAFETY: By `# Safety`, `wpi` is null or exclusively owned from `webp_safe_malloc`.
+        unsafe { mux_image_delete(wpi) };
+        // SAFETY: By `# Safety`, `mux` is null or exclusively owned from `webp_mux_new`.
+        unsafe { WebPMuxDelete(mux) };
+        ptr::null_mut()
     }
 }
 
@@ -671,21 +758,24 @@ pub unsafe extern "C" fn WebPMuxGetChunk(
     }
 }
 
-unsafe fn mux_get_image_internal(
-    wpi: *const WebPMuxImage,
-    info: *mut WebPMuxFrameInfo,
-) -> WebPMuxError {
-    unsafe {
-        // Set some defaults for unrelated fields.
-        (*info).x_offset = 0;
-        (*info).y_offset = 0;
-        (*info).duration = 1;
-        (*info).dispose_method = mux_types::WebPMuxAnimDispose::WebpMuxDisposeNone;
-        (*info).blend_method = mux_types::WebPMuxAnimBlend::WebpMuxBlend;
-        // Extract data for related fields.
-        (*info).id = chunk_get_id_from_tag((*(*wpi).img).tag);
-        synthesize_bitstream(wpi, &mut (*info).bitstream)
-    }
+/// # Safety
+/// The caller must ensure that for the duration of the call:
+/// - `wpi.img` is non-null, aligned, dereferenceable for reads of an initialized `WebPChunk` with
+///   `next.is_null()`, and not mutated through any alias; when `data.size > 0`, its `data.bytes`
+///   is non-null and valid for reads of `data.size` bytes.
+/// - `wpi.alpha` is either null or satisfies the same requirements as `wpi.img`.
+unsafe fn mux_get_image_internal(wpi: &WebPMuxImage, info: &mut WebPMuxFrameInfo) -> WebPMuxError {
+    // Set some defaults for unrelated fields.
+    info.x_offset = 0;
+    info.y_offset = 0;
+    info.duration = 1;
+    info.dispose_method = mux_types::WebPMuxAnimDispose::WebpMuxDisposeNone;
+    info.blend_method = mux_types::WebPMuxAnimBlend::WebpMuxBlend;
+    // Extract data for related fields.
+    // SAFETY: Caller guarantees `wpi.img` points to a valid initialized `WebPChunk`.
+    info.id = chunk_get_id_from_tag(unsafe { (*wpi.img).tag });
+    // SAFETY: Caller guarantees `wpi` has valid `img` and optional `alpha` chunks.
+    unsafe { synthesize_bitstream(wpi, &mut info.bitstream) }
 }
 
 unsafe fn mux_get_frame_internal(
@@ -762,7 +852,13 @@ pub unsafe extern "C" fn WebPMuxGetFrame(
 
         // Get frame info.
         if (*wpi).header.is_null() {
-            return mux_get_image_internal(wpi, frame);
+            // SAFETY: By `WebPMuxGetFrame`'s caller contract, `frame` is aligned and exclusively
+            // accessible (not aliasing `wpi`), and `ptr::write_bytes` zero-initialized it (0 is a
+            // valid discriminant for `WebPChunkId`, `WebPMuxAnimDispose`, and `WebPMuxAnimBlend`).
+            // `wpi` is aligned, initialized, and not mutated during the call, and `mux`'s image
+            // list invariant ensures `wpi.img` and optional `wpi.alpha` are valid single-element
+            // `WebPChunk`s with readable `data.bytes` of length `data.size`.
+            return mux_get_image_internal(&*wpi, &mut *frame);
         } else {
             return mux_get_frame_internal(wpi, frame);
         }

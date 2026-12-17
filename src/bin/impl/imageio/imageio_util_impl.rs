@@ -19,6 +19,8 @@ use webp_rs::webp::types::{WebPFree, WebPMalloc};
 // -----------------------------------------------------------------------------
 // File I/O
 
+/// Reopen file in binary (O_BINARY) mode.
+/// Returns 'file' on success, NULL otherwise.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ImgIoUtilSetBinaryMode(file: *mut FILE) -> *mut FILE {
     #[cfg(target_os = "windows")]
@@ -31,6 +33,7 @@ pub unsafe extern "C" fn ImgIoUtilSetBinaryMode(file: *mut FILE) -> *mut FILE {
     file
 }
 
+/// Same as ImgIoUtilReadFile(), but reads until EOF from stdin instead.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ImgIoUtilReadFromStdin(
     data: *mut *const u8,
@@ -96,6 +99,14 @@ pub unsafe extern "C" fn ImgIoUtilReadFromStdin(
     1
 }
 
+/// Allocates storage for entire file 'file_name' and returns contents and
+/// size in 'data' and 'data_size'. Returns 1 on success, 0 otherwise.
+/// '*data' should be deleted using WebPFree().
+/// Note: for convenience, the data will be null-terminated with an extra
+/// byte (not accounted for in *data_size), in case the file is text and
+/// intended to be used as a C-string.
+/// If 'file_name' is NULL or equal to "-", input is read from stdin by
+/// calling the function ImgIoUtilReadFromStdin().
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ImgIoUtilReadFile(
     file_name: *const c_char,
@@ -176,6 +187,8 @@ pub unsafe extern "C" fn ImgIoUtilReadFile(
 
 // -----------------------------------------------------------------------------
 
+/// Write a data segment into a file named 'file_name'. Returns true if ok.
+/// If 'file_name' is NULL or equal to "-", output is written to stdout.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ImgIoUtilWriteFile(
     file_name: *const c_char,
@@ -214,6 +227,7 @@ pub unsafe extern "C" fn ImgIoUtilWriteFile(
 
 // -----------------------------------------------------------------------------
 
+/// Copy width x height pixels from 'src' to 'dst' honoring the strides.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ImgIoUtilCopyPlane(
     mut src: *const u8,
@@ -242,6 +256,8 @@ pub unsafe extern "C" fn ImgIoUtilCopyPlane(
 
 // -----------------------------------------------------------------------------
 
+/// Returns 0 in case of overflow, memory over-allocation or excessive
+/// dimension.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ImgIoUtilCheckSizeArgumentsOverflow(stride: u64, height: size_t) -> c_int {
     let total_size: u64 = stride.wrapping_mul(height as u64);

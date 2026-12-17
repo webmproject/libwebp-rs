@@ -99,7 +99,7 @@ enum ParseStatus {
 struct ChunkParser {
     id: [u8; 4],
     parse: unsafe fn(*mut WebPDemuxer, &mut MemBuffer<'_>) -> ParseStatus,
-    valid: unsafe fn(*const WebPDemuxer) -> bool,
+    valid: unsafe fn(&WebPDemuxer) -> bool,
 }
 
 const MASTER_CHUNKS: [ChunkParser; 3] = [
@@ -834,26 +834,27 @@ unsafe fn parse_vp8x(dmux: *mut WebPDemuxer, mem: &mut MemBuffer<'_>) -> ParseSt
 // -----------------------------------------------------------------------------
 // Format validation
 
+/// # Safety
+/// `dmux.frames` must be null or point to a valid, aligned, initialized `Frame`
+/// allocation with no concurrent mutable aliasing during this call.
 #[must_use]
-unsafe fn is_valid_simple_format(dmux: *const WebPDemuxer) -> bool {
-    unsafe {
-        let frame = (*dmux).frames;
-        if (*dmux).state == WebPDemuxState::WebpDemuxParsingHeader {
-            return true;
-        }
-
-        if (*dmux).canvas_width <= 0 || (*dmux).canvas_height <= 0 {
-            return false;
-        }
-        if (*dmux).state == WebPDemuxState::WebpDemuxDone && frame.is_null() {
-            return false;
-        }
-
-        if (*frame).width <= 0 || (*frame).height <= 0 {
-            return false;
-        }
-        true
+unsafe fn is_valid_simple_format(dmux: &WebPDemuxer) -> bool {
+    if dmux.state == WebPDemuxState::WebpDemuxParsingHeader {
+        return true;
     }
+
+    if dmux.canvas_width <= 0 || dmux.canvas_height <= 0 {
+        return false;
+    }
+    // SAFETY: Caller guarantees `dmux.frames` is null or a valid, aligned, initialized `Frame`.
+    let Some(frame) = (unsafe { dmux.frames.as_ref() }) else {
+        return false;
+    };
+
+    if frame.width <= 0 || frame.height <= 0 {
+        return false;
+    }
+    true
 }
 
 /// If 'exact' is true, check that the image resolution matches the canvas.
@@ -888,26 +889,29 @@ unsafe fn check_frame_bounds(
     }
 }
 
+/// # Safety
+/// `dmux.frames` must be null or the head of a valid, null-terminated list of aligned,
+/// initialized `Frame` allocations with no concurrent mutable aliasing during this call.
 #[must_use]
-unsafe fn is_valid_extended_format(dmux: *const WebPDemuxer) -> bool {
+unsafe fn is_valid_extended_format(dmux: &WebPDemuxer) -> bool {
     unsafe {
-        let is_animation = ((*dmux).feature_flags & WebPFeatureFlags::AnimationFlag as u32) != 0;
-        let mut f = (*dmux).frames;
+        let is_animation = (dmux.feature_flags & WebPFeatureFlags::AnimationFlag as u32) != 0;
+        let mut f = dmux.frames;
 
-        if (*dmux).state == WebPDemuxState::WebpDemuxParsingHeader {
+        if dmux.state == WebPDemuxState::WebpDemuxParsingHeader {
             return true;
         }
 
-        if (*dmux).canvas_width <= 0 || (*dmux).canvas_height <= 0 {
+        if dmux.canvas_width <= 0 || dmux.canvas_height <= 0 {
             return false;
         }
-        if (*dmux).loop_count < 0 {
+        if dmux.loop_count < 0 {
             return false;
         }
-        if (*dmux).state == WebPDemuxState::WebpDemuxDone && (*dmux).frames.is_null() {
+        if dmux.state == WebPDemuxState::WebpDemuxDone && dmux.frames.is_null() {
             return false;
         }
-        if ((*dmux).feature_flags & !(WebPFeatureFlags::AllValidFlags as u32)) != 0 {
+        if (dmux.feature_flags & !(WebPFeatureFlags::AllValidFlags as u32)) != 0 {
             return false; // invalid bitstream
         }
 
@@ -936,7 +940,7 @@ unsafe fn is_valid_extended_format(dmux: *const WebPDemuxer) -> bool {
                     }
                 } else {
                     // There shouldn't be a partial frame in a complete file.
-                    if (*dmux).state == WebPDemuxState::WebpDemuxDone {
+                    if dmux.state == WebPDemuxState::WebpDemuxDone {
                         return false;
                     }
                     // Ensure alpha precedes image bitstream.
@@ -951,12 +955,7 @@ unsafe fn is_valid_extended_format(dmux: *const WebPDemuxer) -> bool {
 
                 if (*f).width > 0
                     && (*f).height > 0
-                    && !check_frame_bounds(
-                        f,
-                        !is_animation,
-                        (*dmux).canvas_width,
-                        (*dmux).canvas_height,
-                    )
+                    && !check_frame_bounds(f, !is_animation, dmux.canvas_width, dmux.canvas_height)
                 {
                     return false;
                 }
@@ -1054,7 +1053,8 @@ unsafe fn create_raw_image_demuxer(
             if (*frame).has_alpha != 0 { WebPFeatureFlags::AlphaFlag as u32 } else { 0 };
         (*dmux).num_frames = 1;
 
-        debug_assert!(is_valid_simple_format(dmux));
+        // SAFETY: `dmux` was allocated and initialized above.
+        debug_assert!(is_valid_simple_format(&*dmux));
         *demuxer = dmux;
         ParseStatus::ParseOk
     }
@@ -1159,7 +1159,10 @@ pub unsafe extern "C" fn WebPDemuxInternal(
                 if status == ParseStatus::ParseNeedMoreData && !partial {
                     status = ParseStatus::ParseError;
                 }
-                if status != ParseStatus::ParseError && !(parser.valid)(dmux) {
+                // SAFETY: `dmux` is non-null, aligned, initialized, and not mutably aliased during
+                // the call; `dmux.frames` is null or a valid, null-terminated list of initialized
+                // `Frame` allocations populated by `parser.parse`.
+                if status != ParseStatus::ParseError && !(parser.valid)(&*dmux) {
                     status = ParseStatus::ParseError;
                 }
                 if status == ParseStatus::ParseError {

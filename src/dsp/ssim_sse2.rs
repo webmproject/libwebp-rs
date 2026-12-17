@@ -21,23 +21,23 @@ use std::arch::x86_64::{
 };
 
 /// Helper function
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(all(target_feature = "sse2", not(feature = "webp_disable_stats")))]
-unsafe fn subtract_and_square_sse2(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        // take abs(a-b) in 8b
-        let a_b = _mm_subs_epu8(a, b);
-        let b_a = _mm_subs_epu8(b, a);
-        let abs_a_b = _mm_or_si128(a_b, b_a);
-        // zero-extend to 16b
-        let zero = _mm_setzero_si128();
-        let c0 = _mm_unpacklo_epi8(abs_a_b, zero);
-        let c1 = _mm_unpackhi_epi8(abs_a_b, zero);
-        // multiply with self
-        let sum1 = _mm_madd_epi16(c0, c0);
-        let sum2 = _mm_madd_epi16(c1, c1);
-        _mm_add_epi32(sum1, sum2)
-    }
+#[target_feature(enable = "sse2")]
+fn subtract_and_square_sse2(a: __m128i, b: __m128i) -> __m128i {
+    // take abs(a-b) in 8b
+    let a_b = _mm_subs_epu8(a, b);
+    let b_a = _mm_subs_epu8(b, a);
+    let abs_a_b = _mm_or_si128(a_b, b_a);
+    // zero-extend to 16b
+    let zero = _mm_setzero_si128();
+    let c0 = _mm_unpacklo_epi8(abs_a_b, zero);
+    let c1 = _mm_unpackhi_epi8(abs_a_b, zero);
+    // multiply with self
+    let sum1 = _mm_madd_epi16(c0, c0);
+    let sum2 = _mm_madd_epi16(c1, c1);
+    _mm_add_epi32(sum1, sum2)
 }
 
 //------------------------------------------------------------------------------
@@ -93,14 +93,15 @@ unsafe fn horizontal_add_16b_sse2(m: *const __m128i) -> u32 {
     }
 }
 
+#[must_use]
+#[inline]
 #[cfg(all(target_feature = "sse2", not(feature = "webp_reduce_size")))]
-unsafe fn horizontal_add_32b_sse2(m: *const __m128i) -> u32 {
-    unsafe {
-        let a = _mm_srli_si128(*m, 8);
-        let b = _mm_add_epi32(*m, a);
-        let c = _mm_add_epi32(b, _mm_srli_si128(b, 4));
-        _mm_cvtsi128_si32(c) as u32
-    }
+#[target_feature(enable = "sse2")]
+fn horizontal_add_32b_sse2(m: __m128i) -> u32 {
+    let a = _mm_srli_si128(m, 8);
+    let b = _mm_add_epi32(m, a);
+    let c = _mm_add_epi32(b, _mm_srli_si128(b, 4));
+    _mm_cvtsi128_si32(c) as u32
 }
 
 #[cfg(all(target_feature = "sse2", not(feature = "webp_reduce_size")))]
@@ -195,9 +196,9 @@ unsafe fn ssim_get_sse2(
             w: 0,
             xm: horizontal_add_16b_sse2(&xm),
             ym: horizontal_add_16b_sse2(&ym),
-            xxm: horizontal_add_32b_sse2(&xxm),
-            xym: horizontal_add_32b_sse2(&xym),
-            yym: horizontal_add_32b_sse2(&yym),
+            xxm: horizontal_add_32b_sse2(xxm),
+            xym: horizontal_add_32b_sse2(xym),
+            yym: horizontal_add_32b_sse2(yym),
         };
         VP8SSIMFromStats(&stats)
     }

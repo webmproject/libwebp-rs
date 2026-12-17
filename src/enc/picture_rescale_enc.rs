@@ -496,33 +496,37 @@ unsafe fn rescale_plane(
     }
 }
 
+/// # Safety
+/// `pic.argb` must be 4-byte aligned and valid for reads/writes of `pic.width x pic.height`
+/// pixels with non-overflowing byte stride `pic.argb_stride * 4`, and
+/// `WebPInitAlphaProcessing()` must have been called.
 #[cfg(not(feature = "webp_reduce_size"))]
-unsafe fn alpha_multiply_argb(pic: *mut WebPPicture, inverse: c_int) {
+unsafe fn alpha_multiply_argb(pic: &mut WebPPicture, inverse: c_int) {
+    debug_assert!(!pic.argb.is_null());
+    // SAFETY: Caller guarantees `pic.argb` alignment/bounds, non-overflowing stride,
+    // and prior `WebPInitAlphaProcessing()`.
     unsafe {
-        debug_assert!(!(*pic).argb.is_null());
         WebPMultARGBRows(
-            (*pic).argb as *mut u8,
-            (*pic).argb_stride * std::mem::size_of::<u32>() as c_int,
-            (*pic).width,
-            (*pic).height,
+            pic.argb as *mut u8,
+            pic.argb_stride * std::mem::size_of::<u32>() as c_int,
+            pic.width,
+            pic.height,
             inverse,
         );
     }
 }
 
+/// # Safety
+/// When `pic.a` is non-null, `pic.y` and `pic.a` must be non-overlapping (`WEBP_RESTRICT`)
+/// and valid for `pic.width x pic.height` bytes with strides `pic.y_stride` and
+/// `pic.a_stride`, and `WebPInitAlphaProcessing()` must have been called.
 #[cfg(not(feature = "webp_reduce_size"))]
-unsafe fn alpha_multiply_y(pic: *mut WebPPicture, inverse: c_int) {
-    unsafe {
-        if !(*pic).a.is_null() {
-            WebPMultRows(
-                (*pic).y,
-                (*pic).y_stride,
-                (*pic).a,
-                (*pic).a_stride,
-                (*pic).width,
-                (*pic).height,
-                inverse,
-            );
+unsafe fn alpha_multiply_y(pic: &mut WebPPicture, inverse: c_int) {
+    if !pic.a.is_null() {
+        // SAFETY: Caller guarantees `pic.y` and `pic.a` are non-overlapping and valid,
+        // and `WebPInitAlphaProcessing()` has been called.
+        unsafe {
+            WebPMultRows(pic.y, pic.y_stride, pic.a, pic.a_stride, pic.width, pic.height, inverse);
         }
     }
 }
@@ -599,7 +603,9 @@ pub unsafe extern "C" fn WebPPictureRescale(
                 // We take transparency into account on the luma plane only. That's not
                 // totally exact blending, but still is a good approximation.
                 if !tmp.a.is_null() {
-                    alpha_multiply_y(picture, 0);
+                    // SAFETY: `picture` was validated non-null with valid non-overlapping `y`/`a`
+                    // planes, and `WebPInitAlphaProcessing()` was called above.
+                    alpha_multiply_y(&mut *picture, 0);
                 }
                 if !rescale_plane(
                     (*picture).y,
@@ -655,7 +661,9 @@ pub unsafe extern "C" fn WebPPictureRescale(
                 // weighting first (black-matting), scale the RGB values, and remove
                 // the premultiplication afterward (while preserving the alpha channel).
                 WebPInitAlphaProcessing();
-                alpha_multiply_argb(picture, 0);
+                // SAFETY: `picture` was validated non-null with 4-byte aligned `argb` and valid
+                // non-overflowing stride, and `WebPInitAlphaProcessing()` was just called.
+                alpha_multiply_argb(&mut *picture, 0);
                 if !rescale_plane(
                     (*picture).argb as *const u8,
                     prev_width,

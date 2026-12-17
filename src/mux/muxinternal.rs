@@ -20,6 +20,7 @@ use crate::webp::{
     mux_types::WebPFeatureFlags,
 };
 use libc::{c_void, size_t};
+use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 
 const UNDEFINED_CHUNK_SIZE: u32 = u32::MAX;
@@ -163,8 +164,23 @@ pub unsafe fn chunk_get_index_from_fourcc(fourcc: *const u8) -> ChunkIndex {
 // Chunk search methods.
 
 /// Returns next chunk in the chunk list with the given tag.
-fn chunk_search_next_in_list(mut chunk: *mut WebPChunk, tag: u32) -> *mut WebPChunk {
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `chunk` is null or the head of a null-terminated singly linked list (`next`) where every
+///   reachable `WebPChunk` pointer is properly aligned for `WebPChunk`, dereferenceable for reads
+///   of `size_of::<WebPChunk>()` bytes within a single live allocation, and points to an
+///   initialized `WebPChunk` (at least `tag` and `next` initialized).
+/// - No reachable `WebPChunk` node is aliased by an active `&mut WebPChunk`, and no reachable node
+///   is mutated through any alias or concurrently from another thread during traversal.
+unsafe fn chunk_search_next_in_list(mut chunk: *mut WebPChunk, tag: u32) -> *mut WebPChunk {
+    // SAFETY: `chunk` is checked non-null by the loop condition; by `# Safety`, `chunk` and every
+    // reachable `(*chunk).next` are aligned for `WebPChunk`, dereferenceable for reads of
+    // `size_of::<WebPChunk>()` bytes within a single live allocation, initialized (`tag` and
+    // `next`), not aliased by an active `&mut WebPChunk`, and not mutated during traversal.
     while !chunk.is_null() && unsafe { (*chunk).tag } != tag {
+        // SAFETY: Same preconditions as the loop condition above.
         chunk = unsafe { (*chunk).next };
     }
     chunk
@@ -172,27 +188,40 @@ fn chunk_search_next_in_list(mut chunk: *mut WebPChunk, tag: u32) -> *mut WebPCh
 
 /// Search for nth chunk with given 'tag' in the chunk list.
 /// nth = 0 means "last of the list".
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `first` is null or the head of a null-terminated singly linked list (`next`) where every
+///   reachable `WebPChunk` pointer is properly aligned for `WebPChunk`, dereferenceable for reads
+///   of `size_of::<WebPChunk>()` bytes within a single live allocation, and points to an
+///   initialized `WebPChunk` (at least `tag` and `next` initialized).
+/// - No reachable `WebPChunk` node is aliased by an active `&mut WebPChunk`, and no reachable node
+///   is mutated through any alias or concurrently from another thread during traversal.
 pub unsafe fn chunk_search_list(mut first: *mut WebPChunk, nth: u32, tag: u32) -> *mut WebPChunk {
-    unsafe {
-        debug_assert!(nth > 0);
-        let mut iter: u32 = nth.wrapping_sub(1);
-        first = chunk_search_next_in_list(first, tag);
-        if first.is_null() {
-            return first;
+    debug_assert!(nth > 0);
+    let mut iter: u32 = nth.wrapping_sub(1);
+    // SAFETY: By `# Safety`, `first` satisfies `chunk_search_next_in_list`'s preconditions.
+    first = unsafe { chunk_search_next_in_list(first, tag) };
+    if first.is_null() {
+        return first;
+    }
+    while iter != 0 {
+        // SAFETY: `first` is non-null and reachable from the input list; by `# Safety`, it is
+        // aligned, dereferenceable for reads, initialized, and not aliased by `&mut` or mutated.
+        let next = unsafe { (*first).next };
+        // SAFETY: `next` is a tail of the same valid null-terminated list and satisfies `# Safety`.
+        let next_chunk: *mut WebPChunk = unsafe { chunk_search_next_in_list(next, tag) };
+        if next_chunk.is_null() {
+            break;
         }
-        while iter != 0 {
-            let next_chunk: *mut WebPChunk = chunk_search_next_in_list((*first).next, tag);
-            if next_chunk.is_null() {
-                break;
-            }
-            first = next_chunk;
-            iter = iter.wrapping_sub(1);
-        }
-        if (nth > 0) && (iter > 0) {
-            ptr::null_mut()
-        } else {
-            first
-        }
+        first = next_chunk;
+        iter = iter.wrapping_sub(1);
+    }
+    if (nth > 0) && (iter > 0) {
+        ptr::null_mut()
+    } else {
+        first
     }
 }
 
@@ -358,29 +387,46 @@ pub unsafe fn chunk_list_disk_size(mut chunk_list: *const WebPChunk) -> size_t {
 // Life of a MuxImage object.
 
 /// Initialize.
-pub unsafe fn mux_image_init(wpi: *mut WebPMuxImage) {
-    unsafe {
-        debug_assert!(!wpi.is_null());
-        *wpi = WebPMuxImage::default();
-    }
+pub fn mux_image_init(wpi: &mut MaybeUninit<WebPMuxImage>) -> &mut WebPMuxImage {
+    wpi.write(WebPMuxImage::default())
 }
 
 /// Releases image 'wpi' and returns wpi->next.
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `wpi` is either null or properly aligned for `WebPMuxImage`, dereferenceable for reads and
+///   writes of `size_of::<WebPMuxImage>()` bytes within a single live allocation, points to an
+///   initialized `WebPMuxImage`, and is exclusively accessible (no aliasing or concurrent access).
+/// - If `wpi` is non-null, each of its chunk list heads (`header`, `alpha`, `img`, `unknown`) is
+///   null or a valid null-terminated singly linked list of `WebPChunk` nodes allocated via
+///   `webp_safe_malloc` (with owned chunk data allocated via `WebPMalloc` / `webp_safe_malloc`),
+///   exclusively owned by `wpi` so `chunk_list_delete` can release and free them.
 pub unsafe fn mux_image_release(wpi: *mut WebPMuxImage) -> *mut WebPMuxImage {
-    unsafe {
-        if wpi.is_null() {
-            return ptr::null_mut();
-        }
-        // There should be at most one chunk of 'header', 'alpha', 'img' but we call
-        // chunk_list_delete to be safe
-        chunk_list_delete(&mut (*wpi).header);
-        chunk_list_delete(&mut (*wpi).alpha);
-        chunk_list_delete(&mut (*wpi).img);
-        chunk_list_delete(&mut (*wpi).unknown);
-        let next = (*wpi).next;
-        mux_image_init(wpi);
-        next
+    if wpi.is_null() {
+        return ptr::null_mut();
     }
+    // There should be at most one chunk of 'header', 'alpha', 'img' but we call
+    // chunk_list_delete to be safe.
+    // SAFETY: `wpi` is non-null; by `# Safety`, `wpi` is aligned, initialized, exclusively
+    // accessible, and `(*wpi).header` is a valid exclusively owned chunk list.
+    unsafe { chunk_list_delete(&mut (*wpi).header) };
+    // SAFETY: Same preconditions as above for `(*wpi).alpha`.
+    unsafe { chunk_list_delete(&mut (*wpi).alpha) };
+    // SAFETY: Same preconditions as above for `(*wpi).img`.
+    unsafe { chunk_list_delete(&mut (*wpi).img) };
+    // SAFETY: Same preconditions as above for `(*wpi).unknown`.
+    unsafe { chunk_list_delete(&mut (*wpi).unknown) };
+    // SAFETY: `wpi` is non-null; by `# Safety`, it is aligned, dereferenceable for reads,
+    // initialized, and exclusively accessible.
+    let next = unsafe { (*wpi).next };
+    // SAFETY: `wpi` is non-null; by `# Safety`, it is aligned for `WebPMuxImage`, dereferenceable
+    // for writes of `size_of::<WebPMuxImage>()` bytes within a single live allocation, and
+    // exclusively accessible for this call.
+    let wpi_uninit = unsafe { &mut *wpi.cast::<MaybeUninit<WebPMuxImage>>() };
+    mux_image_init(wpi_uninit);
+    next
 }
 
 //------------------------------------------------------------------------------
@@ -679,20 +725,17 @@ fn is_not_compatible(feature: i32, num_items: i32) -> bool {
 /// On success returns WebpMuxOk and stores the chunk count in *num.
 ///
 /// # Safety
-/// - `mux` must be either null or point to a valid, properly aligned `WebPMux` whose internal
-///   image and chunk linked lists are valid for the duration of the call and do not alias `num`.
+/// - `mux`'s internal image and chunk linked lists must be valid for the duration of the call.
 unsafe fn validate_chunk(
-    mux: *mut WebPMux,
+    mux: &mut WebPMux,
     idx: ChunkIndex,
     feature: WebPFeatureFlags,
     vp8x_flags: u32,
     max: i32,
     num: &mut i32,
 ) -> WebPMuxError {
-    // SAFETY: By `# Safety`, `mux` is null or a valid, aligned `WebPMux` pointer with valid
-    // internal lists that does not alias `num`. `num: &mut i32` coerces to a non-null, aligned,
-    // exclusively writable `*mut i32` valid for the call, and `WebPMuxNumChunks` does not retain
-    // the pointer after returning.
+    // SAFETY: `mux` and `num` are valid non-aliasing references, and `mux`'s internal lists are
+    // valid by `# Safety`.
     let err: WebPMuxError = unsafe { WebPMuxNumChunks(mux, kChunks[idx as usize].id as i32, num) };
     if err != WebpMuxOk {
         return err;
@@ -727,21 +770,21 @@ pub unsafe fn mux_validate(mux: *mut WebPMux) -> WebPMuxError {
 
         // At most one color profile chunk.
         let mut num_iccp: i32 = 0;
-        err = validate_chunk(mux, IdxIccp, IccpFlag, flags, 1, &mut num_iccp);
+        err = validate_chunk(&mut *mux, IdxIccp, IccpFlag, flags, 1, &mut num_iccp);
         if err != WebpMuxOk {
             return err;
         }
 
         // At most one EXIF metadata.
         let mut num_exif: i32 = 0;
-        err = validate_chunk(mux, IdxExif, ExifFlag, flags, 1, &mut num_exif);
+        err = validate_chunk(&mut *mux, IdxExif, ExifFlag, flags, 1, &mut num_exif);
         if err != WebpMuxOk {
             return err;
         }
 
         // At most one XMP metadata.
         let mut num_xmp: i32 = 0;
-        err = validate_chunk(mux, IdxXmp, XmpFlag, flags, 1, &mut num_xmp);
+        err = validate_chunk(&mut *mux, IdxXmp, XmpFlag, flags, 1, &mut num_xmp);
         if err != WebpMuxOk {
             return err;
         }
@@ -749,12 +792,12 @@ pub unsafe fn mux_validate(mux: *mut WebPMux) -> WebPMuxError {
         // Verify either VP8X chunk is present OR there is only one elem in
         // mux->images.
         let mut num_vp8x: i32 = 0;
-        err = validate_chunk(mux, IdxVp8x, NoFlag, flags, 1, &mut num_vp8x);
+        err = validate_chunk(&mut *mux, IdxVp8x, NoFlag, flags, 1, &mut num_vp8x);
         if err != WebpMuxOk {
             return err;
         }
         let mut num_images: i32 = 0;
-        err = validate_chunk(mux, IdxVp8, NoFlag, flags, -1, &mut num_images);
+        err = validate_chunk(&mut *mux, IdxVp8, NoFlag, flags, -1, &mut num_images);
         if err != WebpMuxOk {
             return err;
         }
@@ -765,12 +808,12 @@ pub unsafe fn mux_validate(mux: *mut WebPMux) -> WebPMuxError {
         // Animation: ANIMATION_FLAG, ANIM chunk and ANMF chunk(s) are consistent.
         // At most one ANIM chunk.
         let mut num_anim: i32 = 0;
-        err = validate_chunk(mux, IdxAnim, NoFlag, flags, 1, &mut num_anim);
+        err = validate_chunk(&mut *mux, IdxAnim, NoFlag, flags, 1, &mut num_anim);
         if err != WebpMuxOk {
             return err;
         }
         let mut num_frames: i32 = 0;
-        err = validate_chunk(mux, IdxAnmf, NoFlag, flags, -1, &mut num_frames);
+        err = validate_chunk(&mut *mux, IdxAnmf, NoFlag, flags, -1, &mut num_frames);
         if err != WebpMuxOk {
             return err;
         }
@@ -908,7 +951,8 @@ mod tests {
     fn test_mux_image_init() -> Result<()> {
         let mut wpi = WebPMuxImage::default();
         wpi.width = 10;
-        unsafe { mux_image_init(&mut wpi) };
+        let mut wpi = MaybeUninit::new(wpi);
+        let wpi = mux_image_init(&mut wpi);
         verify_eq!(wpi.width, 0)?;
         verify_eq!(wpi.header, ptr::null_mut())?;
         Ok(())

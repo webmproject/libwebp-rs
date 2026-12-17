@@ -6,9 +6,8 @@
 // -----------------------------------------------------------------------------
 //
 //! Utility functions used by the image decoders.
-use libc::{c_char, c_int, size_t, FILE};
 
-//------------------------------------------------------------------------------
-// File I/O
-
-pub use super::imageio_util_impl::*;
+pub use crate::example_format_decode::imageio_util_impl::{
+    ImgIoUtilCheckSizeArgumentsOverflow, ImgIoUtilCopyPlane, ImgIoUtilReadFile,
+    ImgIoUtilReadFromStdin, ImgIoUtilSetBinaryMode, ImgIoUtilWriteFile,
+};

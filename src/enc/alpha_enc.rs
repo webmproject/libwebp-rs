@@ -112,7 +112,12 @@ unsafe fn encode_lossless(
             if use_quality_100 && effort_level == 6 { 100. } else { 8. * effort_level as f32 };
         debug_assert!(config.quality >= 0. && config.quality <= 100.);
 
-        ok = vp8l_encode_stream(&config, &picture, bw) != 0;
+        // SAFETY: `config` and `picture` are live, initialized locals (`&raw mut picture`
+        // preserves exclusive write provenance for `picture.error_code` with no overlapping
+        // `&picture` borrow); `picture.progress_hook` is `None` (from `webp_picture_init`),
+        // `picture.stats` is the caller-supplied `stats` pointer (null or exclusively valid
+        // `WebPAuxStats`), and `bw` is a valid, exclusively accessible `VP8LBitWriter`.
+        ok = vp8l_encode_stream(&config, (&raw mut picture).cast_const(), bw) != 0;
         WebPPictureFree(&mut picture);
         ok = ok && ((*bw).error == 0);
         if !ok {

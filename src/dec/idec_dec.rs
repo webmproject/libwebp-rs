@@ -135,21 +135,29 @@ fn mem_data_size(mem: &MemBuffer) -> size_t {
 
 /// Check if we need to preserve the compressed alpha data, as it may not have
 /// been decoded yet.
-unsafe fn need_compressed_alpha(idec: *const WebPIDecoder) -> bool {
-    unsafe {
-        if (*idec).state == DecState::StateWebpHeader {
-            // We haven't parsed the headers yet, so we don't know whether the image is
-            // lossy or lossless. This also means that we haven't parsed the ALPH chunk.
-            return false;
-        }
-        if (*idec).is_lossless {
-            return false; // ALPH chunk is not present for lossless images.
-        } else {
-            let dec = (*idec).dec as *const VP8Decoder;
-            debug_assert!(!dec.is_null()); // Must be true as idec.state != StateWebpHeader.
-            !(*dec).alpha_data.is_null() && !(*dec).is_alpha_decoded
-        }
+///
+/// # Safety
+///
+/// The caller must ensure that when `idec.state != DecState::StateWebpHeader` and
+/// `!idec.is_lossless`, `idec.dec` is non-null, properly aligned for `VP8Decoder`,
+/// dereferenceable for reads of `size_of::<VP8Decoder>()` initialized bytes within a single live
+/// allocation, and not concurrently mutated for the duration of this call.
+unsafe fn need_compressed_alpha(idec: &WebPIDecoder) -> bool {
+    if idec.state == DecState::StateWebpHeader {
+        // We haven't parsed the headers yet, so we don't know whether the image is
+        // lossy or lossless. This also means that we haven't parsed the ALPH chunk.
+        return false;
     }
+    if idec.is_lossless {
+        return false; // ALPH chunk is not present for lossless images.
+    }
+    let dec = idec.dec as *const VP8Decoder;
+    // Must be true as idec.state != StateWebpHeader.
+    debug_assert!(!dec.is_null());
+    // SAFETY: The caller guarantees that when `idec.state != DecState::StateWebpHeader` and
+    // `!idec.is_lossless`, `idec.dec` is non-null, properly aligned, and dereferenceable for
+    // reads of an initialized `VP8Decoder` without concurrent mutation.
+    unsafe { !(*dec).alpha_data.is_null() && !(*dec).is_alpha_decoded }
 }
 
 unsafe fn do_remap(idec: *mut WebPIDecoder, offset: ptrdiff_t) {
@@ -165,46 +173,70 @@ unsafe fn do_remap(idec: *mut WebPIDecoder, offset: ptrdiff_t) {
     if !unsafe { (*idec).dec.is_null() } {
         if !unsafe { (*idec).is_lossless } {
             let dec = unsafe { (*idec).dec } as *mut VP8Decoder;
-            unsafe {
-                let last_part = (*dec).num_parts_minus_one;
-                if offset != 0 {
-                    for p in 0..=last_part {
-                        vp8_remap_bit_reader(&raw mut (*dec).parts[p as usize], offset);
-                    }
-                    // Remap partition #0 data pointer to new offset, but only in MAP
-                    // mode (in APPEND mode, partition #0 is copied into a fixed memory).
-                    if mem.mode == MemBufferMode::MemModeMap {
-                        vp8_remap_bit_reader(&raw mut (*dec).br, offset);
-                    }
+            // SAFETY: Caller guarantees `dec` is a valid, initialized `VP8Decoder`.
+            let last_part = unsafe { (*dec).num_parts_minus_one };
+            if offset != 0 {
+                for p in 0..=last_part {
+                    // SAFETY: `p <= last_part` is within `(*dec).parts`, and `offset` shifts into
+                    // the remapped input buffer.
+                    unsafe { vp8_remap_bit_reader(&raw mut (*dec).parts[p as usize], offset) };
                 }
-                let last_start = (*dec).parts[last_part as usize].buf;
-                // 'last_start' will be NULL when 'idec->state' is < STATE_VP8_PARTS0
-                // and through a portion of that state (when there isn't enough data to
-                // parse the partitions). The bitreader is only used meaningfully when
-                // there is enough data to begin parsing partition 0.
-                if !last_start.is_null() {
+                // Remap partition #0 data pointer to new offset, but only in MAP
+                // mode (in APPEND mode, partition #0 is copied into a fixed memory).
+                if mem.mode == MemBufferMode::MemModeMap {
+                    // SAFETY: `(*dec).br` points into the mapped input buffer being shifted by
+                    // `offset`.
+                    unsafe { vp8_remap_bit_reader(&raw mut (*dec).br, offset) };
+                }
+            }
+            // SAFETY: `last_part` is within `(*dec).parts` on the initialized `VP8Decoder`.
+            let last_start = unsafe { (*dec).parts[last_part as usize].buf };
+            // 'last_start' will be NULL when 'idec->state' is < STATE_VP8_PARTS0
+            // and through a portion of that state (when there isn't enough data to
+            // parse the partitions). The bitreader is only used meaningfully when
+            // there is enough data to begin parsing partition 0.
+            if !last_start.is_null() {
+                // SAFETY: `last_start` lies within `mem.buf[..mem.end]` after remapping, and
+                // `(*dec).parts[last_part]` is a valid bit reader.
+                unsafe {
                     vp8_bit_reader_set_buffer(
                         &raw mut (*dec).parts[last_part as usize],
                         last_start,
                         mem.buf.add(mem.end).offset_from(last_start) as size_t,
                     );
                 }
-                if need_compressed_alpha(idec) {
-                    let alph_dec = (*dec).alph_dec;
+            }
+            // SAFETY: The caller of `do_remap` guarantees `idec` is non-null, aligned,
+            // dereferenceable for reads of an initialized `WebPIDecoder` with no live `&mut`
+            // aliases (`mem` is no longer used), and `dec` is a valid `VP8Decoder`.
+            if unsafe { need_compressed_alpha(&*idec) } {
+                // SAFETY: `dec` is a valid `VP8Decoder` and `alpha_data` lies in the remapped
+                // buffer so offsetting by `offset` stays within the new allocation.
+                let alph_dec = unsafe {
                     (*dec).alpha_data = (*dec).alpha_data.offset(offset);
-                    if !alph_dec.is_null() && !(*alph_dec).vp8l_dec.is_null() {
-                        if (*alph_dec).method == ALPHA_LOSSLESS_COMPRESSION as i32 {
-                            let alph_vp8l_dec = (*alph_dec).vp8l_dec;
-                            debug_assert!((*dec).alpha_data_size >= ALPHA_HEADER_LEN as size_t);
+                    (*dec).alph_dec
+                };
+                if !alph_dec.is_null() && !unsafe { (*alph_dec).vp8l_dec.is_null() } {
+                    // SAFETY: `alph_dec` is non-null and initialized.
+                    if unsafe { (*alph_dec).method } == ALPHA_LOSSLESS_COMPRESSION as i32 {
+                        // SAFETY: `(*alph_dec).vp8l_dec` was checked non-null above and
+                        // `(*dec).alpha_data` holds at least `(*dec).alpha_data_size` bytes.
+                        let (alph_vp8l_dec, alpha_data, alpha_data_size) = unsafe {
+                            ((*alph_dec).vp8l_dec, (*dec).alpha_data, (*dec).alpha_data_size)
+                        };
+                        debug_assert!(alpha_data_size >= ALPHA_HEADER_LEN as size_t);
+                        // SAFETY: `alpha_data` has at least `alpha_data_size >= ALPHA_HEADER_LEN`
+                        // readable bytes and `alph_vp8l_dec` is a valid `VP8LDecoder`.
+                        unsafe {
                             vp8l_bit_reader_set_buffer(
                                 &mut (*alph_vp8l_dec).br,
-                                (*dec).alpha_data.add(ALPHA_HEADER_LEN as usize),
-                                (*dec).alpha_data_size - ALPHA_HEADER_LEN as size_t,
+                                alpha_data.add(ALPHA_HEADER_LEN as usize),
+                                alpha_data_size - ALPHA_HEADER_LEN as size_t,
                             );
-                        } else {
-                            // alph_dec->method == ALPHA_NO_COMPRESSION
-                            // Nothing special to do in this case.
                         }
+                    } else {
+                        // alph_dec->method == ALPHA_NO_COMPRESSION
+                        // Nothing special to do in this case.
                     }
                 }
             }
@@ -226,7 +258,10 @@ unsafe fn append_to_mem_buffer(
     data: *const u8,
     data_size: size_t,
 ) -> bool {
-    let need_compressed_alpha = unsafe { need_compressed_alpha(idec) };
+    // SAFETY: The caller of `append_to_mem_buffer` guarantees `idec` is non-null, aligned,
+    // dereferenceable for reads of an initialized `WebPIDecoder` without aliasing, and `(*idec).dec`
+    // is a valid `VP8Decoder` when `state != StateWebpHeader && !is_lossless`.
+    let need_compressed_alpha = unsafe { need_compressed_alpha(&*idec) };
     let dec = unsafe { (*idec).dec } as *mut VP8Decoder;
     let mem = unsafe { &mut (*idec).mem };
     let old_start =
@@ -326,15 +361,35 @@ fn check_mem_buffer_mode(mem: &mut MemBuffer, expected: MemBufferMode) -> bool {
     true
 }
 
+/// Transitions `idec` into `DecState::StateError`, tearing down any active lossy
+/// decoding state, and returns `error`.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `idec` is non-null, properly aligned for `WebPIDecoder`, and dereferenceable for reads and
+///   writes of `(*idec).state` (and `(*idec).dec` and `(*idec).io` when
+///   `(*idec).state == DecState::StateVp8Data`) within a single live allocation, with no live
+///   Rust references aliasing `*idec` or its accessed fields.
+/// - When `(*idec).state == DecState::StateVp8Data`, `(*idec).dec` is non-null, properly aligned
+///   for `VP8Decoder`, and points to an initialized `VP8Decoder` paired with `(*idec).io` for
+///   which `vp8_enter_critical` succeeded and `vp8_exit_critical` is safe to invoke (including
+///   when `vp8_exit_critical` has already run before `finish_decoding`), with no aliasing
+///   references to `*(*idec).dec`.
 unsafe fn idec_error(idec: *mut WebPIDecoder, error: VP8StatusCode) -> VP8StatusCode {
+    // SAFETY: The caller guarantees `idec` is non-null, properly aligned, and dereferenceable
+    // for reads and writes of `state` (and `dec`/`io` when `state == StateVp8Data`) with no
+    // aliasing references, and that `(*idec).dec` is a valid initialized `VP8Decoder` paired with
+    // `(*idec).io` for which `vp8_exit_critical` is safe to invoke when
+    // `(*idec).state == StateVp8Data`.
     unsafe {
         if (*idec).state == DecState::StateVp8Data {
             // Synchronize the thread, clean-up and check for errors.
             vp8_exit_critical((*idec).dec as *mut VP8Decoder, &raw mut (*idec).io);
         }
         (*idec).state = DecState::StateError;
-        error
     }
+    error
 }
 
 /// Marks decoding as done, applies the optional vertical flip, and copies
@@ -342,49 +397,63 @@ unsafe fn idec_error(idec: *mut WebPIDecoder, error: VP8StatusCode) -> VP8Status
 /// called last.
 #[must_use]
 unsafe fn finish_decoding(idec: *mut WebPIDecoder) -> VP8StatusCode {
-    unsafe {
-        let options = (*idec).params.options;
-        let output = (*idec).params.output;
+    // SAFETY: Caller guarantees `idec` is a valid, aligned, initialized `WebPIDecoder`.
+    let (options, output) = unsafe { ((*idec).params.options, (*idec).params.output) };
 
-        if !options.is_null() && (*options).flip != 0 {
-            let status = webp_flip_buffer(output);
-            if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
-                return idec_error(idec, status);
-            }
+    if !options.is_null() && unsafe { (*options).flip != 0 } {
+        // SAFETY: `output` is the initialized `WebPDecBuffer` configured in `(*idec).params`.
+        let status = unsafe { webp_flip_buffer(output) };
+        if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
+            // SAFETY: The caller of `finish_decoding` guarantees `idec` is a valid, aligned
+            // `WebPIDecoder` with no aliasing references; on the lossy path (`StateVp8Data`),
+            // `vp8_enter_critical` succeeded on `(*idec).dec` and `vp8_exit_critical` (which
+            // already ran in `decode_remaining`) is safe to invoke again.
+            return unsafe { idec_error(idec, status) };
         }
-        if !(*idec).final_output.is_null() {
-            let status = webp_copy_dec_buffer_pixels(output, (*idec).final_output); // do the slow-copy
-            WebPFreeDecBuffer(&raw mut (*idec).output);
-            if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
-                return idec_error(idec, status);
-            }
-            debug_assert!((*(*idec).final_output).is_external_memory >= 2);
-            // SAFETY: `(*idec).final_output` is a valid slow external buffer and `output` points to
-            // `(*idec).output`, which was freed above.
-            *output = (*(*idec).final_output).borrowed_copy();
+    }
+    // SAFETY: `idec` is valid and initialized.
+    let final_output = unsafe { (*idec).final_output };
+    if !final_output.is_null() {
+        // Do the slow-copy.
+        // SAFETY: `output` and `final_output` are valid initialized `WebPDecBuffer`s.
+        let status = unsafe { webp_copy_dec_buffer_pixels(output, final_output) };
+        // SAFETY: `(*idec).output` is owned by `idec` and valid to free.
+        unsafe { WebPFreeDecBuffer(&raw mut (*idec).output) };
+        if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
+            // SAFETY: Same as above: `idec` is valid and aligned with no aliasing references,
+            // and on the lossy path `vp8_exit_critical` is safe to invoke again.
+            return unsafe { idec_error(idec, status) };
+        }
+        debug_assert!(unsafe { (*final_output).is_external_memory >= 2 });
+        // SAFETY: `final_output` is a valid slow external buffer and `output` points to
+        // `(*idec).output`, which was freed above.
+        unsafe {
+            *output = (*final_output).borrowed_copy();
             (*idec).final_output = ptr::null_mut();
         }
-        (*idec).state = DecState::StateDone;
     }
+    // SAFETY: `idec` is valid and aligned for writes to `state`.
+    unsafe { (*idec).state = DecState::StateDone };
     VP8StatusCode::Vp8StatusOk
 }
 
 //------------------------------------------------------------------------------
 // Macroblock-decoding contexts
 
-fn save_context(dec: &VP8Decoder, token_br: &VP8BitReader, context: &mut MBContext) {
-    unsafe {
-        context.left = (*dec.mb_info.offset(-1)).clone();
-        context.info = (*dec.mb_info.offset(dec.mb_x as isize)).clone();
-    }
+fn save_context(left: &VP8MB, info: &VP8MB, token_br: &VP8BitReader, context: &mut MBContext) {
+    context.left = left.clone();
+    context.info = info.clone();
     context.token_br = token_br.clone();
 }
 
-fn restore_context(context: &MBContext, dec: &mut VP8Decoder, token_br: &mut VP8BitReader) {
-    unsafe {
-        *dec.mb_info.offset(-1) = context.left.clone();
-        *dec.mb_info.offset(dec.mb_x as isize) = context.info.clone();
-    }
+fn restore_context(
+    context: &MBContext,
+    left: &mut VP8MB,
+    info: &mut VP8MB,
+    token_br: &mut VP8BitReader,
+) {
+    *left = context.left.clone();
+    *info = context.info.clone();
     *token_br = context.token_br.clone();
 }
 
@@ -410,91 +479,119 @@ unsafe fn change_state(idec: *mut WebPIDecoder, new_state: DecState, consumed_by
 /// within a single live allocation of initialized bytes not concurrently mutated
 /// during this call.
 unsafe fn decode_web_pheaders(idec: *mut WebPIDecoder) -> VP8StatusCode {
-    unsafe {
+    // SAFETY: Caller guarantees `idec` is non-null, aligned, and initialized per `# Safety`.
+    let (mem_buf, mem_start, curr_size) = unsafe {
         let mem = &(*idec).mem;
-        if mem.buf.is_null() {
-            return VP8StatusCode::Vp8StatusSuspended;
-        }
-        let curr_size = mem_data_size(mem);
-        if curr_size > isize::MAX as usize {
-            return idec_error(idec, VP8StatusCode::Vp8StatusInvalidParam);
-        }
-        let data = mem.buf.add(mem.start);
-        let (offset, alpha_range, compressed_size, is_lossless) = {
-            let input = if curr_size == 0 {
-                &[]
-            } else {
-                // SAFETY: `mem.buf` is non-null and `mem.start..mem.end` spans
-                // `curr_size <= isize::MAX` initialized readable bytes in one
-                // allocation with no concurrent mutation per `# Safety`.
-                std::slice::from_raw_parts(data, curr_size)
-            };
-            let mut headers = WebPHeaderStructure { data: input, ..Default::default() };
-            let status = webp_parse_headers(&mut headers);
-            if status == VP8StatusCode::Vp8StatusNotEnoughData {
-                return VP8StatusCode::Vp8StatusSuspended; // We haven't found a VP8 chunk yet.
-            } else if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
-                return idec_error(idec, status);
-            }
-            (headers.offset, headers.alpha_range, headers.compressed_size, headers.is_lossless)
+        (mem.buf, mem.start, mem_data_size(mem))
+    };
+    if mem_buf.is_null() {
+        return VP8StatusCode::Vp8StatusSuspended;
+    }
+    if curr_size > isize::MAX as usize {
+        // SAFETY: The caller of `decode_web_pheaders` guarantees `idec` is valid and aligned
+        // in `StateWebpHeader` with no aliasing references.
+        return unsafe { idec_error(idec, VP8StatusCode::Vp8StatusInvalidParam) };
+    }
+    // SAFETY: `mem_buf` is non-null and `mem_start..mem_end` lies within a single live allocation.
+    let data = unsafe { mem_buf.add(mem_start) };
+    let (offset, alpha_range, compressed_size, is_lossless) = {
+        let input = if curr_size == 0 {
+            &[]
+        } else {
+            // SAFETY: `mem_buf` is non-null and `mem_start..mem_end` spans
+            // `curr_size <= isize::MAX` initialized readable bytes in one
+            // allocation with no concurrent mutation per `# Safety`.
+            unsafe { std::slice::from_raw_parts(data, curr_size) }
         };
+        let mut headers = WebPHeaderStructure { data: input, ..Default::default() };
+        // SAFETY: `headers` is a valid initialized `WebPHeaderStructure` over the readable slice
+        // `input`.
+        let status = unsafe { webp_parse_headers(&mut headers) };
+        if status == VP8StatusCode::Vp8StatusNotEnoughData {
+            return VP8StatusCode::Vp8StatusSuspended; // We haven't found a VP8 chunk yet.
+        } else if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
+            // SAFETY: The caller of `decode_web_pheaders` guarantees `idec` is valid and aligned
+            // in `StateWebpHeader` with no aliasing references.
+            return unsafe { idec_error(idec, status) };
+        }
+        (headers.offset, headers.alpha_range, headers.compressed_size, headers.is_lossless)
+    };
 
+    // SAFETY: `idec` is valid and aligned for writes to `chunk_size` and `is_lossless`.
+    unsafe {
         (*idec).chunk_size = compressed_size;
         (*idec).is_lossless = is_lossless;
-        if !(*idec).is_lossless {
-            let dec = vp8_new();
-            if dec.is_null() {
-                return VP8StatusCode::Vp8StatusOutOfMemory;
+    }
+    if !is_lossless {
+        // SAFETY: `vp8_new` allocates and initializes a new `VP8Decoder`.
+        let dec = unsafe { vp8_new() };
+        if dec.is_null() {
+            return VP8StatusCode::Vp8StatusOutOfMemory;
+        }
+        let (alpha_data, alpha_data_size) = match alpha_range {
+            Some(range) => {
+                // SAFETY: `webp_parse_headers` returned `Vp8StatusOk`, ensuring
+                // `range.start <= range.end <= curr_size` within `data`.
+                (unsafe { data.add(range.start) }.cast_const(), range.len())
             }
-            let (alpha_data, alpha_data_size) = match alpha_range {
-                Some(range) => {
-                    // SAFETY: `webp_parse_headers` returned `Vp8StatusOk`, ensuring
-                    // `range.start <= range.end <= curr_size` within `data`.
-                    (data.add(range.start).cast_const(), range.len())
-                }
-                None => (ptr::null(), 0),
-            };
+            None => (ptr::null(), 0),
+        };
+        // SAFETY: `dec` was just allocated non-null by `vp8_new`, and `idec` is valid.
+        unsafe {
             (*dec).incremental = true;
             (*dec).alpha_data = alpha_data;
             (*dec).alpha_data_size = alpha_data_size;
             (*idec).dec = dec as *mut c_void;
-            change_state(idec, DecState::StateVp8Header, offset);
-        } else {
-            let dec = VP8LNew();
-            if dec.is_null() {
-                return VP8StatusCode::Vp8StatusOutOfMemory;
-            }
+        }
+        // SAFETY: `idec` is valid and `offset <= curr_size`.
+        unsafe { change_state(idec, DecState::StateVp8Header, offset) };
+    } else {
+        // SAFETY: `VP8LNew` allocates and initializes a new `VP8LDecoder`.
+        let dec = unsafe { VP8LNew() };
+        if dec.is_null() {
+            return VP8StatusCode::Vp8StatusOutOfMemory;
+        }
+        // SAFETY: `idec` is valid for writes to `dec` and `offset <= curr_size`.
+        unsafe {
             (*idec).dec = dec as *mut c_void;
             change_state(idec, DecState::StateVp8lHeader, offset);
         }
-        VP8StatusCode::Vp8StatusOk
     }
+    VP8StatusCode::Vp8StatusOk
 }
 
 unsafe fn decode_vp8_frame_header(idec: *mut WebPIDecoder) -> VP8StatusCode {
+    // SAFETY: Caller guarantees `idec` is valid and `mem.start <= mem.end` within `mem.buf`.
+    let (data, curr_size, chunk_size) = unsafe {
+        let mem = &(*idec).mem;
+        (mem.buf.add(mem.start), mem_data_size(mem), (*idec).chunk_size)
+    };
+    let mut width: c_int = 0;
+    let mut height: c_int = 0;
+
+    if curr_size < VP8_FRAME_HEADER_SIZE as size_t {
+        // Not enough data bytes to extract VP8 Frame Header.
+        return VP8StatusCode::Vp8StatusSuspended;
+    }
+    // SAFETY: `data` has `curr_size` readable bytes and `width`/`height` are local out-pointers.
+    if unsafe { vp8_get_info(data, curr_size, chunk_size, &mut width, &mut height) } == 0 {
+        // SAFETY: The caller of `decode_vp8_frame_header` guarantees `idec` is valid and
+        // aligned in `StateVp8Header` with no aliasing references.
+        return unsafe { idec_error(idec, VP8StatusCode::Vp8StatusBitstreamError) };
+    }
+
+    // SAFETY: `curr_size >= VP8_FRAME_HEADER_SIZE` (>= 3) was checked above.
+    let bits = unsafe {
+        (*data.add(0)) as u32 | ((*data.add(1) as u32) << 8) | ((*data.add(2) as u32) << 16)
+    };
+    // SAFETY: `idec` is valid and aligned for writes to `mem.part0_size`, `io`, and `state`.
     unsafe {
-        let data = (*idec).mem.buf.add((*idec).mem.start);
-        let curr_size = mem_data_size(&(*idec).mem);
-        let mut width: c_int = 0;
-        let mut height: c_int = 0;
-
-        if curr_size < VP8_FRAME_HEADER_SIZE as size_t {
-            // Not enough data bytes to extract VP8 Frame Header.
-            return VP8StatusCode::Vp8StatusSuspended;
-        }
-        if vp8_get_info(data, curr_size, (*idec).chunk_size, &mut width, &mut height) == 0 {
-            return idec_error(idec, VP8StatusCode::Vp8StatusBitstreamError);
-        }
-
-        let bits =
-            (*data.add(0)) as u32 | ((*data.add(1) as u32) << 8) | ((*data.add(2) as u32) << 16);
         (*idec).mem.part0_size = (bits >> 5) as size_t + VP8_FRAME_HEADER_SIZE as size_t;
-
         (*idec).io.data = data;
         (*idec).io.data_size = curr_size;
         (*idec).state = DecState::StateVp8Parts0;
-        VP8StatusCode::Vp8StatusOk
     }
+    VP8StatusCode::Vp8StatusOk
 }
 
 /// Partition #0
@@ -530,59 +627,88 @@ unsafe fn copy_parts0_data(idec: *mut WebPIDecoder) -> VP8StatusCode {
 }
 
 unsafe fn decode_partition0(idec: *mut WebPIDecoder) -> VP8StatusCode {
-    unsafe {
-        let dec = (*idec).dec as *mut VP8Decoder;
-        let io = &raw mut (*idec).io;
-        let options = (*idec).params.options;
-        let output = (*idec).params.output;
+    // SAFETY: Caller guarantees `idec` is a valid, aligned, initialized lossy `WebPIDecoder`.
+    let (dec, io, options, output) = unsafe {
+        (
+            (*idec).dec as *mut VP8Decoder,
+            &raw mut (*idec).io,
+            (*idec).params.options,
+            (*idec).params.output,
+        )
+    };
 
-        // Wait till we have enough data for the whole partition #0
-        if mem_data_size(&(*idec).mem) < (*idec).mem.part0_size {
+    // Wait till we have enough data for the whole partition #0
+    // SAFETY: `idec` is valid and initialized.
+    if unsafe { mem_data_size(&(*idec).mem) < (*idec).mem.part0_size } {
+        return VP8StatusCode::Vp8StatusSuspended;
+    }
+
+    // SAFETY: `dec` and `io` are valid initialized `VP8Decoder` and `VP8Io` pointers.
+    if unsafe { vp8_get_headers(dec, io) } == 0 {
+        // SAFETY: `dec` is a valid `VP8Decoder`.
+        let status = unsafe { (*dec).status };
+        if status == VP8StatusCode::Vp8StatusSuspended
+            || status as u32 == VP8StatusCode::Vp8StatusNotEnoughData as u32
+        {
+            // treating NOT_ENOUGH_DATA as SUSPENDED state
             return VP8StatusCode::Vp8StatusSuspended;
         }
+        // SAFETY: The caller of `decode_partition0` guarantees `idec` is valid and aligned
+        // in `StateVp8Parts0` with no aliasing references.
+        return unsafe { idec_error(idec, status) };
+    }
 
-        if vp8_get_headers(dec, io) == 0 {
-            let status = (*dec).status;
-            if status == VP8StatusCode::Vp8StatusSuspended
-                || status as u32 == VP8StatusCode::Vp8StatusNotEnoughData as u32
-            {
-                // treating NOT_ENOUGH_DATA as SUSPENDED state
-                return VP8StatusCode::Vp8StatusSuspended;
-            }
-            return idec_error(idec, status);
-        }
-
-        // Allocate/Verify output buffer now
-        (*dec).status = webp_allocate_dec_buffer((*io).width, (*io).height, options, output);
-        if (*dec).status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
-            return idec_error(idec, (*dec).status);
-        }
-        // This change must be done before calling vp8_init_frame()
+    // Allocate/Verify output buffer now
+    // SAFETY: `io`, `options`, and `output` are valid pointers from `idec`.
+    let status = unsafe { webp_allocate_dec_buffer((*io).width, (*io).height, options, output) };
+    // SAFETY: `dec` is a valid `VP8Decoder`.
+    unsafe { (*dec).status = status };
+    if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
+        // SAFETY: Same as above: `idec` is valid and aligned in `StateVp8Parts0`.
+        return unsafe { idec_error(idec, status) };
+    }
+    // This change must be done before calling vp8_init_frame()
+    // SAFETY: `dec`, `io`, and `options` are valid initialized pointers.
+    unsafe {
         (*dec).mt_method = vp8_get_thread_method(options, ptr::null(), (*io).width, (*io).height);
         vp8_init_dithering(options, dec);
+    }
 
-        (*dec).status = copy_parts0_data(idec);
-        if (*dec).status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
-            return idec_error(idec, (*dec).status);
-        }
+    // SAFETY: `idec` is a valid lossy `WebPIDecoder` with partition #0 parsed.
+    let status = unsafe { copy_parts0_data(idec) };
+    // SAFETY: `dec` is a valid `VP8Decoder`.
+    unsafe { (*dec).status = status };
+    if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
+        // SAFETY: Same as above: `idec` is valid and aligned in `StateVp8Parts0`.
+        return unsafe { idec_error(idec, status) };
+    }
 
-        // Finish setting up the decoding parameters. Will call io->setup().
-        if vp8_enter_critical(dec, io) as u32 != VP8StatusCode::Vp8StatusOk as u32 {
-            let status = if (*idec).params.status != VP8StatusCode::Vp8StatusOk {
+    // Finish setting up the decoding parameters. Will call io->setup().
+    // SAFETY: `dec` and `io` are valid initialized pointers ready to enter the critical section.
+    if unsafe { vp8_enter_critical(dec, io) } as u32 != VP8StatusCode::Vp8StatusOk as u32 {
+        // SAFETY: `idec` and `dec` are valid initialized pointers.
+        let status = unsafe {
+            if (*idec).params.status != VP8StatusCode::Vp8StatusOk {
                 (*idec).params.status
             } else {
                 (*dec).status
-            };
-            return idec_error(idec, status);
-        }
+            }
+        };
+        // SAFETY: Same as above: `idec` is valid and aligned in `StateVp8Parts0`.
+        return unsafe { idec_error(idec, status) };
+    }
 
-        // Note: past this point, teardown() must always be called
-        // in case of error.
-        (*idec).state = DecState::StateVp8Data;
-        // Allocate memory and prepare everything.
-        if vp8_init_frame(dec, io) == 0 {
-            return idec_error(idec, (*dec).status);
-        }
+    // Note: past this point, teardown() must always be called
+    // in case of error.
+    // SAFETY: `idec` is valid and aligned for writes to `state`.
+    unsafe { (*idec).state = DecState::StateVp8Data };
+    // Allocate memory and prepare everything.
+    // SAFETY: `dec` and `io` are valid and in an active critical section.
+    if unsafe { vp8_init_frame(dec, io) } == 0 {
+        // SAFETY: `idec` is valid and aligned with no aliasing references, and
+        // `vp8_enter_critical(dec, io)` succeeded above so `(*idec).dec` is in an active
+        // critical section paired with `(*idec).io`.
+        return unsafe { idec_error(idec, (*dec).status) };
     }
     VP8StatusCode::Vp8StatusOk
 }
@@ -594,6 +720,8 @@ unsafe fn decode_remaining(idec: *mut WebPIDecoder) -> VP8StatusCode {
 
     // Make sure partition #0 has been read before, to set dec to ready.
     if !unsafe { (*dec).ready } {
+        // SAFETY: The caller of `decode_remaining` guarantees `idec` is valid and aligned in
+        // `StateVp8Data` with an active `VP8Decoder` critical section and no aliasing references.
         return unsafe { idec_error(idec, VP8StatusCode::Vp8StatusBitstreamError) };
     }
     let transform_wht = vp8_dec_dsp().transform_wht;
@@ -605,24 +733,45 @@ unsafe fn decode_remaining(idec: *mut WebPIDecoder) -> VP8StatusCode {
                 // note: normally, error shouldn't occur since we already have the whole
                 // partition0 available here in DecodeRemaining(). Reaching EOF while
                 // reading intra modes really means a BITSTREAM_ERROR.
+                // SAFETY: Same as above: `idec` is valid and aligned in `StateVp8Data` with an
+                // active `VP8Decoder` critical section and no live references to `*idec`/`*dec`.
                 return unsafe { idec_error(idec, VP8StatusCode::Vp8StatusBitstreamError) };
             }
             unsafe { (*idec).last_mb_y = (*dec).mb_y };
         }
         while unsafe { (*dec).mb_x < (*dec).mb_w } {
-            let token_br: &mut VP8BitReader = unsafe {
-                &mut (*dec).parts[((*dec).mb_y as u32 & (*dec).num_parts_minus_one) as usize]
+            // SAFETY: `dec` is initialized for incremental decoding (`(*dec).ready` checked
+            // above); `mb_y`, `num_parts_minus_one`, and `parts` are main-thread-owned fields
+            // not concurrently accessed by the worker, and `num_parts_minus_one < MAX_NUM_PARTITIONS`.
+            let token_br: *mut VP8BitReader = unsafe {
+                &raw mut (*dec).parts[((*dec).mb_y as u32 & (*dec).num_parts_minus_one) as usize]
             };
             let mut context = unsafe { MaybeUninit::<MBContext>::zeroed().assume_init() };
-            unsafe { save_context(&*dec, &*token_br, &mut context) };
+            // SAFETY: `mb_info` and `mb_x` (`0 <= mb_x < mb_w`) are main-thread-owned fields
+            // initialized by `vp8_init_frame`; `mb_info.offset(-1)` and `mb_info.offset(mb_x)`
+            // point to valid, initialized `VP8MB` entries, and `token_br` points to a valid,
+            // initialized `VP8BitReader` in `(*dec).parts`. Reading only these fields avoids
+            // forming `&*dec` over worker-mutated fields (e.g., `dithering_rg`, `status`,
+            // `error_msg`, `ready`, `thread_ctx`, and the alpha state).
+            unsafe {
+                let mb_info = (*dec).mb_info;
+                let mb_x = (*dec).mb_x;
+                debug_assert!(mb_x >= 0);
+                save_context(
+                    &*mb_info.offset(-1),
+                    &*mb_info.offset(mb_x as isize),
+                    &*token_br,
+                    &mut context,
+                );
+            }
 
             // SAFETY:
             // - `dec` is valid and initialized for incremental decoding (`(*dec).ready` checked
             //   above, `(*dec).mb_x < (*dec).mb_w`, and `vp8_init_frame`/`vp8_parse_intra_mode_row`
             //   have initialized `mb_info`, `mb_data`, `f_info`, `proba`, and `dqm`) with
-            //   exclusive access to the macroblock state.
-            // - `token_br` is an exclusive `&mut` borrow of `(*dec).parts[...]` that does not
-            //   alias `mb_info`, `mb_data`, `f_info`, `proba`, or `dqm`.
+            //   exclusive access to the macroblock state and no live Rust references into `*dec`.
+            // - `token_br` points to the main-thread-owned `(*dec).parts[...]` entry, disjoint
+            //   from `mb_info`, `mb_data`, `f_info`, `proba`, and `dqm`.
             // - `transform_wht` was hoisted from `vp8_dec_dsp().transform_wht`, which is populated
             //   with a valid WHT kernel safe for a 16-`i16` DC input and 384-`i16` `coeffs` buffer.
             if unsafe { decode_mb_with_wht(dec, token_br, transform_wht) } == 0 {
@@ -633,6 +782,8 @@ unsafe fn decode_remaining(idec: *mut WebPIDecoder) -> VP8StatusCode {
                 } || (unsafe { (*dec).num_parts_minus_one } == 0
                     && mem_data_size(unsafe { &(*idec).mem }) > MAX_MB_SIZE)
                 {
+                    // SAFETY: Same as above: `idec` is valid and aligned in `StateVp8Data` with an
+                    // active `VP8Decoder` critical section and no live references into `*dec`.
                     return unsafe { idec_error(idec, VP8StatusCode::Vp8StatusBitstreamError) };
                 }
                 // Synchronize the threads.
@@ -643,16 +794,34 @@ unsafe fn decode_remaining(idec: *mut WebPIDecoder) -> VP8StatusCode {
                         )
                     } == 0
                     {
+                        // SAFETY: Same as above: `idec` is valid and aligned in `StateVp8Data` with
+                        // an active `VP8Decoder` critical section and no live references into `*dec`.
                         return unsafe { idec_error(idec, VP8StatusCode::Vp8StatusBitstreamError) };
                     }
                 }
-                unsafe { restore_context(&context, &mut *dec, token_br) };
+                // SAFETY: Any active worker was synchronized above; `0 <= mb_x < mb_w`, so
+                // `mb_info.offset(-1)` and `mb_info.offset(mb_x)` are distinct, exclusively
+                // writable `VP8MB` entries disjoint from `token_br` (`(*dec).parts[...]`).
+                unsafe {
+                    let mb_info = (*dec).mb_info;
+                    let mb_x = (*dec).mb_x;
+                    debug_assert!(mb_x >= 0);
+                    restore_context(
+                        &context,
+                        &mut *mb_info.offset(-1),
+                        &mut *mb_info.offset(mb_x as isize),
+                        &mut *token_br,
+                    );
+                }
                 return VP8StatusCode::Vp8StatusSuspended;
             }
             // Release buffer only if there is only one partition
             if unsafe { (*dec).num_parts_minus_one } == 0 {
+                // SAFETY: `token_br` points to the initialized `(*dec).parts[0]` reader whose
+                // `buf` lies within the `(*idec).mem.buf..=(*idec).mem.buf + (*idec).mem.end`
+                // allocation.
                 unsafe {
-                    (*idec).mem.start = token_br.buf.offset_from((*idec).mem.buf) as size_t;
+                    (*idec).mem.start = (*token_br).buf.offset_from((*idec).mem.buf) as size_t;
                     debug_assert!((*idec).mem.start <= (*idec).mem.end);
                 }
             }
@@ -662,16 +831,20 @@ unsafe fn decode_remaining(idec: *mut WebPIDecoder) -> VP8StatusCode {
 
         // Reconstruct, filter and emit the row.
         if unsafe { vp8_process_row(dec, io) } == 0 {
+            // SAFETY: Same as above: `idec` is valid and aligned in `StateVp8Data` with an active
+            // `VP8Decoder` critical section.
             return unsafe { idec_error(idec, VP8StatusCode::Vp8StatusUserAbort) };
         }
         unsafe { (*dec).mb_y += 1 };
     }
     // Synchronize the thread and check for errors.
     if unsafe { vp8_exit_critical(dec, io) } == 0 {
-        unsafe {
-            (*idec).state = DecState::StateError; // prevent re-entry in IDecError
-            return idec_error(idec, VP8StatusCode::Vp8StatusUserAbort);
-        }
+        // Prevent re-entry in IDecError.
+        // SAFETY: `idec` is valid and aligned for writes to `state`.
+        unsafe { (*idec).state = DecState::StateError };
+        // SAFETY: `idec` is valid and aligned with no aliasing references, and
+        // `(*idec).state` is already `StateError` so `vp8_exit_critical` is not re-entered.
+        return unsafe { idec_error(idec, VP8StatusCode::Vp8StatusUserAbort) };
     }
     unsafe {
         (*dec).ready = false;
@@ -684,41 +857,59 @@ unsafe fn error_status_lossless(idec: *mut WebPIDecoder, status: VP8StatusCode) 
         VP8StatusCode::Vp8StatusSuspended | VP8StatusCode::Vp8StatusNotEnoughData => {
             VP8StatusCode::Vp8StatusSuspended
         }
+        // SAFETY: The caller of `error_status_lossless` guarantees `idec` is valid and aligned
+        // with no aliasing references and `(*idec).state != StateVp8Data`.
         _ => unsafe { idec_error(idec, status) },
     }
 }
 
 unsafe fn decode_vp8_lheader(idec: *mut WebPIDecoder) -> VP8StatusCode {
-    unsafe {
-        let io = &raw mut (*idec).io;
-        let dec = (*idec).dec as *mut VP8LDecoder;
-        let options = (*idec).params.options;
-        let output = (*idec).params.output;
-        let curr_size = mem_data_size(&(*idec).mem);
+    // SAFETY: Caller guarantees `idec` is a valid, aligned, initialized lossless `WebPIDecoder`.
+    let (io, dec, options, output, curr_size, chunk_size) = unsafe {
         debug_assert!((*idec).is_lossless);
+        (
+            &raw mut (*idec).io,
+            (*idec).dec as *mut VP8LDecoder,
+            (*idec).params.options,
+            (*idec).params.output,
+            mem_data_size(&(*idec).mem),
+            (*idec).chunk_size,
+        )
+    };
 
-        // Wait until there's enough data for decoding header.
-        if curr_size < ((*idec).chunk_size >> 3) {
-            (*dec).status = VP8StatusCode::Vp8StatusSuspended;
-            return error_status_lossless(idec, (*dec).status);
-        }
+    // Wait until there's enough data for decoding header.
+    if curr_size < (chunk_size >> 3) {
+        // SAFETY: `dec` is a valid `VP8LDecoder`.
+        unsafe { (*dec).status = VP8StatusCode::Vp8StatusSuspended };
+        // SAFETY: `idec` is a valid lossless `WebPIDecoder`.
+        return unsafe { error_status_lossless(idec, VP8StatusCode::Vp8StatusSuspended) };
+    }
 
-        if vp8l_decode_header(dec, io) == 0 {
-            if (*dec).status == VP8StatusCode::Vp8StatusBitstreamError
-                && curr_size < (*idec).chunk_size
-            {
+    // SAFETY: `dec` and `io` are valid initialized `VP8LDecoder` and `VP8Io` pointers.
+    if unsafe { vp8l_decode_header(dec, io) } == 0 {
+        // SAFETY: `dec` is a valid `VP8LDecoder`.
+        let status = unsafe {
+            if (*dec).status == VP8StatusCode::Vp8StatusBitstreamError && curr_size < chunk_size {
                 (*dec).status = VP8StatusCode::Vp8StatusSuspended;
             }
-            return error_status_lossless(idec, (*dec).status);
-        }
-        // Allocate/verify output buffer now.
-        (*dec).status = webp_allocate_dec_buffer((*io).width, (*io).height, options, output);
-        if (*dec).status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
-            return idec_error(idec, (*dec).status);
-        }
-
-        (*idec).state = DecState::StateVp8lData;
+            (*dec).status
+        };
+        // SAFETY: `idec` is a valid lossless `WebPIDecoder`.
+        return unsafe { error_status_lossless(idec, status) };
     }
+    // Allocate/verify output buffer now.
+    // SAFETY: `io`, `options`, and `output` are valid pointers from `idec`.
+    let status = unsafe { webp_allocate_dec_buffer((*io).width, (*io).height, options, output) };
+    // SAFETY: `dec` is a valid `VP8LDecoder`.
+    unsafe { (*dec).status = status };
+    if status as u32 != VP8StatusCode::Vp8StatusOk as u32 {
+        // SAFETY: The caller of `decode_vp8_lheader` guarantees `idec` is valid and aligned
+        // in `StateVp8lHeader` with no aliasing references.
+        return unsafe { idec_error(idec, status) };
+    }
+
+    // SAFETY: `idec` is valid and aligned for writes to `state`.
+    unsafe { (*idec).state = DecState::StateVp8lData };
     VP8StatusCode::Vp8StatusOk
 }
 

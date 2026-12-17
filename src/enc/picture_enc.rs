@@ -21,7 +21,7 @@ use crate::webp::encode::{
 };
 use crate::webp::types::webp_abi_is_incompatible;
 use libc::{c_float, c_int, c_void, memcpy, size_t, INT_MAX};
-use std::mem::{size_of, MaybeUninit};
+use std::mem::size_of;
 use std::ptr;
 
 //------------------------------------------------------------------------------
@@ -478,8 +478,23 @@ pub unsafe extern "C" fn WebPMemoryWriterClear(writer: *mut WebPMemoryWriter) {
 type Importer =
     unsafe extern "C" fn(picture: *mut WebPPicture, data: *const u8, stride: c_int) -> c_int;
 
+/// Encodes an image buffer using `import` and writes the output buffer pointer to `output`.
+///
+/// # Safety
+///
+/// The caller must ensure that, for the duration of the call:
+/// - `output` is either null or properly aligned for `*mut u8`, dereferenceable for writes of
+///   `size_of::<*mut u8>()` bytes within a single live allocation, exclusively writable (not
+///   aliasing `rgba` or any other live reference), and not concurrently accessed.
+/// - Unless `output` is null or `rgba`/`width`/`height`/`stride` are rejected by `import` before
+///   reading (e.g., `rgba` is null, `width <= 0`, `height <= 0`, or `stride` is too small for
+///   `width`), `rgba` is valid for reads by `import` for `width` x `height` pixels with row
+///   stride `stride` bytes within a single live allocation, initialized, and not concurrently
+///   mutated.
+/// - `import` is a valid `Importer` for the given `rgba` format that leaves `picture` valid for
+///   `WebPEncode` and `WebPPictureFree`.
 #[must_use]
-fn encode(
+unsafe fn encode(
     rgba: *const u8,
     width: c_int,
     height: c_int,
@@ -489,41 +504,46 @@ fn encode(
     lossless: c_int,
     output: *mut *mut u8,
 ) -> size_t {
-    let mut pic = MaybeUninit::<WebPPicture>::uninit();
-    let mut config = MaybeUninit::<WebPConfig>::uninit();
-    let mut wrt = MaybeUninit::<WebPMemoryWriter>::uninit();
+    let mut pic = WebPPicture::default();
+    let mut config = WebPConfig::default();
+    let mut wrt = WebPMemoryWriter::default();
 
     if output.is_null() {
         return 0;
     }
 
-    if webp_config_preset(config.as_mut_ptr(), WebPPreset::WebpPresetDefault, quality_factor) == 0
-        || webp_picture_init(pic.as_mut_ptr()) == 0
+    if webp_config_preset(&mut config, WebPPreset::WebpPresetDefault, quality_factor) == 0
+        || webp_picture_init(&mut pic) == 0
     {
         return 0; // shouldn't happen, except if system installation is broken
     }
-    let mut pic = unsafe { pic.assume_init() };
-    let mut config = unsafe { config.assume_init() };
 
     config.lossless = (lossless != 0) as c_int;
     pic.use_argb = (lossless != 0) as c_int;
     pic.width = width;
     pic.height = height;
     pic.writer = Some(WebPMemoryWrite);
-    unsafe { WebPMemoryWriterInit(wrt.as_mut_ptr()) };
-    let mut wrt = unsafe { wrt.assume_init() };
     pic.custom_ptr = &mut wrt as *mut WebPMemoryWriter as *mut c_void;
 
-    unsafe {
-        let ok = import(&mut pic, rgba, stride) != 0 && WebPEncode(&config, &mut pic) != 0;
-        WebPPictureFree(&mut pic);
-        if !ok {
-            WebPMemoryWriterClear(&mut wrt);
-            *output = ptr::null_mut();
-            return 0;
-        }
-        *output = wrt.mem;
+    // SAFETY: `pic` is initialized and exclusively borrowed; by `# Safety`, `import` and `rgba`
+    // are valid for `width` x `height` with `stride`.
+    let imported = unsafe { import(&mut pic, rgba, stride) != 0 };
+    // SAFETY: `config` and `pic` are initialized (`pic.custom_ptr` points to live `wrt` for the
+    // duration of `WebPEncode`), and `pic` is exclusively borrowed.
+    let ok = imported && unsafe { WebPEncode(&config, &mut pic) != 0 };
+    // SAFETY: `pic` is initialized and exclusively borrowed.
+    unsafe { WebPPictureFree(&mut pic) };
+    if !ok {
+        // SAFETY: `wrt` is initialized and exclusively borrowed.
+        unsafe { WebPMemoryWriterClear(&mut wrt) };
+        // SAFETY: `output` was checked non-null above; by `# Safety`, it is aligned,
+        // dereferenceable for writes of `size_of::<*mut u8>()` bytes, and exclusively writable.
+        unsafe { *output = ptr::null_mut() };
+        return 0;
     }
+    // SAFETY: `output` was checked non-null above; by `# Safety`, it is aligned,
+    // dereferenceable for writes of `size_of::<*mut u8>()` bytes, and exclusively writable.
+    unsafe { *output = wrt.mem };
     wrt.size
 }
 
@@ -535,9 +555,21 @@ macro_rules! encode_func {
         /// These functions compress using the lossy format, and the quality factor 'q'
         /// can go from 0 (smaller output, lower quality) to 100 (best quality,
         /// larger output).
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that, for the duration of the call:
+        /// - `out` is either null or properly aligned for `*mut u8`, dereferenceable for writes of
+        ///   `size_of::<*mut u8>()` bytes within a single live allocation, exclusively writable
+        ///   (not aliasing `in_` or any other live reference), and not concurrently accessed.
+        /// - Unless `out` is null or `in_`/`w`/`h`/`bps` are rejected by `$importer` before
+        ///   reading (e.g., `in_` is null, `w <= 0`, `h <= 0`, or `bps` is smaller than one row),
+        ///   `in_` is valid for reads of `w` x `h` pixels in the format expected by `$importer`
+        ///   with row stride `bps` bytes within a single live allocation, initialized, and not
+        ///   concurrently mutated.
         #[must_use]
         #[unsafe(export_name = prefix!($name))]
-        pub extern "C" fn $name(
+        pub unsafe extern "C" fn $name(
             in_: *const u8,
             w: c_int,
             h: c_int,
@@ -545,7 +577,9 @@ macro_rules! encode_func {
             q: c_float,
             out: *mut *mut u8,
         ) -> size_t {
-            encode(in_, w, h, bps, $importer, q, 0, out)
+            // SAFETY: By `# Safety`, `in_` and `out` satisfy `encode`'s preconditions for
+            // `$importer`.
+            unsafe { encode(in_, w, h, bps, $importer, q, 0, out) }
         }
     };
 }
@@ -568,16 +602,30 @@ macro_rules! lossless_encode_func {
         /// transparent areas (that is, areas with alpha values equal to 0) will be
         /// modified to improve compression. To avoid this, use WebPEncode() and set
         /// WebPConfig::exact to 1.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that, for the duration of the call:
+        /// - `out` is either null or properly aligned for `*mut u8`, dereferenceable for writes of
+        ///   `size_of::<*mut u8>()` bytes within a single live allocation, exclusively writable
+        ///   (not aliasing `in_` or any other live reference), and not concurrently accessed.
+        /// - Unless `out` is null or `in_`/`w`/`h`/`bps` are rejected by `$importer` before
+        ///   reading (e.g., `in_` is null, `w <= 0`, `h <= 0`, or `bps` is smaller than one row),
+        ///   `in_` is valid for reads of `w` x `h` pixels in the format expected by `$importer`
+        ///   with row stride `bps` bytes within a single live allocation, initialized, and not
+        ///   concurrently mutated.
         #[must_use]
         #[unsafe(export_name = prefix!($name))]
-        pub extern "C" fn $name(
+        pub unsafe extern "C" fn $name(
             in_: *const u8,
             w: c_int,
             h: c_int,
             bps: c_int,
             out: *mut *mut u8,
         ) -> size_t {
-            encode(in_, w, h, bps, $importer, LOSSLESS_DEFAULT_QUALITY, 1, out)
+            // SAFETY: By `# Safety`, `in_` and `out` satisfy `encode`'s preconditions for
+            // `$importer`.
+            unsafe { encode(in_, w, h, bps, $importer, LOSSLESS_DEFAULT_QUALITY, 1, out) }
         }
     };
 }

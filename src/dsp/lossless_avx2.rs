@@ -43,11 +43,11 @@ use std::arch::x86_64::{
 #[inline]
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn average2_m256i(a0: &__m256i, a1: &__m256i) -> __m256i {
+fn average2_m256i(a0: __m256i, a1: __m256i) -> __m256i {
     // (a + b) >> 1 = ((a + b + 1) >> 1) - ((a ^ b) & 1)
     let ones = _mm256_set1_epi8(1);
-    let avg1 = _mm256_avg_epu8(*a0, *a1);
-    let one = _mm256_and_si256(_mm256_xor_si256(*a0, *a1), ones);
+    let avg1 = _mm256_avg_epu8(a0, a1);
+    let one = _mm256_and_si256(_mm256_xor_si256(a0, a1), ones);
     _mm256_sub_epi8(avg1, one)
 }
 
@@ -192,7 +192,7 @@ macro_rules! generate_predictor_2 {
                         _mm256_loadu_si256(upper.offset(i as isize + $offset) as *const __m256i);
                     let t = _mm256_loadu_si256(upper.add(i as usize) as *const __m256i);
                     let src = _mm256_loadu_si256(in_.add(i as usize) as *const __m256i);
-                    let avg = average2_m256i(&t_other, &t);
+                    let avg = average2_m256i(t_other, t);
                     let res = _mm256_add_epi8(src, avg);
                     _mm256_storeu_si256(out.add(i as usize) as *mut __m256i, res);
                     i += 8;
@@ -228,8 +228,8 @@ unsafe fn do_pred10(
     out: *mut u32,
 ) {
     unsafe {
-        let avg_ltl = average2_m256i(&l, &tl);
-        let avg = average2_m256i(&avg_ttr, &avg_ltl);
+        let avg_ltl = average2_m256i(*l, tl);
+        let avg = average2_m256i(avg_ttr, avg_ltl);
         *l = _mm256_add_epi8(avg, src);
         *out.add(i as usize + j as usize) = _mm256_cvtsi256_si32(*l) as u32;
     }
@@ -238,7 +238,7 @@ unsafe fn do_pred10(
 #[inline]
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn do_pred10_shift(avg_ttr: &mut __m256i, tl: &mut __m256i, src: &mut __m256i) {
+fn do_pred10_shift(avg_ttr: &mut __m256i, tl: &mut __m256i, src: &mut __m256i) {
     /* Rotate the pre-computed values for the next iteration. */
     *avg_ttr = _mm256_srli_si256(*avg_ttr, 4);
     *tl = _mm256_srli_si256(*tl, 4);
@@ -263,7 +263,7 @@ unsafe fn predictor_add10_avx2(
             let mut tl = _mm256_loadu_si256(upper.offset(i as isize - 1) as *const __m256i);
             let t = _mm256_loadu_si256(upper.add(i as usize) as *const __m256i);
             let tr = _mm256_loadu_si256(upper.add(i as usize + 1) as *const __m256i);
-            let mut avg_ttr = average2_m256i(&t, &tr);
+            let mut avg_ttr = average2_m256i(t, tr);
             {
                 let avg_ttr_bak = avg_ttr;
                 let tl_bak = tl;
@@ -322,7 +322,7 @@ unsafe fn do_pred11(
 #[inline]
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn do_pred11_shift(t: &mut __m256i, tl: &mut __m256i, src: &mut __m256i, pa: &mut __m256i) {
+fn do_pred11_shift(t: &mut __m256i, tl: &mut __m256i, src: &mut __m256i, pa: &mut __m256i) {
     /* Shift the pre-computed value for the next iteration. */
     *t = _mm256_srli_si256(*t, 4);
     *tl = _mm256_srli_si256(*tl, 4);
@@ -412,12 +412,12 @@ unsafe fn do_pred12(
 #[inline]
 #[target_feature(enable = "avx2")]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn do_pred12_shift(lane: c_int, diff: &mut __m256i, src: &mut __m256i) {
+fn do_pred12_shift(lane: c_int, diff: &mut __m256i, src: &mut __m256i) {
     /* Shift the pre-computed value for the next iteration. */
     if lane == 0 {
         *diff = _mm256_srli_si256(*diff, 8);
     }
-    *src = _mm256_srli_si256(*src, 4) as __m256i;
+    *src = _mm256_srli_si256(*src, 4);
 }
 
 /// Predictor12: ClampedAddSubtractFull.
