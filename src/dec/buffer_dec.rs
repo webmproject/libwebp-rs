@@ -543,7 +543,6 @@ mod tests {
     use std::ops::{Deref, DerefMut};
     use std::ptr;
 
-
     struct BufferGuard(WebPDecBuffer);
     impl BufferGuard {
         fn new() -> Self {

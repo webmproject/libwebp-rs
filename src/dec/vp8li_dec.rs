@@ -44,8 +44,8 @@ pub struct VP8LTransform {
 #[derive(Default)]
 pub struct VP8LMetadata {
     pub color_cache_size: c_int,
-    pub color_cache: VP8LColorCache,
-    pub saved_color_cache: VP8LColorCache, // for incremental
+    pub color_cache: Option<VP8LColorCache>,
+    pub saved_color_cache: Option<VP8LColorCache>, // for incremental
 
     pub huffman_mask: c_int,
     pub huffman_subsample_bits: c_int,
@@ -105,7 +105,6 @@ pub struct VP8LDecoder {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use googletest::prelude::*;
 

@@ -893,7 +893,6 @@ mod tests {
     use std::ffi::CStr;
     use std::ptr;
 
-
     #[gtest]
     fn test_vp8_reset_proba() {
         let mut proba = VP8Proba {

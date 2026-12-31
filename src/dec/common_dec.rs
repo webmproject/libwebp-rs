@@ -83,7 +83,6 @@ pub const MAX_HUFF_IMAGE_SIZE: usize = 2600;
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use googletest::prelude::*;
 

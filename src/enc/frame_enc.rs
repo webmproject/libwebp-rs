@@ -833,8 +833,9 @@ fn init_bit_writers(enc: &mut VP8Encoder) -> c_int {
         };
     }
     if ok == 0 {
+        let num_parts = enc.num_parts as usize;
         unsafe {
-            vp8_enc_free_bit_writers(enc); // malloc error occurred
+            vp8_enc_free_bit_writers(&mut enc.bw, &mut enc.parts[..num_parts]); // malloc error occurred
             return webp_encoding_set_error(enc.pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
         }
     }
@@ -870,8 +871,9 @@ fn post_loop_finalize(it: &mut VP8EncIterator, mut ok: c_int) -> c_int {
         vp8_adjust_filter_strength(it); // ...and store filter stats.
     } else {
         // Something bad happened -> need to do some memory cleanup.
+        let num_parts = enc.num_parts as usize;
         unsafe {
-            vp8_enc_free_bit_writers(enc);
+            vp8_enc_free_bit_writers(&mut enc.bw, &mut enc.parts[..num_parts]);
             return webp_encoding_set_error(enc.pic, WebPEncodingError::Vp8EncErrorOutOfMemory);
         }
     }

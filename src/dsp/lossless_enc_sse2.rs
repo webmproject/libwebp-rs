@@ -359,44 +359,49 @@ unsafe fn add_vector_eq_sse2(
 // Entropy
 
 #[cfg(all(target_feature = "sse2", not(feature = "webp_have_slow_clz_ctz")))]
-unsafe fn combined_shannon_entropy_sse2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
-    unsafe {
-        let mut retval: u64 = 0;
-        let mut sum_x: u32 = 0;
-        let mut sum_xy: u32 = 0;
-        let zero = _mm_setzero_si128();
+#[target_feature(enable = "sse2")]
+fn combined_shannon_entropy_sse2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
+    let mut retval: u64 = 0;
+    let mut sum_x: u32 = 0;
+    let mut sum_xy: u32 = 0;
+    let zero = _mm_setzero_si128();
 
-        for i in (0..256).step_by(16) {
-            let x0 = _mm_loadu_si128(x.as_ptr().add(i + 0).cast());
-            let y0 = _mm_loadu_si128(y.as_ptr().add(i + 0).cast());
-            let x1 = _mm_loadu_si128(x.as_ptr().add(i + 4).cast());
-            let y1 = _mm_loadu_si128(y.as_ptr().add(i + 4).cast());
-            let x2 = _mm_loadu_si128(x.as_ptr().add(i + 8).cast());
-            let y2 = _mm_loadu_si128(y.as_ptr().add(i + 8).cast());
-            let x3 = _mm_loadu_si128(x.as_ptr().add(i + 12).cast());
-            let y3 = _mm_loadu_si128(y.as_ptr().add(i + 12).cast());
-            let x4 = _mm_packs_epi16(_mm_packs_epi32(x0, x1), _mm_packs_epi32(x2, x3));
-            let y4 = _mm_packs_epi16(_mm_packs_epi32(y0, y1), _mm_packs_epi32(y2, y3));
-            let mx = _mm_movemask_epi8(_mm_cmpgt_epi8(x4, zero));
-            let mut my = _mm_movemask_epi8(_mm_cmpgt_epi8(y4, zero)) | mx;
-            while my != 0 {
-                let j = BitsCtz(my as u32);
-                let mut xy: u32 = 0;
-                if ((mx >> j) & 1) != 0 {
-                    let x_val = x[i + j as usize];
-                    sum_xy = sum_xy.wrapping_add(x_val);
-                    retval = retval.wrapping_add(vp8l_fast_s_log2(x_val));
-                }
-                xy = x[i + j as usize].wrapping_add(y[i + j as usize]);
-                sum_x = sum_x.wrapping_add(xy);
-                retval = retval.wrapping_add(vp8l_fast_s_log2(xy));
-                my &= my - 1;
+    for i in (0..256).step_by(16) {
+        // SAFETY: `x` and `y` are `&[u32; 256]` and `i` is one of 0, 16, ..., 240.
+        // - `.add(i + k)` for `k` in {0, 4, 8, 12}: `i + k <= 252`, so the result
+        //   stays within the 256-element array the pointer was derived from.
+        // - `_mm_loadu_si128`: reads 16 bytes, i.e. the initialized `u32` elements
+        //   `i + k..i + k + 4` with `i + k + 4 <= 256`; no alignment is required.
+        let (x0, y0, x1, y1, x2, y2, x3, y3) = unsafe {
+            (
+                _mm_loadu_si128(x.as_ptr().add(i).cast()),
+                _mm_loadu_si128(y.as_ptr().add(i).cast()),
+                _mm_loadu_si128(x.as_ptr().add(i + 4).cast()),
+                _mm_loadu_si128(y.as_ptr().add(i + 4).cast()),
+                _mm_loadu_si128(x.as_ptr().add(i + 8).cast()),
+                _mm_loadu_si128(y.as_ptr().add(i + 8).cast()),
+                _mm_loadu_si128(x.as_ptr().add(i + 12).cast()),
+                _mm_loadu_si128(y.as_ptr().add(i + 12).cast()),
+            )
+        };
+        let x4 = _mm_packs_epi16(_mm_packs_epi32(x0, x1), _mm_packs_epi32(x2, x3));
+        let y4 = _mm_packs_epi16(_mm_packs_epi32(y0, y1), _mm_packs_epi32(y2, y3));
+        let mx = _mm_movemask_epi8(_mm_cmpgt_epi8(x4, zero));
+        let mut my = _mm_movemask_epi8(_mm_cmpgt_epi8(y4, zero)) | mx;
+        while my != 0 {
+            let j = BitsCtz(my as u32);
+            if ((mx >> j) & 1) != 0 {
+                let x_val = x[i + j as usize];
+                sum_xy = sum_xy.wrapping_add(x_val);
+                retval = retval.wrapping_add(vp8l_fast_s_log2(x_val));
             }
+            let xy = x[i + j as usize].wrapping_add(y[i + j as usize]);
+            sum_x = sum_x.wrapping_add(xy);
+            retval = retval.wrapping_add(vp8l_fast_s_log2(xy));
+            my &= my - 1;
         }
-        retval =
-            vp8l_fast_s_log2(sum_x).wrapping_add(vp8l_fast_s_log2(sum_xy)).wrapping_sub(retval);
-        retval
     }
+    vp8l_fast_s_log2(sum_x).wrapping_add(vp8l_fast_s_log2(sum_xy)).wrapping_sub(retval)
 }
 
 //------------------------------------------------------------------------------

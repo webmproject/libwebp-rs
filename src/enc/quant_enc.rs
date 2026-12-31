@@ -1222,7 +1222,7 @@ fn get_cost_mode_i4(it: *mut VP8EncIterator, modes: *const u8) -> *const u16 {
         } else {
             *modes.add(((*it).i4 - 4) as usize) as usize
         };
-        &VP8FixedCostsI4[top][left][0]
+        VP8FixedCostsI4[top][left].as_ptr()
     }
 }
 
@@ -1522,7 +1522,7 @@ fn refine_using_distortion(
                     let ref_: *mut u8 = (*it).yuv_p.add(VP8I4ModeOffsets[mode as usize] as usize);
                     let score = VP8SSE4x4.expect("VP8SSE4x4 must be set")(src, ref_) as ScoreT
                         * RD_DISTO_MULT as ScoreT
-                        + mode_costs.add(mode as usize) as ScoreT * lambda_d_i4 as ScoreT;
+                        + *mode_costs.add(mode as usize) as ScoreT * lambda_d_i4 as ScoreT;
                     if score < best_i4_score {
                         best_i4_mode = mode;
                         best_i4_score = score;
@@ -1645,15 +1645,21 @@ mod tests {
     use googletest::prelude::*;
 
     use crate::dec::{NUM_BANDS, NUM_CTX, NUM_PROBAS, NUM_TYPES};
+    use crate::dsp::{VP8EncDspInit, BPS};
     use crate::enc::quant_enc::{
         add_score, copy_score, expand_matrix, init_score, quality_to_compression,
-        quality_to_jpeg_compression, segments_are_equivalent, setup_filter_strength,
-        setup_matrices, simplify_segments, vp8_set_segment_params,
+        quality_to_jpeg_compression, refine_using_distortion, segments_are_equivalent,
+        setup_filter_strength, setup_matrices, simplify_segments, vp8_make_chroma8_preds,
+        vp8_make_luma16_preds, vp8_set_segment_params,
     };
     use crate::enc::vp8i_enc::{
-        VP8EncFilterHeader, VP8Encoder, VP8MBInfo, VP8ModeScore, MAX_VARIABLE_LEVEL,
+        VP8EncFilterHeader, VP8EncIterator, VP8Encoder, VP8MBInfo, VP8ModeScore, MAX_COST,
+        MAX_VARIABLE_LEVEL,
     };
-    use crate::enc::{VP8MBInfoSize, VP8Matrix, VP8SegmentInfo};
+    use crate::enc::{
+        vp8_iterator_init, VP8FixedCostsI4, VP8MBInfoSize, VP8Matrix, VP8SegmentInfo,
+    };
+    use crate::enc::{U_OFF_ENC, Y_OFF_ENC};
     use crate::webp::encode::WebPConfig;
     use libc::{c_double, c_float, c_int};
     use std::mem::MaybeUninit;
@@ -2887,5 +2893,116 @@ mod tests {
         want_score.nz = 15;
 
         verify_eq!(score1, score2)
+    }
+
+    fn run_refine_using_distortion_case(
+        initial_mb_type: VP8MBInfoSize,
+        neighbor_mode: u8,
+        try_both_modes: c_int,
+        fill_yuv_in: impl FnOnce(*mut u8),
+    ) -> (VP8ModeScore, VP8MBInfoSize) {
+        // SAFETY: `VP8EncDspInit` initializes global DSP function pointers before test calls.
+        unsafe { VP8EncDspInit() };
+
+        // SAFETY: All-zero bit-pattern is valid for `WebPConfig`.
+        let mut config: WebPConfig = unsafe { MaybeUninit::zeroed().assume_init() };
+        config.sns_strength = 0;
+
+        // SAFETY: All-zero bit-pattern is valid for `VP8Encoder`.
+        let mut enc: VP8Encoder = unsafe { MaybeUninit::zeroed().assume_init() };
+        enc.config = &config;
+        enc.mb_w = 1;
+        enc.mb_h = 1;
+        enc.preds_w = 4 * enc.mb_w + 1;
+        enc.num_parts = 1;
+        enc.segment_hdr.num_segments = 1;
+        enc.mb_header_limit = 100_000;
+
+        let mut mb_infos = [VP8MBInfo::default(), VP8MBInfo::default()];
+        mb_infos[0].set_type(initial_mb_type);
+        // +1 trailing byte keeps the final `offset(preds_w)` in `vp8_set_intra{16,4}_mode`
+        // within one-past-the-end (offset 26 when `preds_w == 5`, `mb_h == 1`).
+        let mut preds = vec![neighbor_mode; (enc.preds_w * (4 * enc.mb_h + 1) + 1) as usize];
+        let mut nz = [0u32; 3];
+        let mut y_top = [127u8; 32];
+
+        enc.mb_info = mb_infos.as_mut_ptr();
+        // SAFETY: `preds` has `(4 * mb_w + 1) * (4 * mb_h + 1) + 1` elements, so offsetting past
+        // the first border row and left border column leaves valid `-preds_w` and `-1` neighbors
+        // plus 1 trailing byte for `vp8_set_intra{16,4}_mode`'s final `offset(preds_w)`.
+        enc.preds = unsafe { preds.as_mut_ptr().add(1 + enc.preds_w as usize) };
+        // SAFETY: `nz` has 3 elements, so `add(1)` leaves valid `offset(-1)` and `[0]`.
+        enc.nz = unsafe { nz.as_mut_ptr().add(1) };
+        enc.y_top = y_top.as_mut_ptr();
+        // SAFETY: `y_top` has 32 bytes (16 Y + 16 UV).
+        enc.uv_top = unsafe { enc.y_top.add(16) };
+
+        vp8_set_segment_params(&mut enc, 90.0);
+        enc.dqm[0].i4_penalty = 0;
+
+        // SAFETY: All-zero bit-pattern is valid for `VP8EncIterator`.
+        let mut it: VP8EncIterator = unsafe { MaybeUninit::zeroed().assume_init() };
+        // SAFETY: `enc` and all its backing buffers outlive `it`.
+        unsafe { vp8_iterator_init(&mut enc, &mut it) };
+
+        // SAFETY: `it.y_left` has addressable offsets `[-1..16)` inside `it.yuv_left_mem`, and
+        // `it.yuv_in` points to `YUV_SIZE_ENC` bytes inside `it.yuv_mem`.
+        unsafe {
+            std::ptr::write_bytes(it.y_left.offset(-1), 127, 17);
+            std::ptr::write_bytes(it.yuv_in, 127, crate::enc::YUV_SIZE_ENC);
+        }
+        fill_yuv_in(it.yuv_in);
+        // SAFETY: `it` is initialized and all top, left, and `yuv_in` buffers are populated.
+        unsafe {
+            vp8_make_luma16_preds(&mut it);
+            vp8_make_chroma8_preds(&mut it);
+        }
+
+        let mut rd = VP8ModeScore::default();
+        refine_using_distortion(&mut it, try_both_modes, 0, &mut rd);
+
+        (rd, mb_infos[0].type_())
+    }
+
+    #[gtest]
+    fn test_refine_using_distortion_derefs_mode_costs() -> Result<()> {
+        // Case 1: try_both_modes = 0, Intra4 forced (mb.type_ == 0), uniform 127 input/border.
+        // Initialize all border and macroblock prediction modes to mode 8 (B_HD_PRED), where
+        // VP8FixedCostsI4[8][8] is minimized at mode 8 (cost 203) rather than mode 0 (cost 968).
+        // All 10 Intra4 predictions produce 127 (SSE == 0), so mode selection depends solely on
+        // `*mode_costs.add(mode)`. Without dereferencing `mode_costs`, mode 0 (lowest pointer
+        // address) is chosen instead of mode 8, and `rd.score` reflects `.rodata` pointer values.
+        const NEIGHBOR_MODE: u8 = 8;
+        let (rd, mb_type) = run_refine_using_distortion_case(0, NEIGHBOR_MODE, 0, |_| {});
+
+        let want_mode = NEIGHBOR_MODE;
+        let want_cost = VP8FixedCostsI4[NEIGHBOR_MODE as usize][NEIGHBOR_MODE as usize]
+            [want_mode as usize] as i64;
+        verify_eq!(rd.modes_i4, [want_mode; 16])?;
+        verify_eq!(rd.score, 16 * want_cost * 11)?;
+        verify_eq!(mb_type, 0)?;
+
+        // Case 2: try_both_modes = 1 (method >= 2) with a sharp horizontal step edge where Intra4
+        // easily beats Intra16. Without dereferencing `mode_costs`, `score_i4` adds
+        // `pointer_addr * 11 >= best_score` on sub-block 0 and always bails out to Intra16.
+        let (rd_both, mb_type_both) = run_refine_using_distortion_case(1, 0, 1, |yuv_in| {
+            // SAFETY: `yuv_in` points to `YUV_SIZE_ENC` (`16 * BPS`) bytes inside `it.yuv_mem`
+            // with `Y_OFF_ENC == 0`, `U_OFF_ENC == 16`, and `BPS == 32`, so row writes stay in
+            // bounds and `U_OFF_ENC..U_OFF_ENC + 16` covers U (8 bytes) and V (8 bytes).
+            unsafe {
+                for row in 0..16 {
+                    let val = if row < 4 { 127 } else { 255 };
+                    std::ptr::write_bytes(yuv_in.add(Y_OFF_ENC + row * BPS as usize), val, 16);
+                }
+                for row in 0..8 {
+                    std::ptr::write_bytes(yuv_in.add(U_OFF_ENC + row * BPS as usize), 128, 16);
+                }
+            }
+        });
+
+        verify_eq!(mb_type_both, 0)?;
+        verify_lt!(rd_both.score, MAX_COST)?;
+
+        Ok(())
     }
 }

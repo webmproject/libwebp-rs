@@ -223,6 +223,8 @@ pub type VP8MBInfoSize = u32;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VP8MBInfo(pub VP8MBInfoSize);
 
+// This could be shortened with the `bitfield` crate, but manual accessors avoid
+// an extra crate dependency.
 impl VP8MBInfo {
     #[inline]
     pub fn type_(&self) -> VP8MBInfoSize {
@@ -600,6 +602,31 @@ mod tests {
         verify_eq!(1, value.uv_mode())?;
         verify_eq!(1, value.skip())?;
         verify_eq!(2, value.segment())?;
+
+        let mut built = VP8MBInfo::default();
+        built.set_type(3);
+        built.set_uv_mode(1);
+        built.set_skip(1);
+        built.set_segment(2);
+        built.set_alpha(161);
+        verify_eq!(built, value)?;
+
+        // Overwriting a field masks extra high bits and leaves neighbor fields intact.
+        built.set_type(0b1101);
+        verify_eq!(built, VP8MBInfo(0xa155))?;
+        built.set_uv_mode(0b1110);
+        verify_eq!(built, VP8MBInfo(0xa159))?;
+        built.set_skip(0b10);
+        verify_eq!(built, VP8MBInfo(0xa149))?;
+        built.set_segment(0b1101);
+        verify_eq!(built, VP8MBInfo(0xa129))?;
+        built.set_alpha(0x42);
+        verify_eq!(built, VP8MBInfo(0x4229))?;
+        verify_eq!(1, built.type_())?;
+        verify_eq!(2, built.uv_mode())?;
+        verify_eq!(0, built.skip())?;
+        verify_eq!(1, built.segment())?;
+        verify_eq!(0x42, built.alpha())?;
 
         Ok(())
     }

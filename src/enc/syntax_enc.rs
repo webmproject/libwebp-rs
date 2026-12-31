@@ -361,12 +361,18 @@ fn generate_partition0(enc: &mut VP8Encoder) -> c_int {
 }
 
 /// Release memory allocated for bit-writing in vp8_enc_loop & seq.
-pub unsafe fn vp8_enc_free_bit_writers(enc: *mut VP8Encoder) {
-    let enc = unsafe { &mut *enc };
+///
+/// # Safety
+/// - `bw` and each element of `parts` must have a `buf` pointer that is either null or was
+///   allocated via `webp_safe_malloc`/`webp_safe_calloc` and has not yet been freed.
+/// - All non-null `buf` pointers across `bw` and `parts` must be distinct (not aliased with
+///   each other or with any other owner that will use or free them).
+pub unsafe fn vp8_enc_free_bit_writers(bw: &mut VP8BitWriter, parts: &mut [VP8BitWriter]) {
+    // SAFETY: `bw` and each element of `parts` have valid, distinct `buf` pointers per `# Safety`.
     unsafe {
-        vp8_bit_writer_wipe_out(&mut enc.bw);
-        for p in 0..enc.num_parts {
-            vp8_bit_writer_wipe_out(&mut enc.parts[p as usize]);
+        vp8_bit_writer_wipe_out(bw);
+        for part in parts {
+            vp8_bit_writer_wipe_out(part);
         }
     }
 }

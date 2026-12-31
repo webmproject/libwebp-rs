@@ -301,112 +301,96 @@ fn flip_sign_bit4(
 }
 
 /// input/output is uint8_t
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn get_not_hev_sse2(
-    p1: &__m128i,
-    p0: &__m128i,
-    q0: &__m128i,
-    q1: &__m128i,
+#[target_feature(enable = "sse2")]
+fn get_not_hev_sse2(
+    p1: __m128i,
+    p0: __m128i,
+    q0: __m128i,
+    q1: __m128i,
     hev_thresh: c_int,
-    not_hev: &mut __m128i,
-) {
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let t_1 = mm_abs(*p1, *p0);
-        let t_2 = mm_abs(*q1, *q0);
+) -> __m128i {
+    let zero = _mm_setzero_si128();
+    let t_1 = mm_abs(p1, p0);
+    let t_2 = mm_abs(q1, q0);
 
-        let h = _mm_set1_epi8(hev_thresh as i8);
-        let t_max = _mm_max_epu8(t_1, t_2);
+    let h = _mm_set1_epi8(hev_thresh as i8);
+    let t_max = _mm_max_epu8(t_1, t_2);
 
-        let t_max_h = _mm_subs_epu8(t_max, h);
-        *not_hev = _mm_cmpeq_epi8(t_max_h, zero); // not_hev <= t1 && not_hev <= t2
-    }
+    let t_max_h = _mm_subs_epu8(t_max, h);
+    _mm_cmpeq_epi8(t_max_h, zero) // not_hev <= t1 && not_hev <= t2
 }
 
 /// input pixels are int8_t
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn get_base_delta_sse2(
-    p1: &__m128i,
-    p0: &__m128i,
-    q0: &__m128i,
-    q1: &__m128i,
-    delta: &mut __m128i,
-) {
-    unsafe {
-        // beware of addition order, for saturation!
-        let p1_q1 = _mm_subs_epi8(*p1, *q1); // p1 - q1
-        let q0_p0 = _mm_subs_epi8(*q0, *p0); // q0 - p0
-        let s1 = _mm_adds_epi8(p1_q1, q0_p0); // p1 - q1 + 1 * (q0 - p0)
-        let s2 = _mm_adds_epi8(q0_p0, s1); // p1 - q1 + 2 * (q0 - p0)
-        let s3 = _mm_adds_epi8(q0_p0, s2); // p1 - q1 + 3 * (q0 - p0)
-        *delta = s3;
-    }
+#[target_feature(enable = "sse2")]
+fn get_base_delta_sse2(p1: __m128i, p0: __m128i, q0: __m128i, q1: __m128i) -> __m128i {
+    // beware of addition order, for saturation!
+    let p1_q1 = _mm_subs_epi8(p1, q1); // p1 - q1
+    let q0_p0 = _mm_subs_epi8(q0, p0); // q0 - p0
+    let s1 = _mm_adds_epi8(p1_q1, q0_p0); // p1 - q1 + 1 * (q0 - p0)
+    let s2 = _mm_adds_epi8(q0_p0, s1); // p1 - q1 + 2 * (q0 - p0)
+    _mm_adds_epi8(q0_p0, s2) // p1 - q1 + 3 * (q0 - p0)
 }
 
 /// input and output are int8_t
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn do_simple_filter_sse2(p0: &mut __m128i, q0: &mut __m128i, fl: &__m128i) {
-    unsafe {
-        let k3 = _mm_set1_epi8(3);
-        let k4 = _mm_set1_epi8(4);
-        let v3 = signed_shift_8b_sse2(_mm_adds_epi8(*fl, k3)); // v3 >> 3
-        let v4 = signed_shift_8b_sse2(_mm_adds_epi8(*fl, k4)); // v4 >> 3
-        *q0 = _mm_subs_epi8(*q0, v4); // q0 -= v4
-        *p0 = _mm_adds_epi8(*p0, v3); // p0 += v3
-    }
+#[target_feature(enable = "sse2")]
+fn do_simple_filter_sse2(p0: &mut __m128i, q0: &mut __m128i, fl: __m128i) {
+    let k3 = _mm_set1_epi8(3);
+    let k4 = _mm_set1_epi8(4);
+    let v3 = signed_shift_8b_sse2(_mm_adds_epi8(fl, k3)); // v3 >> 3
+    let v4 = signed_shift_8b_sse2(_mm_adds_epi8(fl, k4)); // v4 >> 3
+    *q0 = _mm_subs_epi8(*q0, v4); // q0 -= v4
+    *p0 = _mm_adds_epi8(*p0, v3); // p0 += v3
 }
 
 /// Updates values of 2 pixels at MB edge during complex filtering.
 /// Update operations:
 /// q = q - delta and p = p + delta; where delta = [(a_hi >> 7), (a_lo >> 7)]
 /// Pixels 'pi' and 'qi' are int8_t on input, uint8_t on output (sign flip).
-#[inline(always)]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn update2_pixels_sse2(
-    pi: &mut __m128i,
-    qi: &mut __m128i,
-    a0_lo: &__m128i,
-    a0_hi: &__m128i,
-) {
-    unsafe {
-        let a1_lo = _mm_srai_epi16(*a0_lo, 7);
-        let a1_hi = _mm_srai_epi16(*a0_hi, 7);
-        let delta = _mm_packs_epi16(a1_lo, a1_hi);
-        let sign_bit = _mm_set1_epi8(0x80u8 as i8);
-        *pi = _mm_adds_epi8(*pi, delta);
-        *qi = _mm_subs_epi8(*qi, delta);
-        flip_sign_bit2(pi, qi, &sign_bit);
-    }
+#[target_feature(enable = "sse2")]
+fn update2_pixels_sse2(pi: &mut __m128i, qi: &mut __m128i, a0_lo: __m128i, a0_hi: __m128i) {
+    let a1_lo = _mm_srai_epi16(a0_lo, 7);
+    let a1_hi = _mm_srai_epi16(a0_hi, 7);
+    let delta = _mm_packs_epi16(a1_lo, a1_hi);
+    let sign_bit = _mm_set1_epi8(0x80u8 as i8);
+    *pi = _mm_adds_epi8(*pi, delta);
+    *qi = _mm_subs_epi8(*qi, delta);
+    flip_sign_bit2(pi, qi, &sign_bit);
 }
 
 /// input pixels are uint8_t
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn needs_filter_sse2(
-    p1: &__m128i,
-    p0: &__m128i,
-    q0: &__m128i,
-    q1: &__m128i,
+#[target_feature(enable = "sse2")]
+fn needs_filter_sse2(
+    p1: __m128i,
+    p0: __m128i,
+    q0: __m128i,
+    q1: __m128i,
     thresh: c_int,
-    mask: &mut __m128i,
-) {
-    unsafe {
-        let m_thresh = _mm_set1_epi8(thresh as i8);
-        let t1 = mm_abs(*p1, *q1); // abs(p1 - q1)
-        let fe = _mm_set1_epi8(0xFEu8 as i8);
-        let t2 = _mm_and_si128(t1, fe); // set lsb of each byte to zero
-        let t3 = _mm_srli_epi16(t2, 1); // abs(p1 - q1) / 2
+) -> __m128i {
+    let m_thresh = _mm_set1_epi8(thresh as i8);
+    let t1 = mm_abs(p1, q1); // abs(p1 - q1)
+    let fe = _mm_set1_epi8(0xFEu8 as i8);
+    let t2 = _mm_and_si128(t1, fe); // set lsb of each byte to zero
+    let t3 = _mm_srli_epi16(t2, 1); // abs(p1 - q1) / 2
 
-        let t4 = mm_abs(*p0, *q0); // abs(p0 - q0)
-        let t5 = _mm_adds_epu8(t4, t4); // abs(p0 - q0) * 2
-        let t6 = _mm_adds_epu8(t5, t3); // abs(p0-q0)*2 + abs(p1-q1)/2
+    let t4 = mm_abs(p0, q0); // abs(p0 - q0)
+    let t5 = _mm_adds_epu8(t4, t4); // abs(p0 - q0) * 2
+    let t6 = _mm_adds_epu8(t5, t3); // abs(p0-q0)*2 + abs(p1-q1)/2
 
-        let t7 = _mm_subs_epu8(t6, m_thresh); // mask <= m_thresh
-        *mask = _mm_cmpeq_epi8(t7, _mm_setzero_si128());
-    }
+    let t7 = _mm_subs_epu8(t6, m_thresh); // mask <= m_thresh
+    _mm_cmpeq_epi8(t7, _mm_setzero_si128())
 }
 
 //------------------------------------------------------------------------------
@@ -423,19 +407,17 @@ unsafe fn do_filter2_sse2(
     thresh: c_int,
 ) {
     unsafe {
-        let mut a = _mm_setzero_si128();
-        let mut mask = _mm_setzero_si128();
         let sign_bit = _mm_set1_epi8(0x80u8 as i8);
         // convert p1/q1 to int8_t (for GetBaseDelta_SSE2)
         let p1s = _mm_xor_si128(*p1, sign_bit);
         let q1s = _mm_xor_si128(*q1, sign_bit);
 
-        needs_filter_sse2(p1, p0, q0, q1, thresh, &mut mask);
+        let mask = needs_filter_sse2(*p1, *p0, *q0, *q1, thresh);
 
         flip_sign_bit2(p0, q0, &sign_bit);
-        get_base_delta_sse2(&p1s, p0, q0, &q1s, &mut a);
-        a = _mm_and_si128(a, mask); // mask filter values we don't care about
-        do_simple_filter_sse2(p0, q0, &a);
+        let a = get_base_delta_sse2(p1s, *p0, *q0, q1s);
+        let a = _mm_and_si128(a, mask); // mask filter values we don't care about
+        do_simple_filter_sse2(p0, q0, a);
         flip_sign_bit2(p0, q0, &sign_bit);
     }
 }
@@ -457,13 +439,12 @@ unsafe fn do_filter4_sse2(
         let k64 = _mm_set1_epi8(64);
         let k3 = _mm_set1_epi8(3);
         let k4 = _mm_set1_epi8(4);
-        let mut not_hev = _mm_setzero_si128();
         let mut t1 = _mm_setzero_si128();
         let mut t2 = _mm_setzero_si128();
         let mut t3 = _mm_setzero_si128();
 
         // compute hev mask
-        get_not_hev_sse2(p1, p0, q0, q1, hev_thresh, &mut not_hev);
+        let not_hev = get_not_hev_sse2(*p1, *p0, *q0, *q1, hev_thresh);
 
         // convert to signed values
         flip_sign_bit4(p1, p0, q0, q1, &sign_bit);
@@ -510,21 +491,19 @@ unsafe fn do_filter6_sse2(
     unsafe {
         let zero = _mm_setzero_si128();
         let sign_bit = _mm_set1_epi8(0x80u8 as i8);
-        let mut a = _mm_setzero_si128();
-        let mut not_hev = _mm_setzero_si128();
 
         // compute hev mask
-        get_not_hev_sse2(p1, p0, q0, q1, hev_thresh, &mut not_hev);
+        let not_hev = get_not_hev_sse2(*p1, *p0, *q0, *q1, hev_thresh);
 
         flip_sign_bit4(p1, p0, q0, q1, &sign_bit);
         flip_sign_bit2(p2, q2, &sign_bit);
-        get_base_delta_sse2(p1, p0, q0, q1, &mut a);
+        let a = get_base_delta_sse2(*p1, *p0, *q0, *q1);
 
         {
             // do simple filter on pixels with hev
             let m = _mm_andnot_si128(not_hev, *mask);
             let f = _mm_and_si128(a, m);
-            do_simple_filter_sse2(p0, q0, &f);
+            do_simple_filter_sse2(p0, q0, f);
         }
 
         {
@@ -550,9 +529,9 @@ unsafe fn do_filter6_sse2(
             let a0_lo = _mm_add_epi16(a1_lo, f9_lo); // Filter * 27 + 63
             let a0_hi = _mm_add_epi16(a1_hi, f9_hi); // Filter * 27 + 63
 
-            update2_pixels_sse2(p2, q2, &a2_lo, &a2_hi);
-            update2_pixels_sse2(p1, q1, &a1_lo, &a1_hi);
-            update2_pixels_sse2(p0, q0, &a0_lo, &a0_hi);
+            update2_pixels_sse2(p2, q2, a2_lo, a2_hi);
+            update2_pixels_sse2(p1, q1, a1_lo, a1_hi);
+            update2_pixels_sse2(p0, q0, a0_lo, a0_hi);
         }
     }
 }
@@ -884,8 +863,7 @@ unsafe fn complex_mask_sse2(
         let it = _mm_set1_epi8(ithresh as i8);
         let diff = _mm_subs_epu8(*mask, it);
         let thresh_mask = _mm_cmpeq_epi8(diff, _mm_setzero_si128());
-        let mut filter_mask = _mm_setzero_si128();
-        needs_filter_sse2(p1, p0, q0, q1, thresh, &mut filter_mask);
+        let filter_mask = needs_filter_sse2(*p1, *p0, *q0, *q1, thresh);
         *mask = _mm_and_si128(thresh_mask, filter_mask);
     }
 }

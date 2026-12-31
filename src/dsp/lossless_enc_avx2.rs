@@ -365,49 +365,54 @@ unsafe fn add_vector_eq_avx2(
     not(feature = "webp_have_slow_clz_ctz")
 ))]
 #[target_feature(enable = "avx2")]
-unsafe fn combined_shannon_entropy_avx2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
-    unsafe {
-        let mut retval: u64 = 0;
-        let mut sum_x: u32 = 0;
-        let mut sum_xy: u32 = 0;
-        let zero = _mm256_setzero_si256();
+fn combined_shannon_entropy_avx2(x: &[u32; 256], y: &[u32; 256]) -> u64 {
+    let mut retval: u64 = 0;
+    let mut sum_x: u32 = 0;
+    let mut sum_xy: u32 = 0;
+    let zero = _mm256_setzero_si256();
 
-        for i in (0..256).step_by(32) {
-            let x0 = _mm256_loadu_si256(&x[i + 0] as *const _ as *const __m256i);
-            let y0 = _mm256_loadu_si256(&y[i + 0] as *const _ as *const __m256i);
-            let x1 = _mm256_loadu_si256(&x[i + 8] as *const _ as *const __m256i);
-            let y1 = _mm256_loadu_si256(&y[i + 8] as *const _ as *const __m256i);
-            let x2 = _mm256_loadu_si256(&x[i + 16] as *const _ as *const __m256i);
-            let y2 = _mm256_loadu_si256(&y[i + 16] as *const _ as *const __m256i);
-            let x3 = _mm256_loadu_si256(&x[i + 24] as *const _ as *const __m256i);
-            let y3 = _mm256_loadu_si256(&y[i + 24] as *const _ as *const __m256i);
+    for i in (0..256).step_by(32) {
+        // SAFETY: `x` and `y` are `&[u32; 256]` and `i` is one of 0, 32, ..., 224.
+        // - `.add(i + k)` for `k` in {0, 8, 16, 24}: `i + k <= 248`, so the result
+        //   stays within the 256-element array the pointer was derived from.
+        // - `_mm256_loadu_si256`: reads 32 bytes, i.e. the initialized `u32` elements
+        //   `i + k..i + k + 8` with `i + k + 8 <= 256`; no alignment is required.
+        let (x0, y0, x1, y1, x2, y2, x3, y3) = unsafe {
+            (
+                _mm256_loadu_si256(x.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(y.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(x.as_ptr().add(i + 8).cast()),
+                _mm256_loadu_si256(y.as_ptr().add(i + 8).cast()),
+                _mm256_loadu_si256(x.as_ptr().add(i + 16).cast()),
+                _mm256_loadu_si256(y.as_ptr().add(i + 16).cast()),
+                _mm256_loadu_si256(x.as_ptr().add(i + 24).cast()),
+                _mm256_loadu_si256(y.as_ptr().add(i + 24).cast()),
+            )
+        };
 
-            let x4 = _mm256_packs_epi16(_mm256_packs_epi32(x0, x1), _mm256_packs_epi32(x2, x3));
-            let y4 = _mm256_packs_epi16(_mm256_packs_epi32(y0, y1), _mm256_packs_epi32(y2, y3));
-            // Packed pixels are actually in order: ... 17 16 12 11 10 9 8 3 2 1 0
-            let x5 = _mm256_permutevar8x32_epi32(x4, _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0));
-            let y5 = _mm256_permutevar8x32_epi32(y4, _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0));
+        let x4 = _mm256_packs_epi16(_mm256_packs_epi32(x0, x1), _mm256_packs_epi32(x2, x3));
+        let y4 = _mm256_packs_epi16(_mm256_packs_epi32(y0, y1), _mm256_packs_epi32(y2, y3));
+        // Packed pixels are actually in order: ... 17 16 12 11 10 9 8 3 2 1 0
+        let x5 = _mm256_permutevar8x32_epi32(x4, _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0));
+        let y5 = _mm256_permutevar8x32_epi32(y4, _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0));
 
-            let mx = _mm256_movemask_epi8(_mm256_cmpgt_epi8(x5, zero)) as u32;
-            let mut my = (_mm256_movemask_epi8(_mm256_cmpgt_epi8(y5, zero)) as u32) | mx;
+        let mx = _mm256_movemask_epi8(_mm256_cmpgt_epi8(x5, zero)) as u32;
+        let mut my = (_mm256_movemask_epi8(_mm256_cmpgt_epi8(y5, zero)) as u32) | mx;
 
-            while my != 0 {
-                let j = BitsCtz(my);
-                if ((mx >> j) & 1) != 0 {
-                    let x_val = x[i + j as usize];
-                    sum_xy = sum_xy.wrapping_add(x_val);
-                    retval = retval.wrapping_add(vp8l_fast_s_log2(x_val));
-                }
-                let xy = x[i + j as usize] + y[i + j as usize];
-                sum_x = sum_x.wrapping_add(xy);
-                retval = retval.wrapping_add(vp8l_fast_s_log2(xy));
-                my &= my - 1;
+        while my != 0 {
+            let j = BitsCtz(my);
+            if ((mx >> j) & 1) != 0 {
+                let x_val = x[i + j as usize];
+                sum_xy = sum_xy.wrapping_add(x_val);
+                retval = retval.wrapping_add(vp8l_fast_s_log2(x_val));
             }
+            let xy = x[i + j as usize].wrapping_add(y[i + j as usize]);
+            sum_x = sum_x.wrapping_add(xy);
+            retval = retval.wrapping_add(vp8l_fast_s_log2(xy));
+            my &= my - 1;
         }
-        retval =
-            vp8l_fast_s_log2(sum_x).wrapping_add(vp8l_fast_s_log2(sum_xy)).wrapping_sub(retval);
-        retval
     }
+    vp8l_fast_s_log2(sum_x).wrapping_add(vp8l_fast_s_log2(sum_xy)).wrapping_sub(retval)
 }
 
 //------------------------------------------------------------------------------

@@ -962,7 +962,6 @@ pub unsafe extern "C" fn WebPMuxNumChunks(
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use googletest::prelude::*;
 

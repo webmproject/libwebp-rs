@@ -36,48 +36,47 @@ use std::arch::x86_64::{
 /// R = (19077 * y             + 26149 * v - 14234) >> 6
 /// G = (19077 * y -  6419 * u - 13320 * v +  8708) >> 6
 /// B = (19077 * y + 33050 * u             - 17685) >> 6
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn convert_yuv444_to_rgb_sse41(
-    y0: &__m128i,
-    u0: &__m128i,
-    v0: &__m128i,
-    r: &mut __m128i,
-    g: &mut __m128i,
-    b: &mut __m128i,
-) {
-    unsafe {
-        let k19077 = _mm_set1_epi16(19077);
-        let k26149 = _mm_set1_epi16(26149);
-        let k14234 = _mm_set1_epi16(14234);
-        // 33050 doesn't fit in a signed short: only use this with unsigned arithmetic
-        let k33050 = _mm_set1_epi16(33050u16 as i16);
-        let k17685 = _mm_set1_epi16(17685);
-        let k6419 = _mm_set1_epi16(6419);
-        let k13320 = _mm_set1_epi16(13320);
-        let k8708 = _mm_set1_epi16(8708);
+#[target_feature(enable = "sse4.1")]
+fn convert_yuv444_to_rgb_sse41(
+    y0: __m128i,
+    u0: __m128i,
+    v0: __m128i,
+) -> (__m128i, __m128i, __m128i) {
+    let k19077 = _mm_set1_epi16(19077);
+    let k26149 = _mm_set1_epi16(26149);
+    let k14234 = _mm_set1_epi16(14234);
+    // 33050 doesn't fit in a signed short: only use this with unsigned arithmetic
+    let k33050 = _mm_set1_epi16(33050u16 as i16);
+    let k17685 = _mm_set1_epi16(17685);
+    let k6419 = _mm_set1_epi16(6419);
+    let k13320 = _mm_set1_epi16(13320);
+    let k8708 = _mm_set1_epi16(8708);
 
-        let y1 = _mm_mulhi_epu16(*y0, k19077);
+    let y1 = _mm_mulhi_epu16(y0, k19077);
 
-        let r0 = _mm_mulhi_epu16(*v0, k26149);
-        let r1 = _mm_sub_epi16(y1, k14234);
-        let r2 = _mm_add_epi16(r1, r0);
+    let r0 = _mm_mulhi_epu16(v0, k26149);
+    let r1 = _mm_sub_epi16(y1, k14234);
+    let r2 = _mm_add_epi16(r1, r0);
 
-        let g0 = _mm_mulhi_epu16(*u0, k6419);
-        let g1 = _mm_mulhi_epu16(*v0, k13320);
-        let g2 = _mm_add_epi16(y1, k8708);
-        let g3 = _mm_add_epi16(g0, g1);
-        let g4 = _mm_sub_epi16(g2, g3);
+    let g0 = _mm_mulhi_epu16(u0, k6419);
+    let g1 = _mm_mulhi_epu16(v0, k13320);
+    let g2 = _mm_add_epi16(y1, k8708);
+    let g3 = _mm_add_epi16(g0, g1);
+    let g4 = _mm_sub_epi16(g2, g3);
 
-        // be careful with the saturated *unsigned* arithmetic here!
-        let b0 = _mm_mulhi_epu16(*u0, k33050);
-        let b1 = _mm_adds_epu16(b0, y1);
-        let b2 = _mm_subs_epu16(b1, k17685);
+    // be careful with the saturated *unsigned* arithmetic here!
+    let b0 = _mm_mulhi_epu16(u0, k33050);
+    let b1 = _mm_adds_epu16(b0, y1);
+    let b2 = _mm_subs_epu16(b1, k17685);
 
-        // use logical shift for B2, which can be larger than 32767
-        *r = _mm_srai_epi16(r2, 6); // range: [-14234, 30815]
-        *g = _mm_srai_epi16(g4, 6); // range: [-10953, 27710]
-        *b = _mm_srli_epi16(b2, 6); // range: [0, 34238]
-    }
+    // use logical shift for B2, which can be larger than 32767
+    let r = _mm_srai_epi16(r2, 6); // range: [-14234, 30815]
+    let g = _mm_srai_epi16(g4, 6); // range: [-10953, 27710]
+    let b = _mm_srli_epi16(b2, 6); // range: [0, 34238]
+    (r, g, b)
 }
 
 /// Load the bytes into the *upper* part of 16b words. That's "<< 8", basically.
@@ -114,7 +113,7 @@ unsafe fn yuv444_to_rgb_sse41(
         let y0 = load_hi_16_sse41(y);
         let u0 = load_hi_16_sse41(u);
         let v0 = load_hi_16_sse41(v);
-        convert_yuv444_to_rgb_sse41(&y0, &u0, &v0, r, g, b);
+        (*r, *g, *b) = convert_yuv444_to_rgb_sse41(y0, u0, v0);
     }
 }
 
@@ -132,7 +131,7 @@ unsafe fn yuv420_to_rgb_sse41(
         let y0 = load_hi_16_sse41(y);
         let u0 = load_uv_hi_8_sse41(u);
         let v0 = load_uv_hi_8_sse41(v);
-        convert_yuv444_to_rgb_sse41(&y0, &u0, &v0, r, g, b);
+        (*r, *g, *b) = convert_yuv444_to_rgb_sse41(y0, u0, v0);
     }
 }
 

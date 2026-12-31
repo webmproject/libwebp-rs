@@ -571,9 +571,12 @@ unsafe fn dwebp_args(args: &[&CStr]) -> c_int {
     }
 
     if status != VP8StatusCode::Vp8StatusOk {
-        // SAFETY: `in_file.as_ptr()` is a valid NUL-terminated C string.
+        // SAFETY: `in_file_platform` is a valid NUL-terminated platform path
+        // string (`W_CHAR*`, backed by `in_file_wide` on Windows or `in_file`
+        // elsewhere) within a single live allocation of at most `isize::MAX`
+        // bytes, valid for reads and unmutated for this call.
         unsafe {
-            PrintWebPError(in_file.as_ptr(), status as c_int);
+            PrintWebPError(in_file_platform, status as c_int);
         }
         return EXIT_FAILURE;
     }

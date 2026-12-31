@@ -1566,7 +1566,6 @@ pub unsafe fn webpi_set_io_hooks(
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
 mod tests {
-
     use crate::dec::idec_dec::{
         DecState, WebPIAppend, WebPIDelete, WebPINewDecoder, WebPINewRGB, WebPINewYUV,
         WebPINewYUVA, WebPIUpdate,

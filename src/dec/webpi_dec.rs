@@ -149,7 +149,6 @@ pub struct WebPHeaderStructure<'data> {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use googletest::prelude::*;
 

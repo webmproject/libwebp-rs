@@ -1536,7 +1536,6 @@ pub unsafe extern "C" fn WebPDemuxReleaseChunkIterator(_iter: *mut WebPChunkIter
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use googletest::prelude::*;
 

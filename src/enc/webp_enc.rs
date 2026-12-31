@@ -499,7 +499,18 @@ pub unsafe extern "C" fn WebPEncode(config: *const WebPConfig, pic: *mut WebPPic
         // `store_stats`'s preconditions for the duration of `WebPEncode`.
         ok = (ok != 0 && unsafe { store_stats(&mut *enc) } != 0) as c_int;
         if ok == 0 {
-            unsafe { vp8_enc_free_bit_writers(enc) };
+            // SAFETY: `enc` is valid from `init_vp8_encoder`. `compress_alpha_job` only reads
+            // `config`/`pic` and writes `sse[3]`/`alpha_data`/`alpha_data_size`, and the worker
+            // thread only touches `alpha_worker`, so `num_parts`, `bw`, and `parts` are accessed
+            // exclusively by this thread. Every `buf` starts null from `VP8Encoder::default()`,
+            // is only set by the bit writer's own allocation, and is zeroed by
+            // `vp8_bit_writer_wipe_out`, so each non-null `buf` is a distinct live allocation
+            // that has not yet been freed.
+            unsafe {
+                let num_parts = (*enc).num_parts as usize;
+                let parts = &mut *(&raw mut (*enc).parts);
+                vp8_enc_free_bit_writers(&mut *(&raw mut (*enc).bw), &mut parts[..num_parts]);
+            }
         }
         // SAFETY: `enc` was returned non-null by `init_vp8_encoder`, has not been freed,
         // and is not used after this call.

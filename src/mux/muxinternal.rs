@@ -873,7 +873,6 @@ pub unsafe fn mux_validate(mux: *mut WebPMux) -> WebPMuxError {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use googletest::prelude::*;
 

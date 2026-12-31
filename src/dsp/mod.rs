@@ -161,11 +161,3 @@ pub use yuv_sse2::*;
 
 mod yuv_sse41;
 pub use yuv_sse41::*;
-
-// Defined locally because `core::arch::x86::_MM_SHUFFLE` and
-// `core::arch::x86_64::_MM_SHUFFLE` are unstable and require
-// `#![feature(stdarch_x86_mm_shuffle)]`.
-#[allow(non_snake_case)]
-pub const fn _MM_SHUFFLE(z: u32, y: u32, x: u32, w: u32) -> i32 {
-    ((z << 6) | (y << 4) | (x << 2) | w) as i32
-}

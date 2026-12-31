@@ -521,19 +521,21 @@ pub unsafe fn vp8_enc_analyze(enc: *mut VP8Encoder) -> c_int {
     if do_segments {
         let last_row = enc.mb_h;
         let total_mb = last_row * enc.mb_w;
-        let (split_row, do_mt) = if cfg!(feature = "webp_use_thread") {
+        #[cfg(feature = "webp_use_thread")]
+        let (split_row, do_mt) = {
             // We give a little more than a half work to the main thread.
             let split_row = (9 * last_row + 15) >> 4;
             /// minimal rows needed for mt to be worth it
             const MIN_SPLIT_ROW: c_int = 2;
             (split_row, (enc.thread_level > 0) && (split_row >= MIN_SPLIT_ROW))
-        } else {
-            (0, false)
         };
+        #[cfg(not(feature = "webp_use_thread"))]
+        let do_mt = false;
         let worker_interface = WebPGetWorkerInterface();
         let mut main_job = unsafe { MaybeUninit::<SegmentJob>::zeroed().assume_init() };
         if do_mt {
-            if cfg!(feature = "webp_use_thread") {
+            #[cfg(feature = "webp_use_thread")]
+            {
                 let mut side_job = unsafe { MaybeUninit::<SegmentJob>::zeroed().assume_init() };
                 // Note the use of '&' instead of '&&' because we must call the functions
                 // no matter what.

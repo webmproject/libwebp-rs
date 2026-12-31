@@ -635,7 +635,6 @@ pub unsafe fn vp8_write_probas(bw: *mut VP8BitWriter, probas: *const VP8EncProba
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
 mod tests {
-
     use crate::dec::{
         B_DC_PRED, B_HD_PRED, B_HE_PRED, B_LD_PRED, B_RD_PRED, B_TM_PRED, B_VE_PRED, B_VL_PRED,
         DC_PRED, H_PRED, TM_PRED, V_PRED,

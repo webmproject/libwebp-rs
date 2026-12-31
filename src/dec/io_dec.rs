@@ -1202,7 +1202,6 @@ mod tests {
     use libc::c_void;
     use std::mem;
 
-
     #[gtest]
     fn test_web_p_init_custom_io_initializes_io_hooks() {
         let mut io = VP8Io::default();

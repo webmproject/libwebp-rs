@@ -789,7 +789,6 @@ pub fn webp_anim_decoder_delete(dec: *mut WebPAnimDecoder) {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use googletest::prelude::*;
     use std::mem;

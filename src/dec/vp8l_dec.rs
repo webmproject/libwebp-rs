@@ -20,16 +20,15 @@ use crate::dsp::{
     WebPMultARGBRow, WebPMultARGBRows, WebPRescalerExportRow, WebPUnfilters,
 };
 use crate::utils::{
-    try_vec_filled, vp8l_build_huffman_table, vp8l_color_cache_clear, vp8l_color_cache_copy,
-    vp8l_color_cache_init, vp8l_color_cache_insert, vp8l_color_cache_lookup, vp8l_fill_bit_window,
-    vp8l_htree_groups_free, vp8l_htree_groups_new, vp8l_huffman_tables_allocate,
-    vp8l_huffman_tables_deallocate, vp8l_huffman_tables_ensure_capacity, vp8l_init_bit_reader,
-    vp8l_is_end_of_stream, vp8l_prefetch_bits, vp8l_read_bits, vp8l_set_bit_pos, webp_align,
-    webp_is_aligned, webp_rescale_needed_lines, webp_rescaler_has_pending_output,
-    webp_rescaler_init, HTreeGroup, HuffmanCode, HuffmanCode32, HuffmanTables, RescalerT,
-    VP8LBitReader, VP8LColorCache, WebPRescaler, WebPRescalerImport, WebPRescalerWorkSize,
-    HUFFMAN_PACKED_BITS, HUFFMAN_PACKED_TABLE_SIZE, HUFFMAN_TABLE_BITS, HUFFMAN_TABLE_MASK,
-    LENGTHS_TABLE_BITS, LENGTHS_TABLE_MASK, VP8L_LBITS, WEBP_ALIGN_CST,
+    try_vec_filled, vp8l_build_huffman_table, vp8l_fill_bit_window, vp8l_htree_groups_free,
+    vp8l_htree_groups_new, vp8l_huffman_tables_allocate, vp8l_huffman_tables_deallocate,
+    vp8l_huffman_tables_ensure_capacity, vp8l_init_bit_reader, vp8l_is_end_of_stream,
+    vp8l_prefetch_bits, vp8l_read_bits, vp8l_set_bit_pos, webp_align, webp_is_aligned,
+    webp_rescale_needed_lines, webp_rescaler_has_pending_output, webp_rescaler_init, HTreeGroup,
+    HuffmanCode, HuffmanCode32, HuffmanTables, RescalerT, VP8LBitReader, VP8LColorCache,
+    WebPRescaler, WebPRescalerImport, WebPRescalerWorkSize, HUFFMAN_PACKED_BITS,
+    HUFFMAN_PACKED_TABLE_SIZE, HUFFMAN_TABLE_BITS, HUFFMAN_TABLE_MASK, LENGTHS_TABLE_BITS,
+    LENGTHS_TABLE_MASK, VP8L_LBITS, WEBP_ALIGN_CST,
 };
 use crate::utils::{WebPSafeFree, WebPSafeMalloc};
 use crate::webp::decode::{
@@ -46,6 +45,7 @@ use libc::{c_int, c_void, memcpy, memmove, ptrdiff_t, size_t};
 use std::cell::UnsafeCell;
 use std::mem::{size_of, MaybeUninit};
 use std::ptr;
+use std::slice;
 
 const CODE_LENGTH_LITERALS: c_int = 16;
 const CODE_LENGTH_REPEAT_CODE: c_int = 16;
@@ -2077,26 +2077,33 @@ unsafe fn decode_alpha_data(
     }
 }
 
+#[cold]
 fn save_state(dec: &mut VP8LDecoder, last_pixel: c_int) {
     debug_assert!(dec.incremental != 0);
     dec.saved_br = dec.br.clone();
     dec.saved_last_pixel = last_pixel;
-    if dec.hdr.color_cache_size > 0 {
-        unsafe {
-            vp8l_color_cache_copy(&dec.hdr.color_cache, &mut dec.hdr.saved_color_cache);
-        }
+    if let Some(src) = &dec.hdr.color_cache {
+        dec.hdr
+            .saved_color_cache
+            .as_mut()
+            .expect("saved_color_cache must be initialized for incremental decoding")
+            .copy_from(src);
     }
 }
 
+#[cold]
 fn restore_state(dec: &mut VP8LDecoder) {
     debug_assert!(dec.br.eos != 0);
     dec.status = VP8StatusCode::Vp8StatusSuspended;
     dec.br = dec.saved_br.clone();
     dec.last_pixel = dec.saved_last_pixel;
-    if dec.hdr.color_cache_size > 0 {
-        unsafe {
-            vp8l_color_cache_copy(&dec.hdr.saved_color_cache, &mut dec.hdr.color_cache);
-        }
+    if let Some(dst) = &mut dec.hdr.color_cache {
+        dst.copy_from(
+            dec.hdr
+                .saved_color_cache
+                .as_ref()
+                .expect("saved_color_cache must be initialized for incremental decoding"),
+        );
     }
 }
 
@@ -2167,6 +2174,27 @@ unsafe fn decode_literals(
     }
 }
 
+/// Inserts decoded pixels in `*last_cached..src` into `cc` and advances `*last_cached` to `src`.
+///
+/// # Safety
+///
+/// If `*last_cached < src`, both pointers must lie within the same live, `u32`-aligned pixel
+/// buffer allocation with a byte distance `<= isize::MAX`, and every `u32` in `*last_cached..src`
+/// must be initialized, not concurrently mutated, and disjoint from `cc`.
+unsafe fn cache_pixels(cc: &mut VP8LColorCache, last_cached: &mut *mut u32, src: *mut u32) {
+    if *last_cached < src {
+        // SAFETY: Caller guarantees `*last_cached` and `src` point into the same live,
+        // `u32`-aligned pixel buffer allocation with byte span `<= isize::MAX`, and all elements
+        // in `*last_cached..src` are initialized and disjoint from `cc`.
+        let pixels = unsafe {
+            let len = src.offset_from(*last_cached) as usize;
+            slice::from_raw_parts(*last_cached, len)
+        };
+        cc.insert_slice(pixels);
+        *last_cached = src;
+    }
+}
+
 #[must_use]
 unsafe fn decode_image_data(
     dec: *mut VP8LDecoder,
@@ -2180,7 +2208,7 @@ unsafe fn decode_image_data(
         let mut row = (*dec).last_pixel / width;
         let mut col = (*dec).last_pixel % width;
         let /* WEBP_RESTRICT */ br = &mut (*dec).br;
-        let hdr = &mut (*dec).hdr;
+        let hdr = &raw mut (*dec).hdr;
         let window_limit =
             get_window_limit(dec, height, if process_func.is_some() { 1 } else { 0 });
         let mut src = data.offset((*dec).last_pixel as isize - get_window_offset(dec));
@@ -2193,13 +2221,16 @@ unsafe fn decode_image_data(
             src_end_offset
         };
         let len_code_limit = NUM_LITERAL_CODES as c_int + NUM_LENGTH_CODES as c_int;
-        let color_cache_limit = len_code_limit + hdr.color_cache_size;
+        debug_assert_eq!(
+            (*hdr).color_cache_size,
+            (*hdr).color_cache.as_ref().map_or(0, |cc| 1 << cc.hash_bits())
+        );
+        let color_cache_limit = len_code_limit + (*hdr).color_cache_size;
+        let has_color_cache = (*hdr).color_cache.is_some();
         let mut next_sync_row = if (*dec).incremental != 0 { row } else { 1 << 24 };
-        let color_cache =
-            if hdr.color_cache_size > 0 { &mut hdr.color_cache } else { ptr::null_mut() };
-        let mask = hdr.huffman_mask;
+        let mask = (*hdr).huffman_mask;
         let mut htree_group = if src.offset_from(data) < src_last_offset {
-            get_htree_group_for_pos(hdr, col, row)
+            get_htree_group_for_pos(&*hdr, col, row)
         } else {
             ptr::null_mut()
         };
@@ -2214,7 +2245,7 @@ unsafe fn decode_image_data(
                 width: c_int,
                 last_row: c_int,
                 process_func: &ProcessRowsFunc,
-                color_cache: *mut VP8LColorCache,
+                has_color_cache: bool,
                 dec: *mut VP8LDecoder,
                 last_cached: &mut *mut u32,
                 data: *mut u32,
@@ -2235,17 +2266,18 @@ unsafe fn decode_image_data(
                                 );
                             }
                         }
-                        if !color_cache.is_null() {
-                            while *last_cached < *src {
-                                vp8l_color_cache_insert(&*color_cache, **last_cached);
-                                *last_cached = (*last_cached).add(1);
-                            }
+                        if has_color_cache && let Some(cc) = (*dec).hdr.color_cache.as_mut() {
+                            // SAFETY: `*last_cached` and `*src` both lie within the single live,
+                            // `u32`-aligned `data` allocation (with byte span `<= isize::MAX`),
+                            // and every `u32` in `*last_cached..*src` was initialized by decoding,
+                            // is not concurrently mutated, and is disjoint from `cc`.
+                            cache_pixels(cc, last_cached, *src);
                         }
                         shift_window_32b(
                             dec,
                             data,
                             window_limit,
-                            !color_cache.is_null(),
+                            has_color_cache,
                             src,
                             last_cached,
                             src_end_offset,
@@ -2264,7 +2296,7 @@ unsafe fn decode_image_data(
             // if "((((prev_col ^ col) | prev_row ^ row)) > mask)" -> tile changed
             // but that's actually slower and needs storing the previous col/row.
             if (col & mask) == 0 {
-                htree_group = get_htree_group_for_pos(hdr, col, row);
+                htree_group = get_htree_group_for_pos(&*hdr, col, row);
             }
             debug_assert!(!htree_group.is_null());
             if (*htree_group).is_trivial_code != 0 {
@@ -2276,7 +2308,7 @@ unsafe fn decode_image_data(
                     width,
                     last_row,
                     &process_func,
-                    color_cache,
+                    has_color_cache,
                     dec,
                     &mut last_cached,
                     data,
@@ -2300,7 +2332,7 @@ unsafe fn decode_image_data(
                         width,
                         last_row,
                         &process_func,
-                        color_cache,
+                        has_color_cache,
                         dec,
                         &mut last_cached,
                         data,
@@ -2362,7 +2394,7 @@ unsafe fn decode_image_data(
                     width,
                     last_row,
                     &process_func,
-                    color_cache,
+                    has_color_cache,
                     dec,
                     &mut last_cached,
                     data,
@@ -2408,19 +2440,20 @@ unsafe fn decode_image_data(
                 // 'length'), the following holds true.
                 debug_assert!(src.offset_from(data) <= src_end_offset);
                 if (col & mask) != 0 {
-                    htree_group = get_htree_group_for_pos(hdr, col, row);
+                    htree_group = get_htree_group_for_pos(&*hdr, col, row);
                 }
-                if !color_cache.is_null() {
-                    while last_cached < src {
-                        vp8l_color_cache_insert(&*color_cache, *last_cached);
-                        last_cached = last_cached.add(1);
-                    }
+                if has_color_cache && let Some(cc) = (*hdr).color_cache.as_mut() {
+                    // SAFETY: `last_cached` and `src` both lie within the single live,
+                    // `u32`-aligned `data` allocation (with byte span `<= isize::MAX`), and
+                    // every `u32` in `last_cached..src` was initialized by decoding, is not
+                    // concurrently mutated, and is disjoint from `cc`.
+                    cache_pixels(cc, &mut last_cached, src);
                 }
                 shift_window_32b(
                     dec,
                     data,
                     window_limit,
-                    !color_cache.is_null(),
+                    has_color_cache,
                     &mut src,
                     &mut last_cached,
                     &mut src_end_offset,
@@ -2429,15 +2462,18 @@ unsafe fn decode_image_data(
             } else if code < color_cache_limit as c_int {
                 // Color cache
                 let key = code - len_code_limit as c_int;
-                debug_assert!(!color_cache.is_null());
                 if vp8l_is_end_of_stream(br) {
                     break;
                 }
+                let cc = (*hdr)
+                    .color_cache
+                    .as_mut()
+                    .expect("color_cache_limit > len_code_limit requires an active color cache");
                 while last_cached < src {
-                    vp8l_color_cache_insert(&*color_cache, *last_cached);
+                    cc.insert(*last_cached);
                     last_cached = last_cached.add(1);
                 }
-                *src = vp8l_color_cache_lookup(&*color_cache, key as u32);
+                *src = cc.lookup(key as u32);
                 advance_by_one(
                     &mut src,
                     &mut col,
@@ -2445,7 +2481,7 @@ unsafe fn decode_image_data(
                     width,
                     last_row,
                     &process_func,
-                    color_cache,
+                    has_color_cache,
                     dec,
                     &mut last_cached,
                     data,
@@ -2635,8 +2671,6 @@ fn clear_metadata(hdr: &mut VP8LMetadata) {
     unsafe {
         vp8l_huffman_tables_deallocate(&mut hdr.huffman_tables);
         vp8l_htree_groups_free(hdr.htree_groups);
-        vp8l_color_cache_clear(&mut hdr.color_cache);
-        vp8l_color_cache_clear(&mut hdr.saved_color_cache);
     }
     init_metadata(hdr);
 }
@@ -2747,11 +2781,22 @@ fn vp8l_clear(dec: *mut VP8LDecoder) {
     dec.output = ptr::null_mut(); // leave no trace behind
 }
 
-/// Clears and deallocate a lossless decoder instance.
+/// Clears and deallocates a lossless decoder instance.
+///
+/// # Safety
+///
+/// `dec` must be either null or a non-null, properly aligned pointer returned by
+/// `VP8LNew` that is uniquely owned (no other live references or concurrent
+/// accesses), still initialized as a valid `VP8LDecoder`, has not already been
+/// passed to `VP8LDelete`, and is not used after this call returns.
 #[unsafe(export_name = prefix!(VP8LDelete))]
 pub unsafe extern "C" fn VP8LDelete(dec: *mut VP8LDecoder) {
     if !dec.is_null() {
         vp8l_clear(dec);
+        // SAFETY: By this function's `# Safety` contract, `dec` is non-null,
+        // properly aligned, uniquely owned, and still holds an initialized
+        // `VP8LDecoder` (originally written in `VP8LNew`).
+        unsafe { ptr::drop_in_place(dec) };
         WebPSafeFree(dec as *mut c_void);
     }
 }
@@ -2830,12 +2875,14 @@ unsafe fn decode_image_stream(
 
         // Finish setting up the color-cache
         if color_cache_bits > 0 {
-            (*hdr).color_cache_size = 1 << color_cache_bits;
-            if vp8l_color_cache_init(&raw mut (*hdr).color_cache, color_cache_bits as c_int) == 0 {
+            let Some(cc) = VP8LColorCache::new(color_cache_bits as c_int) else {
                 ok = vp8l_set_error(dec, VP8StatusCode::Vp8StatusOutOfMemory);
                 return goto_end(ok, data, hdr, decoded_data, is_level0, dec);
-            }
+            };
+            (*hdr).color_cache = Some(cc);
+            (*hdr).color_cache_size = 1 << color_cache_bits;
         } else {
+            (*hdr).color_cache = None;
             (*hdr).color_cache_size = 0;
         }
         update_decoder(&mut *dec, transform_xsize, transform_ysize);
@@ -3205,16 +3252,14 @@ pub unsafe fn vp8l_decode_image(dec: *mut VP8LDecoder) -> c_int {
                 }
             }
             if (*dec).incremental != 0 {
-                if (*dec).hdr.color_cache_size > 0 && (*dec).hdr.saved_color_cache.colors.is_null()
+                if let Some(cc) = &(*dec).hdr.color_cache
+                    && (*dec).hdr.saved_color_cache.is_none()
                 {
-                    if vp8l_color_cache_init(
-                        &mut (*dec).hdr.saved_color_cache,
-                        (*dec).hdr.color_cache.hash_bits,
-                    ) == 0
-                    {
+                    let Some(saved) = VP8LColorCache::new(cc.hash_bits()) else {
                         vp8l_set_error(dec, VP8StatusCode::Vp8StatusOutOfMemory);
                         return goto_err(dec);
-                    }
+                    };
+                    (*dec).hdr.saved_color_cache = Some(saved);
                 }
             }
             (*dec).state = VP8LDecodeState::ReadData;

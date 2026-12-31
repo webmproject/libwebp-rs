@@ -42,39 +42,39 @@ use std::arch::x86_64::{
 //------------------------------------------------------------------------------
 // Predictor Transform
 
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn clamped_add_subtract_full_sse2(c0: u32, c1: u32, c2: u32) -> u32 {
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let c0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c0 as i32), zero);
-        let c1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c1 as i32), zero);
-        let c2 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c2 as i32), zero);
-        let v1 = _mm_add_epi16(c0, c1);
-        let v2 = _mm_sub_epi16(v1, c2);
-        let b = _mm_packus_epi16(v2, v2);
-        _mm_cvtsi128_si32(b) as u32
-    }
+#[target_feature(enable = "sse2")]
+fn clamped_add_subtract_full_sse2(c0: u32, c1: u32, c2: u32) -> u32 {
+    let zero = _mm_setzero_si128();
+    let c0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c0 as i32), zero);
+    let c1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c1 as i32), zero);
+    let c2 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c2 as i32), zero);
+    let v1 = _mm_add_epi16(c0, c1);
+    let v2 = _mm_sub_epi16(v1, c2);
+    let b = _mm_packus_epi16(v2, v2);
+    _mm_cvtsi128_si32(b) as u32
 }
 
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn clamped_add_subtract_half_sse2(c0: u32, c1: u32, c2: u32) -> u32 {
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let c0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c0 as i32), zero);
-        let c1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c1 as i32), zero);
-        let b0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c2 as i32), zero);
-        let avg = _mm_add_epi16(c1, c0);
-        let a0 = _mm_srli_epi16(avg, 1);
-        let a1 = _mm_sub_epi16(a0, b0);
-        let bgt_a = _mm_cmpgt_epi16(b0, a0);
-        let a2 = _mm_sub_epi16(a1, bgt_a);
-        let a3 = _mm_srai_epi16(a2, 1);
-        let a4 = _mm_add_epi16(a0, a3);
-        let a5 = _mm_packus_epi16(a4, a4);
-        _mm_cvtsi128_si32(a5) as u32
-    }
+#[target_feature(enable = "sse2")]
+fn clamped_add_subtract_half_sse2(c0: u32, c1: u32, c2: u32) -> u32 {
+    let zero = _mm_setzero_si128();
+    let c0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c0 as i32), zero);
+    let c1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c1 as i32), zero);
+    let b0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(c2 as i32), zero);
+    let avg = _mm_add_epi16(c1, c0);
+    let a0 = _mm_srli_epi16(avg, 1);
+    let a1 = _mm_sub_epi16(a0, b0);
+    let bgt_a = _mm_cmpgt_epi16(b0, a0);
+    let a2 = _mm_sub_epi16(a1, bgt_a);
+    let a3 = _mm_srai_epi16(a2, 1);
+    let a4 = _mm_add_epi16(a0, a3);
+    let a5 = _mm_packus_epi16(a4, a4);
+    _mm_cvtsi128_si32(a5) as u32
 }
 
 #[inline(always)]
@@ -140,40 +140,40 @@ fn average2_uint32_16_sse2(a0: u32, a1: u32) -> __m128i {
     _mm_srli_epi16(sum, 1)
 }
 
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn average2_sse2(a0: u32, a1: u32) -> u32 {
-    unsafe {
-        let output = average2_uint32_sse2(a0, a1);
-        _mm_cvtsi128_si32(output) as u32
-    }
+#[target_feature(enable = "sse2")]
+fn average2_sse2(a0: u32, a1: u32) -> u32 {
+    let output = average2_uint32_sse2(a0, a1);
+    _mm_cvtsi128_si32(output) as u32
 }
 
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn average3_sse2(a0: u32, a1: u32, a2: u32) -> u32 {
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let avg1 = average2_uint32_16_sse2(a0, a2);
-        let a1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(a1 as i32), zero);
-        let sum = _mm_add_epi16(avg1, a1);
-        let avg2 = _mm_srli_epi16(sum, 1);
-        let a2 = _mm_packus_epi16(avg2, avg2);
-        _mm_cvtsi128_si32(a2) as u32
-    }
+#[target_feature(enable = "sse2")]
+fn average3_sse2(a0: u32, a1: u32, a2: u32) -> u32 {
+    let zero = _mm_setzero_si128();
+    let avg1 = average2_uint32_16_sse2(a0, a2);
+    let a1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(a1 as i32), zero);
+    let sum = _mm_add_epi16(avg1, a1);
+    let avg2 = _mm_srli_epi16(sum, 1);
+    let a2 = _mm_packus_epi16(avg2, avg2);
+    _mm_cvtsi128_si32(a2) as u32
 }
 
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse2")]
-unsafe fn average4_sse2(a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    unsafe {
-        let avg1 = average2_uint32_16_sse2(a0, a1);
-        let avg2 = average2_uint32_16_sse2(a2, a3);
-        let sum = _mm_add_epi16(avg2, avg1);
-        let avg3 = _mm_srli_epi16(sum, 1);
-        let a0 = _mm_packus_epi16(avg3, avg3);
-        _mm_cvtsi128_si32(a0) as u32
-    }
+#[target_feature(enable = "sse2")]
+fn average4_sse2(a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
+    let avg1 = average2_uint32_16_sse2(a0, a1);
+    let avg2 = average2_uint32_16_sse2(a2, a3);
+    let sum = _mm_add_epi16(avg2, avg1);
+    let avg3 = _mm_srli_epi16(sum, 1);
+    let a0 = _mm_packus_epi16(avg3, avg3);
+    _mm_cvtsi128_si32(a0) as u32
 }
 
 #[cfg(target_feature = "sse2")]

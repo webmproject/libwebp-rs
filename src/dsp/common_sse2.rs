@@ -20,6 +20,16 @@ use std::arch::x86_64::{
 //------------------------------------------------------------------------------
 // Math functions.
 
+/// Packs four 2-bit shuffle indices into an `i32` immediate for SSE2 intrinsics.
+// Defined locally because `core::arch::x86::_MM_SHUFFLE` and
+// `core::arch::x86_64::_MM_SHUFFLE` are unstable and require
+// `#![feature(stdarch_x86_mm_shuffle)]`.
+#[must_use]
+#[allow(non_snake_case)]
+pub const fn _MM_SHUFFLE(z: u32, y: u32, x: u32, w: u32) -> i32 {
+    ((z << 6) | (y << 4) | (x << 2) | w) as i32
+}
+
 /// Return the sum of all the 8b in the register.
 #[must_use]
 #[inline]

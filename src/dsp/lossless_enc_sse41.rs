@@ -104,10 +104,12 @@ fn cst_5b(x: u8) -> i16 {
     (((x as u16) << 8) as i16) >> 5
 }
 
-#[inline(always)]
+#[must_use]
+#[inline]
 #[cfg(target_feature = "sse4.1")]
-unsafe fn mk_cst_16(hi: i16, lo: i16) -> __m128i {
-    unsafe { _mm_set1_epi32((((hi as u32) << 16) | ((lo as u32) & 0xffff)) as i32) }
+#[target_feature(enable = "sse4.1")]
+fn mk_cst_16(hi: i16, lo: i16) -> __m128i {
+    _mm_set1_epi32((((hi as u32) << 16) | ((lo as u32) & 0xffff)) as i32)
 }
 
 #[cfg(target_feature = "sse4.1")]

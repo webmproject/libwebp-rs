@@ -9,32 +9,36 @@
 //! The algorithm is similar to the Zopfli compression algorithm but tailored to
 //! images.
 
-use crate::dsp::{div_round, vp8l_fast_log2, vp8l_prefix_encode_bits, LOG_2_PRECISION_BITS};
+use crate::dsp::{
+    div_round, vp8l_fast_log2, vp8l_prefix_encode_bits, PrefixEncodingBits, LOG_2_PRECISION_BITS,
+};
 use crate::enc::{
     pix_or_copy_create_cache_idx, pix_or_copy_create_copy, pix_or_copy_create_literal,
     vp8l_allocate_histogram, vp8l_backward_refs_cursor_add, vp8l_clear_backward_refs,
     vp8l_distance_to_plane_code, vp8l_free_histogram, vp8l_hash_chain_find_copy,
     vp8l_hash_chain_find_offset, vp8l_histogram_init, vp8l_histogram_num_codes,
-    vp8l_histogram_store_refs, PixOrCopy, VP8LBackwardRefs, VP8LHashChain, VP8LHistogram,
-    MAX_LENGTH,
+    vp8l_histogram_store_refs, PixOrCopy, VP8LBackwardRefs, VP8LHashChain, MAX_LENGTH,
 };
 use crate::utils::{
-    try_vec_filled, vp8l_color_cache_clear, vp8l_color_cache_contains, vp8l_color_cache_init,
-    vp8l_color_cache_insert, webp_safe_calloc, webp_safe_free, webp_safe_malloc, VP8LColorCache,
+    try_vec_filled, webp_safe_calloc, webp_safe_free, webp_safe_malloc, VP8LColorCache,
 };
 use crate::webp::format_constants::{NUM_DISTANCE_CODES, NUM_LENGTH_CODES};
-use libc::{c_int, c_void, memset, size_t};
-use std::mem;
+use libc::{c_int, c_void, size_t};
+use std::ops::{Deref, DerefMut, Range};
 use std::ptr;
 use std::slice;
 
-// Defined locally because `std::mem::DropGuard` is unstable
-// (https://github.com/rust-lang/rust/issues/144426).
+/// Wraps a value and runs a cleanup closure when dropped unless dismissed.
+///
+/// Defined locally because `std::mem::DropGuard` requires Rust 1.100.0
+/// (<https://github.com/rust-lang/rust/issues/144426>), and external builds
+/// still compile with older stable toolchains.
 struct DropGuard<T, F: FnOnce(T)> {
     inner: Option<(T, F)>,
 }
 
 impl<T, F: FnOnce(T)> DropGuard<T, F> {
+    #[must_use]
     fn new(value: T, f: F) -> Self {
         Self { inner: Some((value, f)) }
     }
@@ -44,7 +48,7 @@ impl<T, F: FnOnce(T)> DropGuard<T, F> {
     }
 }
 
-impl<T, F: FnOnce(T)> std::ops::Deref for DropGuard<T, F> {
+impl<T, F: FnOnce(T)> Deref for DropGuard<T, F> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -52,7 +56,7 @@ impl<T, F: FnOnce(T)> std::ops::Deref for DropGuard<T, F> {
     }
 }
 
-impl<T, F: FnOnce(T)> std::ops::DerefMut for DropGuard<T, F> {
+impl<T, F: FnOnce(T)> DerefMut for DropGuard<T, F> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.inner.as_mut().expect("DropGuard already dismissed").0
     }
@@ -68,151 +72,160 @@ impl<T, F: FnOnce(T)> Drop for DropGuard<T, F> {
 
 const VALUES_IN_BYTE: usize = 256;
 
-#[repr(C)]
-pub struct CostModel {
-    pub alpha: [u32; VALUES_IN_BYTE],
-    pub red: [u32; VALUES_IN_BYTE],
-    pub blue: [u32; VALUES_IN_BYTE],
-    pub distance: [u32; NUM_DISTANCE_CODES],
-    pub literal: *mut u32,
+const fn span(start: usize, len: usize) -> Range<usize> {
+    start..(start + len)
 }
 
-fn convert_population_count_table_to_bit_estimates(
-    num_symbols: c_int,
-    population_counts: *const u32,
-    output: *mut u32,
-) {
-    let mut sum = 0;
-    let mut nonzeros = 0;
-    for i in 0..num_symbols {
-        let count = unsafe { *population_counts.offset(i as isize) };
+/// Single contiguous table of bit-cost estimates:
+/// `[alpha | red | blue | distance | green | length | cache...]`.
+/// `green`, `length`, and `cache` are laid out contiguously so `VP8LHistogram::literal`
+/// can be converted in a single pass.
+struct CostModel {
+    data: Box<[u32]>,
+}
+
+impl CostModel {
+    const ALPHA: Range<usize> = span(0, VALUES_IN_BYTE);
+    const RED: Range<usize> = span(Self::ALPHA.end, VALUES_IN_BYTE);
+    const BLUE: Range<usize> = span(Self::RED.end, VALUES_IN_BYTE);
+    const DISTANCE: Range<usize> = span(Self::BLUE.end, NUM_DISTANCE_CODES);
+    const GREEN: Range<usize> = span(Self::DISTANCE.end, VALUES_IN_BYTE);
+    const LENGTH: Range<usize> = span(Self::GREEN.end, NUM_LENGTH_CODES as usize);
+    const CACHE_OFFSET: usize = Self::LENGTH.end;
+
+    /// Builds a `CostModel` from `refs` using plane-code distances.
+    ///
+    /// # Safety
+    ///
+    /// - `refs` must be a valid, aligned, non-null pointer to an initialized `VP8LBackwardRefs`
+    ///   whose internal block chain (`refs.refs` and every `PixOrCopyBlock`/`PixOrCopy` element)
+    ///   is valid and initialized, with no concurrent mutation for the duration of the call.
+    /// - Every `CacheIdx` entry in `refs` must satisfy `cache_bits > 0` and
+    ///   `idx < (1 << cache_bits)`, and every `Copy` entry must encode to `0..NUM_LENGTH_CODES`.
+    /// - `xsize` must be `> 0` and `cache_bits` must be in `0..=MAX_COLOR_CACHE_BITS`.
+    #[must_use]
+    unsafe fn new(xsize: c_int, cache_bits: c_int, refs: *const VP8LBackwardRefs) -> Option<Self> {
+        let cache_size = if cache_bits > 0 { 1usize << cache_bits } else { 0 };
+        let len = Self::CACHE_OFFSET.checked_add(cache_size)?;
+        let mut data = try_vec_filled(len, 0)?.into_boxed_slice();
+        // SAFETY: `cache_bits` is in `0..=MAX_COLOR_CACHE_BITS` per the caller contract.
+        let histo = unsafe { vp8l_allocate_histogram(cache_bits) };
+        if histo.is_null() {
+            return None;
+        }
+
+        // The following code is similar to vp8l_histogram_create but converts the
+        // distance to plane code.
+        // SAFETY:
+        // - `histo` is non-null, uniquely owned, freshly allocated for `cache_bits`, and disjoint
+        //   from `refs`; `refs` and `xsize` satisfy `vp8l_histogram_init` and
+        //   `vp8l_histogram_store_refs` per the caller contract.
+        // - `(*histo).literal` is non-null and `u32`-aligned (`webp_safe_malloc` returns
+        //   `MaxAlign`-aligned memory and `size_of::<VP8LHistogram>()` is a multiple of
+        //   `align_of::<VP8LHistogram>() >= align_of::<u32>()`), initialized by
+        //   `vp8l_histogram_init` for `num_codes` `u32` elements within the histogram allocation
+        //   with `num_codes * size_of::<u32>() <= isize::MAX` (since
+        //   `cache_bits <= MAX_COLOR_CACHE_BITS`), and all borrows end before
+        //   `vp8l_free_histogram(histo)`.
+        unsafe {
+            vp8l_histogram_init(histo, cache_bits, /* init_arrays= */ 1);
+            vp8l_histogram_store_refs(refs, Some(vp8l_distance_to_plane_code), xsize, histo);
+
+            let num_codes = vp8l_histogram_num_codes((*histo).palette_code_bits) as usize;
+            let histo_literal = slice::from_raw_parts((*histo).literal, num_codes);
+            convert_population_count_table_to_bit_estimates(
+                histo_literal,
+                &mut data[Self::GREEN.start..],
+            );
+            convert_population_count_table_to_bit_estimates(&(*histo).red, &mut data[Self::RED]);
+            convert_population_count_table_to_bit_estimates(&(*histo).blue, &mut data[Self::BLUE]);
+            convert_population_count_table_to_bit_estimates(
+                &(*histo).alpha,
+                &mut data[Self::ALPHA],
+            );
+            convert_population_count_table_to_bit_estimates(
+                &(*histo).distance,
+                &mut data[Self::DISTANCE],
+            );
+            vp8l_free_histogram(histo);
+        }
+        Some(Self { data })
+    }
+
+    #[inline(always)]
+    fn literal_cost(&self, v: u32) -> i64 {
+        let data = &self.data[..Self::CACHE_OFFSET];
+        data[Self::ALPHA][(v >> 24) as usize] as i64
+            + data[Self::RED][((v >> 16) & 0xff) as usize] as i64
+            + data[Self::GREEN][((v >> 8) & 0xff) as usize] as i64
+            + data[Self::BLUE][(v & 0xff) as usize] as i64
+    }
+
+    #[inline(always)]
+    fn cache_cost(&self, idx: u32) -> i64 {
+        self.data[Self::CACHE_OFFSET..][idx as usize] as i64
+    }
+
+    #[inline(always)]
+    fn length_cost(&self, length: u32) -> i64 {
+        let PrefixEncodingBits { code, extra_bits } = vp8l_prefix_encode_bits(length as c_int);
+        self.data[Self::LENGTH][code as usize] as i64
+            + ((extra_bits as i64) << LOG_2_PRECISION_BITS)
+    }
+
+    #[inline(always)]
+    fn distance_cost(&self, distance: u32) -> i64 {
+        let PrefixEncodingBits { code, extra_bits } = vp8l_prefix_encode_bits(distance as c_int);
+        self.data[Self::DISTANCE][code as usize] as i64
+            + ((extra_bits as i64) << LOG_2_PRECISION_BITS)
+    }
+}
+
+fn convert_population_count_table_to_bit_estimates(population_counts: &[u32], output: &mut [u32]) {
+    assert_eq!(population_counts.len(), output.len());
+    let mut sum = 0u32;
+    let mut nonzeros = 0u32;
+    for &count in population_counts {
         sum += count;
         if count > 0 {
             nonzeros += 1;
         }
     }
     if nonzeros <= 1 {
-        unsafe {
-            memset(output.cast(), 0, num_symbols as usize * size_of::<u32>());
-        }
+        output.fill(0);
     } else {
         let logsum = vp8l_fast_log2(sum);
-        for i in 0..num_symbols {
-            unsafe {
-                *output.offset(i as isize) =
-                    logsum - vp8l_fast_log2(*population_counts.offset(i as isize));
-            }
+        for (out, &count) in output.iter_mut().zip(population_counts) {
+            *out = logsum - vp8l_fast_log2(count);
         }
     }
-}
-
-#[must_use]
-fn cost_model_build(
-    m: *mut CostModel,
-    xsize: c_int,
-    cache_bits: c_int,
-    refs: *const VP8LBackwardRefs,
-) -> bool {
-    let mut ok = false;
-    let histo = unsafe { vp8l_allocate_histogram(cache_bits) };
-    if histo.is_null() {
-        return goto_error(histo, ok);
-    }
-
-    // The following code is similar to vp8l_histogram_create but converts the
-    // distance to plane code.
-    unsafe {
-        vp8l_histogram_init(histo, cache_bits, /* init_arrays= */ 1);
-        vp8l_histogram_store_refs(refs, Some(vp8l_distance_to_plane_code), xsize, histo);
-
-        convert_population_count_table_to_bit_estimates(
-            vp8l_histogram_num_codes((*histo).palette_code_bits),
-            (*histo).literal,
-            (*m).literal,
-        );
-        convert_population_count_table_to_bit_estimates(
-            VALUES_IN_BYTE as c_int,
-            (*histo).red.as_ptr(),
-            (*m).red.as_mut_ptr(),
-        );
-        convert_population_count_table_to_bit_estimates(
-            VALUES_IN_BYTE as c_int,
-            (*histo).blue.as_ptr(),
-            (*m).blue.as_mut_ptr(),
-        );
-        convert_population_count_table_to_bit_estimates(
-            VALUES_IN_BYTE as c_int,
-            (*histo).alpha.as_ptr(),
-            (*m).alpha.as_mut_ptr(),
-        );
-        convert_population_count_table_to_bit_estimates(
-            NUM_DISTANCE_CODES as c_int,
-            (*histo).distance.as_ptr(),
-            (*m).distance.as_mut_ptr(),
-        );
-    }
-    ok = true;
-
-    fn goto_error(histo: *mut VP8LHistogram, ok: bool) -> bool {
-        unsafe {
-            vp8l_free_histogram(histo);
-        }
-        ok
-    }
-    goto_error(histo, ok)
-}
-
-#[inline(always)]
-fn get_literal_cost(m: &CostModel, v: u32) -> i64 {
-    m.alpha[(v >> 24) as usize] as i64
-        + m.red[((v >> 16) & 0xff) as usize] as i64
-        + unsafe { *m.literal.offset(((v >> 8) & 0xff) as isize) as i64 }
-        + m.blue[(v & 0xff) as usize] as i64
-}
-
-#[inline(always)]
-fn get_cache_cost(m: &CostModel, idx: u32) -> i64 {
-    let literal_idx = VALUES_IN_BYTE + NUM_LENGTH_CODES as usize + idx as usize;
-    unsafe { *m.literal.add(literal_idx) as i64 }
-}
-
-#[inline(always)]
-fn get_length_cost(m: &CostModel, length: u32) -> i64 {
-    let enc = vp8l_prefix_encode_bits(length as c_int);
-    unsafe {
-        *m.literal.offset((VALUES_IN_BYTE as c_int + enc.code) as isize) as i64
-            + ((enc.extra_bits as i64) << LOG_2_PRECISION_BITS)
-    }
-}
-
-#[inline(always)]
-fn get_distance_cost(m: &CostModel, distance: u32) -> i64 {
-    let enc = vp8l_prefix_encode_bits(distance as c_int);
-    m.distance[enc.code as usize] as i64 + ((enc.extra_bits as i64) << LOG_2_PRECISION_BITS)
 }
 
 #[inline(always)]
 unsafe fn add_single_literal_with_cost_model(
     color: u32,
-    hashers: *mut VP8LColorCache,
-    cost_model: *const CostModel,
+    hashers: Option<&mut VP8LColorCache>,
+    cost_model: &CostModel,
     idx: c_int,
-    use_color_cache: bool,
     prev_cost: i64,
     cost: *mut i64,
     dist_array: *mut u16,
 ) {
     unsafe {
         let mut cost_val = prev_cost;
-        let ix = if use_color_cache { vp8l_color_cache_contains(&*hashers, color) } else { -1 };
-        if ix >= 0 {
-            // use_color_cache is true and hashers contains color
-            cost_val += div_round(get_cache_cost(&*cost_model, ix as u32) * 68, 100);
-        } else {
-            if use_color_cache {
-                vp8l_color_cache_insert(&mut *hashers, color);
+        match hashers {
+            Some(cc) => {
+                if let Some(ix) = cc.contains(color) {
+                    // hashers contains color
+                    cost_val += div_round(cost_model.cache_cost(ix) * 68, 100);
+                } else {
+                    cc.insert(color);
+                    cost_val += div_round(cost_model.literal_cost(color) * 82, 100);
+                }
             }
-            cost_val += div_round(get_literal_cost(&*cost_model, color) * 82, 100);
+            None => {
+                cost_val += div_round(cost_model.literal_cost(color) * 82, 100);
+            }
         }
         if *cost.offset(idx as isize) > cost_val {
             *cost.offset(idx as isize) = cost_val;
@@ -325,8 +338,6 @@ unsafe fn cost_manager_free(manager: *mut CostManager) {
 /// # Safety
 ///
 /// - `pix_count` must be positive (`pix_count > 0`).
-/// - `cost_model.literal` must be valid for reads of at least
-///   `VALUES_IN_BYTE + NUM_LENGTH_CODES` `u32` elements.
 /// - `dist_array` is stored in the returned `CostManager` and must remain
 ///   valid for any later operations that write through it.
 #[must_use]
@@ -374,7 +385,7 @@ unsafe fn cost_manager_new(
         // Has to be done in two passes due to a GCC bug on i686
         // related to https://gcc.gnu.org/bugzilla/show_bug.cgi?id=323
         for i in 0..cost_cache_size {
-            manager.cost_cache[i] = get_length_cost(cost_model, i as u32);
+            manager.cost_cache[i] = cost_model.length_cost(i as u32);
         }
         manager.cache_intervals_size = 1;
         for i in 1..cost_cache_size {
@@ -761,37 +772,29 @@ unsafe fn backward_references_hash_chain_distance_only(
     assert!(pix_count > 0 && argb.len() == pix_count as usize);
     unsafe {
         let mut ok = false;
-        let mut cc_init = 0;
-        let use_color_cache = cache_bits > 0;
-        let literal_array_size = size_of::<u32>() * vp8l_histogram_num_codes(cache_bits) as usize;
-        let cost_model_size = size_of::<CostModel>() + literal_array_size;
-        let cost_model = webp_safe_calloc(1, cost_model_size) as *mut CostModel;
-        let mut hashers: VP8LColorCache = mem::zeroed();
         let mut offset_prev = -1;
         let mut len_prev = -1;
         let mut offset_cost = -1;
         let mut first_offset_is_constant = -1; // initialized with 'impossible' value
         let mut reach = 0;
 
-        if cost_model.is_null() {
-            return goto_error(cost_model, ptr::null_mut(), hashers, cc_init, ok);
-        }
+        let mut hashers = if cache_bits > 0 {
+            let Some(cc) = VP8LColorCache::new(cache_bits) else {
+                return goto_error(ptr::null_mut(), ok);
+            };
+            Some(cc)
+        } else {
+            None
+        };
 
-        (*cost_model).literal = (cost_model.add(1)) as *mut u32;
-        if use_color_cache {
-            cc_init = vp8l_color_cache_init(&mut hashers, cache_bits);
-            if cc_init == 0 {
-                return goto_error(cost_model, ptr::null_mut(), hashers, cc_init, ok);
-            }
-        }
+        // SAFETY: `xsize`, `cache_bits`, and `refs` satisfy `CostModel::new` per our caller.
+        let Some(cost_model) = CostModel::new(xsize, cache_bits, refs) else {
+            return goto_error(ptr::null_mut(), ok);
+        };
 
-        if !cost_model_build(cost_model, xsize, cache_bits, refs) {
-            return goto_error(cost_model, ptr::null_mut(), hashers, cc_init, ok);
-        }
-
-        let cost_manager = cost_manager_new(dist_array, pix_count, &*cost_model);
+        let cost_manager = cost_manager_new(dist_array, pix_count, &cost_model);
         if cost_manager.is_null() {
-            return goto_error(cost_model, ptr::null_mut(), hashers, cc_init, ok);
+            return goto_error(ptr::null_mut(), ok);
         }
 
         // We loop one pixel at a time, but store all currently best points to
@@ -800,10 +803,9 @@ unsafe fn backward_references_hash_chain_distance_only(
         // Add first pixel as literal.
         add_single_literal_with_cost_model(
             argb[0],
-            &mut hashers,
-            cost_model,
+            hashers.as_mut(),
+            &cost_model,
             0,
-            use_color_cache,
             0,
             (*cost_manager).costs,
             dist_array,
@@ -818,10 +820,9 @@ unsafe fn backward_references_hash_chain_distance_only(
             // Try adding the pixel as a literal.
             add_single_literal_with_cost_model(
                 argb[i as usize],
-                &mut hashers,
-                cost_model,
+                hashers.as_mut(),
+                &cost_model,
                 i,
-                use_color_cache,
                 prev_cost,
                 (*cost_manager).costs,
                 dist_array,
@@ -831,7 +832,7 @@ unsafe fn backward_references_hash_chain_distance_only(
             if len >= 2 {
                 if offset != offset_prev {
                     let code = vp8l_distance_to_plane_code(xsize, offset);
-                    offset_cost = get_distance_cost(&*cost_model, code as u32);
+                    offset_cost = cost_model.distance_cost(code as u32);
                     first_offset_is_constant = 1;
                     push_interval(&mut *cost_manager, prev_cost + offset_cost, i, len);
                 } else {
@@ -890,35 +891,18 @@ unsafe fn backward_references_hash_chain_distance_only(
         ok = (*refs).error == 0;
         /// # Safety
         ///
-        /// - If `cc_init != 0`, `hashers` must have been initialized by `vp8l_color_cache_init`
-        ///   and not yet cleared.
-        /// - `cost_model` must be null or a uniquely owned allocation from `webp_safe_calloc`.
         /// - If `cost_manager` is non-null, it must have been returned by `cost_manager_new`,
         ///   be uniquely owned (with no other active references for the duration of the call),
         ///   and have `costs` and `cache_intervals` fields each null or uniquely owned
         ///   allocations from `webp_safe_malloc`.
-        unsafe fn goto_error(
-            cost_model: *mut CostModel,
-            cost_manager: *mut CostManager,
-            mut hashers: VP8LColorCache,
-            cc_init: c_int,
-            ok: bool,
-        ) -> bool {
-            if cc_init != 0 {
-                // SAFETY: Caller guarantees `hashers` is initialized and uncleared when
-                // `cc_init != 0`.
-                unsafe {
-                    vp8l_color_cache_clear(&mut hashers);
-                }
-            }
+        unsafe fn goto_error(cost_manager: *mut CostManager, ok: bool) -> bool {
             // SAFETY: Caller guarantees `cost_manager` is null or a uniquely owned
             // allocation returned by `cost_manager_new`.
             unsafe { cost_manager_free(cost_manager) };
-            webp_safe_free(cost_model.cast());
             ok
         }
 
-        goto_error(cost_model, cost_manager, hashers, cc_init, ok)
+        goto_error(cost_manager, ok)
     }
 }
 
@@ -951,18 +935,15 @@ unsafe fn backward_references_hash_chain_follow_chosen_path(
     refs: *mut VP8LBackwardRefs,
 ) -> bool {
     unsafe {
-        let use_color_cache = cache_bits > 0;
         let mut i = 0usize;
-        let mut ok = false;
-        let mut cc_init = 0;
-        let mut hashers: VP8LColorCache = mem::zeroed();
-
-        if use_color_cache {
-            cc_init = vp8l_color_cache_init(&mut hashers, cache_bits);
-            if cc_init == 0 {
-                return goto_error(cc_init, ok, hashers);
-            }
-        }
+        let mut hashers = if cache_bits > 0 {
+            let Some(cc) = VP8LColorCache::new(cache_bits) else {
+                return false;
+            };
+            Some(cc)
+        } else {
+            None
+        };
 
         vp8l_clear_backward_refs(refs);
         for &len_u16 in chosen_path {
@@ -973,40 +954,32 @@ unsafe fn backward_references_hash_chain_follow_chosen_path(
                     refs,
                     pix_or_copy_create_copy(offset as u32, len_u16),
                 );
-                if use_color_cache {
+                if let Some(cc) = hashers.as_mut() {
                     for &color in &argb[i..i + len] {
-                        vp8l_color_cache_insert(&mut hashers, color);
+                        cc.insert(color);
                     }
                 }
                 i += len;
             } else {
                 let color = argb[i];
-                let idx =
-                    if use_color_cache { vp8l_color_cache_contains(&hashers, color) } else { -1 };
-                let v = if idx >= 0 {
-                    // use_color_cache is true and hashers contains argb[i]
-                    // push pixel as a color cache index
-                    pix_or_copy_create_cache_idx(idx)
-                } else {
-                    if use_color_cache {
-                        vp8l_color_cache_insert(&mut hashers, color);
+                let v = match hashers.as_mut() {
+                    Some(cc) => {
+                        if let Some(idx) = cc.contains(color) {
+                            // hashers contains argb[i]
+                            // push pixel as a color cache index
+                            pix_or_copy_create_cache_idx(idx as c_int)
+                        } else {
+                            cc.insert(color);
+                            pix_or_copy_create_literal(color)
+                        }
                     }
-                    pix_or_copy_create_literal(color)
+                    None => pix_or_copy_create_literal(color),
                 };
                 vp8l_backward_refs_cursor_add(refs, v);
                 i += 1;
             }
         }
-        ok = (*refs).error == 0;
-        fn goto_error(cc_init: c_int, ok: bool, mut hashers: VP8LColorCache) -> bool {
-            if cc_init != 0 {
-                unsafe {
-                    vp8l_color_cache_clear(&mut hashers);
-                }
-            }
-            ok
-        }
-        goto_error(cc_init, ok, hashers)
+        (*refs).error == 0
     }
 }
 
@@ -1079,4 +1052,57 @@ pub unsafe fn vp8l_backward_references_trace_backwards(
         return 0;
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enc::MAX_COLOR_CACHE_BITS;
+    use googletest::prelude::*;
+    use std::cell::Cell;
+
+    #[gtest]
+    fn test_drop_guard_runs_on_drop() {
+        let dropped = Cell::new(None);
+        {
+            let mut guard = DropGuard::new(10, |v| dropped.set(Some(v)));
+            expect_eq!(*guard, 10);
+            *guard = 42;
+        }
+        expect_eq!(dropped.get(), Some(42));
+    }
+
+    #[gtest]
+    fn test_drop_guard_dismiss_skips_drop() {
+        let dropped = Cell::new(false);
+        let guard = DropGuard::new(7, |_| dropped.set(true));
+        expect_eq!(DropGuard::dismiss(guard), 7);
+        expect_false!(dropped.get());
+    }
+
+    #[gtest]
+    fn test_cost_model_cost_lookups() {
+        let cache_size = 1usize << MAX_COLOR_CACHE_BITS;
+        let mut model =
+            CostModel { data: vec![0; CostModel::CACHE_OFFSET + cache_size].into_boxed_slice() };
+        model.data[CostModel::ALPHA][0x12] = 10;
+        model.data[CostModel::RED][0x34] = 20;
+        model.data[CostModel::GREEN][0x56] = 30;
+        model.data[CostModel::BLUE][0x78] = 40;
+        model.data[CostModel::CACHE_OFFSET..][cache_size - 1] = 777;
+
+        expect_eq!(model.literal_cost(0x1234_5678), 100);
+        expect_eq!(model.cache_cost((cache_size - 1) as u32), 777);
+
+        let PrefixEncodingBits { code, extra_bits } = vp8l_prefix_encode_bits(MAX_LENGTH as c_int);
+        model.data[CostModel::LENGTH][code as usize] = 55;
+        expect_eq!(
+            model.length_cost(MAX_LENGTH as u32),
+            55 + ((extra_bits as i64) << LOG_2_PRECISION_BITS)
+        );
+
+        let PrefixEncodingBits { code, extra_bits } = vp8l_prefix_encode_bits(123);
+        model.data[CostModel::DISTANCE][code as usize] = 88;
+        expect_eq!(model.distance_cost(123), 88 + ((extra_bits as i64) << LOG_2_PRECISION_BITS));
+    }
 }

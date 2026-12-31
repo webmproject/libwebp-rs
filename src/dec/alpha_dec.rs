@@ -463,7 +463,6 @@ pub unsafe fn vp8_decompress_alpha_rows(
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
 mod tests {
-
     use crate::dec::alphai_dec::ALPHDecoder;
     use crate::dec::vp8_dec::VP8Io;
     use crate::dec::vp8_dec_impl::vp8_init_io_internal;

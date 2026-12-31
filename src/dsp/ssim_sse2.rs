@@ -17,7 +17,8 @@ use libc::{c_double, c_int, ptrdiff_t};
 use std::arch::x86_64::{
     __m128i, _mm_add_epi16, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadl_epi64, _mm_loadu_si128,
     _mm_madd_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_set1_epi16, _mm_setzero_si128,
-    _mm_srli_si128, _mm_storeu_si128, _mm_subs_epu8, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    _mm_srli_si128, _mm_storeu_si128, _mm_subs_epu8, _mm_unpackhi_epi8, _mm_unpacklo_epi16,
+    _mm_unpacklo_epi8,
 };
 
 /// Helper function
@@ -82,15 +83,14 @@ unsafe fn accumulate_sse_sse2(src1: *const u8, src2: *const u8, len: c_int) -> u
     }
 }
 
+#[must_use]
+#[inline]
 #[cfg(all(target_feature = "sse2", not(feature = "webp_reduce_size")))]
-unsafe fn horizontal_add_16b_sse2(m: *const __m128i) -> u32 {
-    unsafe {
-        let mut tmp = [0u16; 8];
-        let a = _mm_srli_si128(*m, 8);
-        let b = _mm_add_epi16(*m, a);
-        _mm_storeu_si128(tmp.as_mut_ptr().cast(), b);
-        tmp[3] as u32 + tmp[2] as u32 + tmp[1] as u32 + tmp[0] as u32
-    }
+#[target_feature(enable = "sse2")]
+fn horizontal_add_16b_sse2(m: __m128i) -> u32 {
+    let a = _mm_srli_si128(m, 8);
+    let b = _mm_add_epi16(m, a);
+    horizontal_add_32b_sse2(_mm_unpacklo_epi16(b, _mm_setzero_si128()))
 }
 
 #[must_use]
@@ -194,8 +194,8 @@ unsafe fn ssim_get_sse2(
         );
         let stats = VP8DistoStats {
             w: 0,
-            xm: horizontal_add_16b_sse2(&xm),
-            ym: horizontal_add_16b_sse2(&ym),
+            xm: horizontal_add_16b_sse2(xm),
+            ym: horizontal_add_16b_sse2(ym),
             xxm: horizontal_add_32b_sse2(xxm),
             xym: horizontal_add_32b_sse2(xym),
             yym: horizontal_add_32b_sse2(yym),

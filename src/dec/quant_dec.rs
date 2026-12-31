@@ -67,85 +67,96 @@ const AC_TABLE: [u16; 128] = [
 //------------------------------------------------------------------------------
 // Paragraph 9.6
 
-pub unsafe fn vp8_parse_quant(dec: *mut VP8Decoder) {
-    let br: *mut VP8BitReader = unsafe { &raw mut (*dec).br };
-
+/// Parses VP8 quantization parameters from `br` and populates `dqm`.
+///
+/// # Safety
+///
+/// `br` must hold valid internal bit-reader state (as initialized by `vp8_init_bit_reader`)
+/// whose buffer pointers (`buf`, `buf_end`, `buf_max`) refer to a live, readable, unmutated byte
+/// buffer, disjoint from `br`, `hdr`, and `dqm`, for the duration of the call.
+pub unsafe fn vp8_parse_quant(
+    br: &mut VP8BitReader,
+    hdr: &VP8SegmentHeader,
+    dqm: &mut [VP8QuantMatrix; NUM_MB_SEGMENTS as usize],
+) {
+    // Note: `vp8_get_value` and `vp8_get` are declared safe despite dereferencing `br`'s raw
+    // buffer pointers; `# Safety` supplies that precondition.
     let base_q0 = vp8_get_value(br, 7, c"global-header".as_ptr());
     let dqy1_dc = if vp8_get(br, c"global-header".as_ptr()) != 0 {
+        // SAFETY: `br` satisfies `# Safety`.
         unsafe { vp8_get_signed_value(br, 4, c"global-header".as_ptr()) }
     } else {
         0
     };
     let dqy2_dc = if vp8_get(br, c"global-header".as_ptr()) != 0 {
+        // SAFETY: `br` satisfies `# Safety`.
         unsafe { vp8_get_signed_value(br, 4, c"global-header".as_ptr()) }
     } else {
         0
     };
     let dqy2_ac = if vp8_get(br, c"global-header".as_ptr()) != 0 {
+        // SAFETY: `br` satisfies `# Safety`.
         unsafe { vp8_get_signed_value(br, 4, c"global-header".as_ptr()) }
     } else {
         0
     };
     let dquv_dc = if vp8_get(br, c"global-header".as_ptr()) != 0 {
+        // SAFETY: `br` satisfies `# Safety`.
         unsafe { vp8_get_signed_value(br, 4, c"global-header".as_ptr()) }
     } else {
         0
     };
     let dquv_ac = if vp8_get(br, c"global-header".as_ptr()) != 0 {
+        // SAFETY: `br` satisfies `# Safety`.
         unsafe { vp8_get_signed_value(br, 4, c"global-header".as_ptr()) }
     } else {
         0
     };
 
-    let hdr = unsafe { &(*dec).segment_hdr };
-
     for i in 0..(NUM_MB_SEGMENTS as usize) {
-        let q = if (*hdr).use_segment {
-            if (*hdr).absolute_delta {
-                (*hdr).quantizer[i] as c_int
+        let q = if hdr.use_segment {
+            if hdr.absolute_delta {
+                hdr.quantizer[i] as c_int
             } else {
-                (*hdr).quantizer[i] as c_int + base_q0 as c_int
+                hdr.quantizer[i] as c_int + base_q0 as c_int
             }
         } else {
             if i > 0 {
-                unsafe { (*dec).dqm[i] = (*dec).dqm[0].clone() };
+                dqm[i] = dqm[0].clone();
                 continue;
             } else {
                 base_q0 as c_int
             }
         };
 
-        unsafe {
-            let m: *mut VP8QuantMatrix = &raw mut (*dec).dqm[i];
-            (*m).y1_mat[0] = DC_TABLE[clip(q + dqy1_dc, 127)] as c_int;
-            (*m).y1_mat[1] = AC_TABLE[clip(q + 0, 127)] as c_int;
+        let m = &mut dqm[i];
+        m.y1_mat[0] = DC_TABLE[clip(q + dqy1_dc, 127)] as c_int;
+        m.y1_mat[1] = AC_TABLE[clip(q + 0, 127)] as c_int;
 
-            (*m).y2_mat[0] = DC_TABLE[clip(q + dqy2_dc, 127)] as c_int * 2;
-            // For all x in [0..284], x*155/100 is bitwise equal to (x*101581) >> 16.
-            // The smallest precision for that is '(x*6349) >> 12' but 16 is a good
-            // word size.
-            (*m).y2_mat[1] = (AC_TABLE[clip(q + dqy2_ac, 127)] as c_int * 101581) >> 16;
-            if (*m).y2_mat[1] < 8 {
-                (*m).y2_mat[1] = 8
-            };
+        m.y2_mat[0] = DC_TABLE[clip(q + dqy2_dc, 127)] as c_int * 2;
+        // For all x in [0..284], x*155/100 is bitwise equal to (x*101581) >> 16.
+        // The smallest precision for that is '(x*6349) >> 12' but 16 is a good
+        // word size.
+        m.y2_mat[1] = (AC_TABLE[clip(q + dqy2_ac, 127)] as c_int * 101581) >> 16;
+        if m.y2_mat[1] < 8 {
+            m.y2_mat[1] = 8
+        };
 
-            // The "117" is not a typo. The dequant_init function in the spec's
-            // Reference Decoder Source Code
-            // (http://tools.ietf.org/html/rfc6386#section-9.6 Page 145)
-            // says to clamp the LHS value at 132, which is equal to
-            // DC_TABLE[117].
-            (*m).uv_mat[0] = DC_TABLE[clip(q + dquv_dc, 117)] as c_int;
-            (*m).uv_mat[1] = AC_TABLE[clip(q + dquv_ac, 127)] as c_int;
+        // The "117" is not a typo. The dequant_init function in the spec's
+        // Reference Decoder Source Code
+        // (http://tools.ietf.org/html/rfc6386#section-9.6 Page 145)
+        // says to clamp the LHS value at 132, which is equal to
+        // DC_TABLE[117].
+        m.uv_mat[0] = DC_TABLE[clip(q + dquv_dc, 117)] as c_int;
+        m.uv_mat[1] = AC_TABLE[clip(q + dquv_ac, 127)] as c_int;
 
-            (*m).uv_quant = q + dquv_ac; // for dithering strength evaluation
-        }
+        m.uv_quant = q + dquv_ac; // for dithering strength evaluation
     }
 }
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
 mod tests {
-
     use crate::dec::{
         vp8_new, vp8_parse_quant, VP8Decoder, VP8QuantMatrix, VP8SegmentHeader, NUM_MB_SEGMENTS,
     };
@@ -198,7 +209,9 @@ mod tests {
             .unwrap();
         }
 
-        unsafe { vp8_parse_quant(decoder) };
+        unsafe {
+            vp8_parse_quant(&mut (*decoder).br, &(*decoder).segment_hdr, &mut (*decoder).dqm);
+        }
 
         // Observed values are:
         // base_q0: 52, dqy1_dc: 13, dqy2_dc: 0, dqy2_ac: -7, dquv_dc: -2, dquv_ac: 0
@@ -270,7 +283,9 @@ mod tests {
             .unwrap();
         }
 
-        unsafe { vp8_parse_quant(decoder) };
+        unsafe {
+            vp8_parse_quant(&mut (*decoder).br, &(*decoder).segment_hdr, &mut (*decoder).dqm);
+        }
 
         // Observed values are:
         // base_q0: 52, dqy1_dc: 13, dqy2_dc: 0, dqy2_ac: -7, dquv_dc: -2, dquv_ac: 0
@@ -363,7 +378,9 @@ mod tests {
             .unwrap();
         }
 
-        unsafe { vp8_parse_quant(decoder) };
+        unsafe {
+            vp8_parse_quant(&mut (*decoder).br, &(*decoder).segment_hdr, &mut (*decoder).dqm);
+        }
 
         // Observed values are:
         // base_q0: 52, dqy1_dc: 13, dqy2_dc: 0, dqy2_ac: -7, dquv_dc: -2, dquv_ac: 0

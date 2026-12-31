@@ -58,7 +58,6 @@ pub fn get_alpha_window_row_offset(alph_dec: &ALPHDecoder, row: i32) -> isize {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use googletest::prelude::*;
     use std::ptr;

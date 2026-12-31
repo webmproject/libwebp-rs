@@ -7,9 +7,11 @@
 //
 //! Color Cache for WebP Lossless
 
-use crate::utils::{WebPSafeCalloc, WebPSafeFree};
-use libc::{c_int, c_void, memcpy};
-use std::{mem, ptr};
+#![deny(unsafe_code)]
+
+use crate::utils::try_vec_filled;
+use crate::webp::format_constants::MAX_CACHE_BITS;
+use libc::c_int;
 
 //------------------------------------------------------------------------------
 // VP8LColorCache.
@@ -21,184 +23,164 @@ pub fn vp8l_hash_pix(argb: u32, shift: c_int) -> c_int {
     ((argb.wrapping_mul(HASH_MUL)) >> shift) as c_int
 }
 
-/// Main color cache struct.
-#[repr(C)]
-#[derive(Default)]
-pub struct VP8LColorCache {
-    /// color entries
-    pub colors: *mut u32,
-    /// Hash shift: 32 - 'hash_bits'.
-    pub hash_shift: c_int,
-    pub hash_bits: c_int,
-}
-
-/// Initializes the color cache with 'hash_bits' bits for the keys.
+/// Computes the color-cache index for `$argb` in `0..$colors.len()`.
 ///
-/// Returns false in case of memory error.
-#[must_use]
-pub unsafe fn vp8l_color_cache_init(color_cache: *mut VP8LColorCache, hash_bits: c_int) -> c_int {
-    unsafe {
-        let hash_size = 1 << hash_bits;
-        let colors = WebPSafeCalloc(hash_size as u64, mem::size_of::<u32>()) as *mut u32;
-        debug_assert!(!color_cache.is_null());
-        debug_assert!(hash_bits > 0);
-        if colors.is_null() {
-            (*color_cache).colors = ptr::null_mut();
-            return 0;
+/// Kept as a macro rather than a helper function so `% len` stays in the same
+/// function as slice indexing; otherwise LLVM lowers `% len` to `& (len - 1)`
+/// before inlining and loses the bounds-check elimination proof.
+macro_rules! hash_index {
+    ($colors:expr, $argb:expr) => {{
+        let len = ($colors).len();
+        assert!(len.is_power_of_two());
+        let shift = VP8LColorCache::hash_shift(len);
+        (($argb).wrapping_mul(HASH_MUL).wrapping_shr(shift) as usize) % len
+    }};
+}
+
+/// Main color cache struct.
+#[derive(Debug)]
+pub struct VP8LColorCache {
+    /// Color entries (`1 << hash_bits` elements, where `1 <= hash_bits <= MAX_CACHE_BITS`).
+    colors: Box<[u32]>,
+}
+
+impl VP8LColorCache {
+    #[inline(always)]
+    fn hash_shift(len: usize) -> u32 {
+        32u32.wrapping_sub(len.trailing_zeros())
+    }
+
+    /// Creates a color cache with `1 << hash_bits` zeroed entries.
+    ///
+    /// Returns `None` if `hash_bits` is outside `1..=MAX_CACHE_BITS` or on allocation failure.
+    #[must_use]
+    pub fn new(hash_bits: c_int) -> Option<Self> {
+        if !(1..=MAX_CACHE_BITS).contains(&hash_bits) {
+            return None;
         }
-        (*color_cache).hash_shift = 32 - hash_bits;
-        (*color_cache).hash_bits = hash_bits;
-        (*color_cache).colors = colors;
-        1
+        let colors = try_vec_filled(1usize << (hash_bits as u32), 0)?.into_boxed_slice();
+        Some(Self { colors })
     }
-}
 
-/// Delete the memory associated to color cache.
-pub unsafe fn vp8l_color_cache_clear(color_cache: *mut VP8LColorCache) {
-    unsafe {
-        if !color_cache.is_null() {
-            WebPSafeFree((*color_cache).colors as *mut c_void);
-            (*color_cache).colors = ptr::null_mut();
+    /// Returns the number of hash bits (`1..=MAX_CACHE_BITS`).
+    #[inline(always)]
+    #[must_use]
+    pub fn hash_bits(&self) -> c_int {
+        self.colors.len().trailing_zeros() as c_int
+    }
+
+    /// Copies all color entries from `src` into `self`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.hash_bits() != src.hash_bits()`.
+    pub fn copy_from(&mut self, src: &Self) {
+        self.colors.copy_from_slice(&src.colors);
+    }
+
+    /// Returns the ARGB color stored at `key`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key >= (1 << self.hash_bits())`.
+    #[inline(always)]
+    #[must_use]
+    pub fn lookup(&self, key: u32) -> u32 {
+        self.colors[key as usize]
+    }
+
+    /// Stores `argb` at `key`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key >= (1 << self.hash_bits())`.
+    #[inline(always)]
+    pub fn set(&mut self, key: u32, argb: u32) {
+        self.colors[key as usize] = argb;
+    }
+
+    #[inline(always)]
+    pub fn insert(&mut self, argb: u32) {
+        let key = hash_index!(self.colors, argb);
+        self.colors[key] = argb;
+    }
+
+    /// Inserts all ARGB pixels from `pixels` into the color cache.
+    ///
+    /// Kept out-of-line so hot decoder callers do not inline multiple unrolled
+    /// copies of this loop and spill registers on non-cache paths.
+    #[inline(never)]
+    pub fn insert_slice(&mut self, pixels: &[u32]) {
+        for &argb in pixels {
+            self.insert(argb);
         }
     }
-}
 
-pub unsafe fn vp8l_color_cache_copy(src: *const VP8LColorCache, dst: *mut VP8LColorCache) {
-    unsafe {
-        debug_assert!(!src.is_null());
-        debug_assert!(!dst.is_null());
-        debug_assert!((*src).hash_bits == (*dst).hash_bits);
-        memcpy(
-            (*dst).colors as *mut c_void,
-            (*src).colors as *mut c_void,
-            (1usize << (*dst).hash_bits) * mem::size_of::<u32>(),
-        );
+    #[inline(always)]
+    #[must_use]
+    pub fn get_index(&self, argb: u32) -> u32 {
+        argb.wrapping_mul(HASH_MUL).wrapping_shr(Self::hash_shift(self.colors.len()))
     }
-}
 
-#[inline(always)]
-pub fn vp8l_color_cache_lookup(cc: &VP8LColorCache, key: u32) -> u32 {
-    debug_assert!((key >> cc.hash_bits) == 0u32);
-    unsafe { *cc.colors.offset(key as isize) }
-}
-
-#[inline(always)]
-pub fn vp8l_color_cache_set(cc: &VP8LColorCache, key: u32, argb: u32) {
-    debug_assert!((key >> cc.hash_bits) == 0);
-    unsafe {
-        *cc.colors.add(key as usize) = argb;
-    }
-}
-
-#[inline(always)]
-pub fn vp8l_color_cache_insert(cc: &VP8LColorCache, argb: u32) {
-    let key = vp8l_hash_pix(argb, cc.hash_shift);
-    unsafe {
-        *cc.colors.offset(key as isize) = argb;
-    }
-}
-
-#[inline(always)]
-pub fn vp8l_color_cache_get_index(cc: &VP8LColorCache, argb: u32) -> c_int {
-    vp8l_hash_pix(argb, cc.hash_shift)
-}
-
-/// Return the key if cc contains argb, and -1 otherwise.
-#[inline(always)]
-pub fn vp8l_color_cache_contains(cc: &VP8LColorCache, argb: u32) -> c_int {
-    let key = vp8l_hash_pix(argb, cc.hash_shift);
-    if unsafe { *cc.colors.offset(key as isize) } == argb {
-        key
-    } else {
-        -1
+    /// Returns the key if the cache contains `argb`, and `None` otherwise.
+    #[inline(always)]
+    #[must_use]
+    pub fn contains(&self, argb: u32) -> Option<u32> {
+        let key = hash_index!(self.colors, argb);
+        (self.colors[key] == argb).then_some(key as u32)
     }
 }
 
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
 mod tests {
-    use super::{
-        vp8l_color_cache_clear, vp8l_color_cache_copy, vp8l_color_cache_init, vp8l_hash_pix,
-        VP8LColorCache,
-    };
+    use super::{vp8l_hash_pix, VP8LColorCache};
+    use crate::webp::format_constants::MAX_CACHE_BITS;
     use googletest::prelude::*;
-    use std::ptr;
 
     #[gtest]
-    fn test_color_cache_init_clear() -> Result<()> {
-        let mut color_cache =
-            VP8LColorCache { colors: ptr::null_mut(), hash_shift: 0, hash_bits: 0 };
+    fn test_color_cache_new_and_lookup() -> Result<()> {
         let hash_bits = 8;
-        let result = unsafe { vp8l_color_cache_init(&mut color_cache, hash_bits) };
-        verify_that!(result, eq(1))?;
-        verify_that!(color_cache.colors.is_null(), eq(false))?;
-        verify_that!(color_cache.hash_bits, eq(hash_bits))?;
-        verify_that!(color_cache.hash_shift, eq(32 - hash_bits))?;
+        let mut cache = VP8LColorCache::new(hash_bits).expect("allocation should succeed");
+        verify_that!(cache.hash_bits(), eq(hash_bits))?;
+        verify_that!(VP8LColorCache::hash_shift(cache.colors.len()), eq(32 - hash_bits as u32))?;
+        verify_that!(cache.colors.len(), eq(1usize << hash_bits))?;
 
-        unsafe { vp8l_color_cache_clear(&mut color_cache) };
-        verify_that!(color_cache.colors.is_null(), eq(true))?;
+        let argb = 0x1234_5678;
+        verify_that!(cache.contains(argb), none())?;
+        cache.insert(argb);
+        let key = cache.get_index(argb);
+        verify_that!(key, eq(vp8l_hash_pix(argb, 32 - hash_bits) as u32))?;
+        verify_that!(cache.contains(argb), some(eq(key)))?;
+        verify_that!(cache.lookup(key), eq(argb))?;
         Ok(())
     }
 
     #[gtest]
-    fn test_color_cache_copy() -> Result<()> {
-        let mut src_cache = VP8LColorCache { colors: ptr::null_mut(), hash_shift: 0, hash_bits: 0 };
-        let mut dst_cache = VP8LColorCache { colors: ptr::null_mut(), hash_shift: 0, hash_bits: 0 };
+    fn test_color_cache_invalid_bits() -> Result<()> {
+        verify_that!(VP8LColorCache::new(0), none())?;
+        verify_that!(VP8LColorCache::new(-1), none())?;
+        verify_that!(VP8LColorCache::new(MAX_CACHE_BITS + 1), none())?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_color_cache_copy_from() -> Result<()> {
         let hash_bits = 8;
+        let mut src_cache = VP8LColorCache::new(hash_bits).expect("allocation should succeed");
+        let mut dst_cache = VP8LColorCache::new(hash_bits).expect("allocation should succeed");
 
-        let result = unsafe { vp8l_color_cache_init(&mut src_cache, hash_bits) };
-        verify_that!(result, eq(1))?;
-        let result = unsafe { vp8l_color_cache_init(&mut dst_cache, hash_bits) };
-        verify_that!(result, eq(1))?;
-
-        let hash_size = 1 << hash_bits;
+        let hash_size = 1u32 << hash_bits;
         for i in 0..hash_size {
-            unsafe {
-                *src_cache.colors.add(i) = i as u32;
-            }
+            src_cache.set(i, i);
         }
 
-        unsafe { vp8l_color_cache_copy(&src_cache, &mut dst_cache) };
+        dst_cache.copy_from(&src_cache);
 
-        verify_that!(dst_cache.hash_bits, eq(src_cache.hash_bits))?;
-        verify_that!(dst_cache.hash_shift, eq(src_cache.hash_shift))?;
+        verify_that!(dst_cache.hash_bits(), eq(src_cache.hash_bits()))?;
         for i in 0..hash_size {
-            verify_that!(
-                unsafe { *dst_cache.colors.add(i) },
-                eq(unsafe { *src_cache.colors.add(i) })
-            )?;
+            verify_that!(dst_cache.lookup(i), eq(src_cache.lookup(i)))?;
         }
-
-        unsafe { vp8l_color_cache_clear(&mut src_cache) };
-        unsafe { vp8l_color_cache_clear(&mut dst_cache) };
-        Ok(())
-    }
-
-    #[gtest]
-    fn test_color_cache_clear_null() -> Result<()> {
-        let mut color_cache =
-            VP8LColorCache { colors: ptr::null_mut(), hash_shift: 0, hash_bits: 0 };
-        // Clearing a non-initialized cache should be safe.
-        unsafe { vp8l_color_cache_clear(&mut color_cache) };
-        verify_that!(color_cache.colors.is_null(), eq(true))?;
-        Ok(())
-    }
-
-    #[gtest]
-    fn test_color_cache_clear_twice() -> Result<()> {
-        let mut color_cache =
-            VP8LColorCache { colors: ptr::null_mut(), hash_shift: 0, hash_bits: 0 };
-        let hash_bits = 8;
-        let result = unsafe { vp8l_color_cache_init(&mut color_cache, hash_bits) };
-        verify_that!(result, eq(1))?;
-        verify_that!(color_cache.colors.is_null(), eq(false))?;
-
-        unsafe { vp8l_color_cache_clear(&mut color_cache) };
-        verify_that!(color_cache.colors.is_null(), eq(true))?;
-
-        // Clearing again should be safe.
-        unsafe { vp8l_color_cache_clear(&mut color_cache) };
-        verify_that!(color_cache.colors.is_null(), eq(true))?;
         Ok(())
     }
 

@@ -747,8 +747,15 @@ unsafe fn parse_headers(
 
     // Quantizer change.
     // SAFETY: All field references into `*dec` above have been dropped, `(*dec).br` holds a valid
-    // bit reader over live `part0`, and `dec` has exclusive access to its header/quantizer fields.
-    unsafe { vp8_parse_quant(dec) };
+    // bit reader over live `part0` (disjoint from `*dec`), and `dec` has exclusive access to its
+    // `br`, `segment_hdr`, and `dqm` fields per `# Safety`.
+    unsafe {
+        vp8_parse_quant(
+            &mut *(&raw mut (*dec).br),
+            &*(&raw const (*dec).segment_hdr),
+            &mut *(&raw mut (*dec).dqm),
+        );
+    }
 
     // Frame buffer marking.
     if !is_key_frame {

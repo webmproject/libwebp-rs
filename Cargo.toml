@@ -16,7 +16,6 @@ edition = "2024"
 name = "webp_rs"
 path = "src/lib.rs"
 crate-type = ["staticlib", "rlib"]
-doctest = false
 
 [dependencies]
 libc = "0.2"
@@ -60,4 +59,4 @@ webp_max_image_size = []
 test_with_libwebp = []
 
 [dev-dependencies]
-googletest = "0.14"
+googletest = "0.15"

@@ -1332,7 +1332,6 @@ mod tests {
     use std::mem::MaybeUninit;
     use std::ptr;
 
-
     extern "C" fn return_zero(_: *mut VP8Io) -> c_int {
         0
     }

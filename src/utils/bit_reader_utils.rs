@@ -724,7 +724,6 @@ pub unsafe fn vp8l_fill_bit_window(br: *mut VP8LBitReader) {
 // This test module is added as a part of the Rust port.
 #[cfg(test)]
 mod tests {
-
     use crate::utils::bit_reader_utils::{BITS, LABELS};
     use crate::utils::{
         bit_trace_impl, print_bit_traces, vp8_bit_reader_set_buffer, vp8_get_bit, vp8_get_bit_alt,

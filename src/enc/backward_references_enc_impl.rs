@@ -19,9 +19,7 @@ use crate::enc::{
     MAX_LENGTH_BITS, MAX_REFS_BLOCK_PER_IMAGE,
 };
 use crate::utils::{
-    try_vec_filled, vp8l_color_cache_clear, vp8l_color_cache_contains, vp8l_color_cache_get_index,
-    vp8l_color_cache_init, vp8l_color_cache_insert, vp8l_color_cache_lookup, vp8l_color_cache_set,
-    vp8l_hash_pix, webp_safe_free, webp_safe_malloc, VP8LColorCache,
+    try_vec_filled, vp8l_hash_pix, webp_safe_free, webp_safe_malloc, VP8LColorCache,
 };
 use crate::webp::encode::{WebPEncodingError, WebPPicture};
 use crate::webp::format_constants::{NUM_LENGTH_CODES, NUM_LITERAL_CODES};
@@ -550,22 +548,21 @@ pub unsafe fn vp8l_hash_chain_fill(
 
 unsafe fn add_single_literal(
     pixel: u32,
-    use_color_cache: bool,
-    hashers: *mut VP8LColorCache,
+    hashers: Option<&mut VP8LColorCache>,
     refs: *mut VP8LBackwardRefs,
 ) {
-    unsafe {
-        let v = if use_color_cache {
-            let key = vp8l_color_cache_get_index(&*hashers, pixel) as u32;
-            if vp8l_color_cache_lookup(&*hashers, key) == pixel {
+    let v = match hashers {
+        Some(cc) => {
+            if let Some(key) = cc.contains(pixel) {
                 pix_or_copy_create_cache_idx(key as c_int)
             } else {
-                vp8l_color_cache_set(&mut *hashers, key, pixel);
+                cc.insert(pixel);
                 pix_or_copy_create_literal(pixel)
             }
-        } else {
-            pix_or_copy_create_literal(pixel)
-        };
+        }
+        None => pix_or_copy_create_literal(pixel),
+    };
+    unsafe {
         vp8l_backward_refs_cursor_add(refs, v);
     }
 }
@@ -580,15 +577,17 @@ unsafe fn backward_references_rle(
 ) -> c_int {
     unsafe {
         let pix_count = xsize * ysize;
-        let use_color_cache = cache_bits > 0;
-        let mut hashers: VP8LColorCache = std::mem::zeroed();
-
-        if use_color_cache && vp8l_color_cache_init(&mut hashers, cache_bits) == 0 {
-            return 0;
-        }
+        let mut hashers = if cache_bits > 0 {
+            let Some(cc) = VP8LColorCache::new(cache_bits) else {
+                return 0;
+            };
+            Some(cc)
+        } else {
+            None
+        };
         vp8l_clear_backward_refs(refs);
         // Add first pixel as literal.
-        add_single_literal(*argb.offset(0), use_color_cache, &mut hashers, refs);
+        add_single_literal(*argb.offset(0), hashers.as_mut(), refs);
         let mut i = 1;
         while i < pix_count {
             let max_len = max_find_copy_length(pix_count - i);
@@ -619,19 +618,16 @@ unsafe fn backward_references_rle(
                     refs,
                     pix_or_copy_create_copy(xsize as u32, prev_row_len as u16),
                 );
-                if use_color_cache {
+                if let Some(cc) = hashers.as_mut() {
                     for k in 0..prev_row_len {
-                        vp8l_color_cache_insert(&mut hashers, *argb.offset((i + k) as isize));
+                        cc.insert(*argb.offset((i + k) as isize));
                     }
                 }
                 i += prev_row_len;
             } else {
-                add_single_literal(*argb.offset(i as isize), use_color_cache, &mut hashers, refs);
+                add_single_literal(*argb.offset(i as isize), hashers.as_mut(), refs);
                 i += 1;
             }
-        }
-        if use_color_cache {
-            vp8l_color_cache_clear(&mut hashers);
         }
         ((*refs).error == 0) as c_int
     }
@@ -648,18 +644,15 @@ unsafe fn backward_references_lz77(
 ) -> c_int {
     unsafe {
         let mut i_last_check = -1;
-        let mut ok = 0;
-        let mut cc_init = 0;
-        let use_color_cache = cache_bits > 0;
         let pix_count = xsize * ysize;
-        let mut hashers: VP8LColorCache = std::mem::zeroed();
-
-        if use_color_cache {
-            cc_init = vp8l_color_cache_init(&mut hashers, cache_bits);
-            if cc_init == 0 {
-                return goto_error(cc_init, &mut hashers, ok);
-            }
-        }
+        let mut hashers = if cache_bits > 0 {
+            let Some(cc) = VP8LColorCache::new(cache_bits) else {
+                return 0;
+            };
+            Some(cc)
+        } else {
+            None
+        };
         vp8l_clear_backward_refs(refs);
         let mut i = 0;
         while i < pix_count {
@@ -697,32 +690,21 @@ unsafe fn backward_references_lz77(
             // Go with literal or backward reference.
             debug_assert!(len > 0);
             if len == 1 {
-                add_single_literal(*argb.offset(i as isize), use_color_cache, &mut hashers, refs);
+                add_single_literal(*argb.offset(i as isize), hashers.as_mut(), refs);
             } else {
                 vp8l_backward_refs_cursor_add(
                     refs,
                     pix_or_copy_create_copy(offset as u32, len as u16),
                 );
-                if use_color_cache {
+                if let Some(cc) = hashers.as_mut() {
                     for j in i..(i + len) {
-                        vp8l_color_cache_insert(&mut hashers, *argb.offset(j as isize));
+                        cc.insert(*argb.offset(j as isize));
                     }
                 }
             }
             i += len;
         }
-        ok = ((*refs).error == 0) as c_int;
-
-        fn goto_error(cc_init: c_int, hashers: &mut VP8LColorCache, ok: c_int) -> c_int {
-            if cc_init != 0 {
-                unsafe {
-                    vp8l_color_cache_clear(hashers);
-                }
-            }
-            ok
-        }
-
-        goto_error(cc_init, &mut hashers, ok)
+        ((*refs).error == 0) as c_int
     }
 }
 
@@ -930,8 +912,8 @@ unsafe fn calculate_best_cache_size(
     unsafe {
         let cache_bits_max = if quality <= 25 { 0 } else { *best_cache_bits };
         let mut entropy_min = u64::MAX;
-        let mut cc_init = [0; (MAX_COLOR_CACHE_BITS + 1) as usize];
-        let mut hashers: [VP8LColorCache; (MAX_COLOR_CACHE_BITS + 1) as usize] = std::mem::zeroed();
+        let mut hashers: [Option<VP8LColorCache>; MAX_COLOR_CACHE_BITS as usize] =
+            [const { None }; MAX_COLOR_CACHE_BITS as usize];
         let mut c = vp8l_refs_cursor_init(refs);
         let mut histos: [*mut VP8LHistogram; (MAX_COLOR_CACHE_BITS + 1) as usize] =
             [ptr::null_mut(); (MAX_COLOR_CACHE_BITS + 1) as usize];
@@ -949,17 +931,19 @@ unsafe fn calculate_best_cache_size(
         for i in 0..=cache_bits_max {
             histos[i as usize] = vp8l_allocate_histogram(i);
             if histos[i as usize].is_null() {
-                return goto_error(cache_bits_max, &cc_init, &mut hashers, &mut histos, ok);
+                return goto_error(cache_bits_max, &mut histos, ok);
             }
             vp8l_histogram_init(histos[i as usize], i, /* init_arrays= */ 1);
             if i == 0 {
                 continue;
             }
-            cc_init[i as usize] = vp8l_color_cache_init(&mut hashers[i as usize], i);
-            if cc_init[i as usize] == 0 {
-                return goto_error(cache_bits_max, &cc_init, &mut hashers, &mut histos, ok);
-            }
+            let Some(cc) = VP8LColorCache::new(i) else {
+                return goto_error(cache_bits_max, &mut histos, ok);
+            };
+            hashers[(i - 1) as usize] = Some(cc);
         }
+
+        let active_hashers = &mut hashers[..cache_bits_max as usize];
 
         /// Find the cache_bits giving the lowest entropy. The search is done in a
         /// brute-force way as the function (entropy w.r.t cache_bits) can be
@@ -980,18 +964,21 @@ unsafe fn calculate_best_cache_size(
                 *(*histos[0]).literal.offset(g as isize) += 1;
                 *(*histos[0]).red.as_mut_ptr().offset(r as isize) += 1;
                 *(*histos[0]).alpha.as_mut_ptr().offset(a as isize) += 1;
-                for i in (1..=cache_bits_max).rev() {
-                    if vp8l_color_cache_lookup(&mut hashers[i as usize], key as u32) == pix {
-                        *(*histos[i as usize]).literal.offset(
+                for (cc, &histo) in
+                    active_hashers.iter_mut().zip(&histos[1..=cache_bits_max as usize]).rev()
+                {
+                    let cc = cc.as_mut().expect("active_hashers[..cache_bits_max] initialized");
+                    if cc.lookup(key as u32) == pix {
+                        *(*histo).literal.offset(
                             (NUM_LITERAL_CODES as i32 + NUM_LENGTH_CODES + key as i32) as isize,
                         ) += 1;
                     } else {
-                        vp8l_color_cache_set(&mut hashers[i as usize], key as u32, pix);
+                        cc.set(key as u32, pix);
 
-                        *(*histos[i as usize]).blue.as_mut_ptr().offset(b as isize) += 1;
-                        *(*histos[i as usize]).literal.offset(g as isize) += 1;
-                        *(*histos[i as usize]).red.as_mut_ptr().offset(r as isize) += 1;
-                        *(*histos[i as usize]).alpha.as_mut_ptr().offset(a as isize) += 1;
+                        *(*histo).blue.as_mut_ptr().offset(b as isize) += 1;
+                        *(*histo).literal.offset(g as isize) += 1;
+                        *(*histo).red.as_mut_ptr().offset(r as isize) += 1;
+                        *(*histo).alpha.as_mut_ptr().offset(a as isize) += 1;
                     }
                     key >>= 1;
                 }
@@ -1014,8 +1001,10 @@ unsafe fn calculate_best_cache_size(
                     if *argb != argb_prev {
                         // Efficiency: insert only if the color changes.
                         let mut key = vp8l_hash_pix(*argb, 32 - cache_bits_max);
-                        for i in (1..=cache_bits_max).rev() {
-                            *hashers[i as usize].colors.offset(key as isize) = *argb;
+                        for cc in active_hashers.iter_mut().rev() {
+                            let cc =
+                                cc.as_mut().expect("active_hashers[..cache_bits_max] initialized");
+                            cc.set(key as u32, *argb);
                             key >>= 1;
                         }
                         argb_prev = *argb;
@@ -1039,19 +1028,8 @@ unsafe fn calculate_best_cache_size(
         }
         ok = true;
 
-        fn goto_error(
-            cache_bits_max: c_int,
-            cc_init: &[c_int],
-            hashers: &mut [VP8LColorCache],
-            histos: &mut [*mut VP8LHistogram],
-            ok: bool,
-        ) -> bool {
+        fn goto_error(cache_bits_max: c_int, histos: &mut [*mut VP8LHistogram], ok: bool) -> bool {
             for i in 0..=cache_bits_max {
-                if cc_init[i as usize] != 0 {
-                    unsafe {
-                        vp8l_color_cache_clear(&mut hashers[i as usize]);
-                    }
-                }
                 unsafe {
                     vp8l_free_histogram(histos[i as usize]);
                 }
@@ -1059,7 +1037,7 @@ unsafe fn calculate_best_cache_size(
             ok
         }
 
-        goto_error(cache_bits_max, &cc_init, &mut hashers, &mut histos, ok)
+        goto_error(cache_bits_max, &mut histos, ok)
     }
 }
 
@@ -1072,35 +1050,32 @@ unsafe fn backward_refs_with_local_cache(
 ) -> bool {
     unsafe {
         let mut pixel_index = 0;
-        let mut hashers: VP8LColorCache = std::mem::zeroed();
-        let mut c = vp8l_refs_cursor_init(refs);
-        if vp8l_color_cache_init(&mut hashers, cache_bits) == 0 {
+        let Some(mut hashers) = VP8LColorCache::new(cache_bits) else {
             return false;
-        }
+        };
+        let mut c = vp8l_refs_cursor_init(refs);
 
         while vp8l_refs_cursor_ok(&c) {
             let v = c.cur_pos;
             if pix_or_copy_is_literal(v) {
                 let argb_literal = (*v).argb_or_distance;
-                let ix = vp8l_color_cache_contains(&hashers, argb_literal);
-                if ix >= 0 {
+                if let Some(ix) = hashers.contains(argb_literal) {
                     // hashers contains argb_literal
-                    *v = pix_or_copy_create_cache_idx(ix);
+                    *v = pix_or_copy_create_cache_idx(ix as c_int);
                 } else {
-                    vp8l_color_cache_insert(&mut hashers, argb_literal);
+                    hashers.insert(argb_literal);
                 }
                 pixel_index += 1;
             } else {
                 // refs was created without local cache, so it can not have cache indexes.
                 debug_assert!(pix_or_copy_is_copy(v));
-                for k in 0..(*v).len {
-                    vp8l_color_cache_insert(&mut hashers, *argb.offset(pixel_index as isize));
+                for _ in 0..(*v).len {
+                    hashers.insert(*argb.offset(pixel_index as isize));
                     pixel_index += 1;
                 }
             }
             vp8l_refs_cursor_next(&mut c);
         }
-        vp8l_color_cache_clear(&mut hashers);
         true
     }
 }
